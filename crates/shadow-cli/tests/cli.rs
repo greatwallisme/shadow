@@ -1565,6 +1565,7 @@ fn seed_session(dir: &Path, session_id: &str) {
             kind: EventKind::UserPrompt {
                 text: "audited question".to_owned(),
                 display_text: String::new(),
+                ide_summary: String::new(),
                 images: Vec::new(),
             },
             origin: None,

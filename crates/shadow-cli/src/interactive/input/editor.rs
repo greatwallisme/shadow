@@ -20,7 +20,7 @@
 use crossterm::event::Event;
 
 use super::super::{
-    DrawDecision, RouteOutcome, TurnDrive, UiAction, WakeKind, cycle_runtime_mode,
+    DrawDecision, IdePillHandles, RouteOutcome, TurnDrive, UiAction, WakeKind, cycle_runtime_mode,
     delegation_completion_body, drive_turn, hydrate_subagent_view_logs, hydrate_task_card_streams,
     invalidate_history_recall, persist_exit_batch, record_drained_submission, render_policy,
     submit_route, swap_command_table,
@@ -97,6 +97,7 @@ pub(super) async fn dispatch(ctx: KeyCtx<'_>, event: &Event) -> std::io::Result<
         branch,
         ide_client,
         ide_cache,
+        ide_pill_dismissed,
         ..
     } = ctx;
     // The bag keeps the model-side `cwd` for the completion refresh path; the
@@ -408,14 +409,17 @@ pub(super) async fn dispatch(ctx: KeyCtx<'_>, event: &Event) -> std::io::Result<
                 RouteOutcome::TurnWithDisplay {
                     model_text,
                     display_text,
+                    ide_summary,
                 } => {
                     let mut effective = model_text;
                     let mut chain_origin = shadow_core::toolkit::QueuedOrigin::User;
                     let mut chain_display = display_text;
+                    let chain_summary = ide_summary;
                     'chain_display: loop {
                         match drive_turn(
                             &effective,
                             &chain_display,
+                            &chain_summary,
                             chain_origin,
                             agent,
                             model,
@@ -443,6 +447,10 @@ pub(super) async fn dispatch(ctx: KeyCtx<'_>, event: &Event) -> std::io::Result<
                             rewake_chain,
                             diag.as_ref(),
                             &mut *diag_alert_rx,
+                            IdePillHandles {
+                                cache: ide_cache,
+                                dismissed: ide_pill_dismissed,
+                            },
                         )
                         .await
                         {
@@ -550,6 +558,7 @@ pub(super) async fn dispatch(ctx: KeyCtx<'_>, event: &Event) -> std::io::Result<
                                         RouteOutcome::TurnWithDisplay {
                                             model_text,
                                             display_text,
+                                            ..
                                         } => {
                                             effective = model_text;
                                             chain_display = display_text;
@@ -584,10 +593,15 @@ pub(super) async fn dispatch(ctx: KeyCtx<'_>, event: &Event) -> std::io::Result<
                     // recorded above and the memory faces run.
                     let mut chain_origin = shadow_core::toolkit::QueuedOrigin::User;
                     let mut chain_display = String::new();
+                    // The digest belongs to the IDLE submission that started
+                    // this chain; a drained queued line carries no selection
+                    // of its own (REQ-SHADOW-049-PILL).
+                    let chain_summary = String::new();
                     'chain: loop {
                         match drive_turn(
                             &effective,
                             &chain_display,
+                            &chain_summary,
                             chain_origin,
                             agent,
                             model,
@@ -615,6 +629,10 @@ pub(super) async fn dispatch(ctx: KeyCtx<'_>, event: &Event) -> std::io::Result<
                             rewake_chain,
                             diag.as_ref(),
                             &mut *diag_alert_rx,
+                            IdePillHandles {
+                                cache: ide_cache,
+                                dismissed: ide_pill_dismissed,
+                            },
                         )
                         .await
                         {
@@ -756,6 +774,7 @@ pub(super) async fn dispatch(ctx: KeyCtx<'_>, event: &Event) -> std::io::Result<
                                         RouteOutcome::TurnWithDisplay {
                                             model_text,
                                             display_text,
+                                            ..
                                         } => {
                                             effective = model_text;
                                             chain_display = display_text;
@@ -791,9 +810,134 @@ pub(super) async fn dispatch(ctx: KeyCtx<'_>, event: &Event) -> std::io::Result<
             *completion_dirty = true;
         }
         UiAction::Backspace => {
-            prompt.backspace();
+            // REQ-SHADOW-049-PILL: Backspace on an EMPTY buffer discards the
+            // IDE pill instead of doing nothing. The pill is not in the
+            // buffer, so this is the only "delete" it can ever answer — and
+            // it is the gesture an operator reaches for after a mis-select.
+            if prompt.text().is_empty() && model.ide_pill.is_some() {
+                dismiss_ide_pill(model, ide_cache, ide_pill_dismissed);
+            } else {
+                prompt.backspace();
+            }
             *completion_dirty = true;
+        }
+        UiAction::DismissIdePill => {
+            // Ctrl+X: discard at any time, buffer untouched (the pill was
+            // never in it). No completion-dirty bump — the scan input did not
+            // change (REQ-SHADOW-049-PILL-SCAN).
+            dismiss_ide_pill(model, ide_cache, ide_pill_dismissed);
         }
     }
     Ok(InputFlow::Consumed)
+}
+
+/// Discards the IDE pill and remembers WHICH window's selection was thrown
+/// away (REQ-SHADOW-049-PILL).
+///
+/// The suppression is keyed by the connection port rather than by the pill
+/// text: the next editor event on that same window would otherwise rebuild
+/// the identical pill a frame later, making the dismissal look broken. A
+/// different window's selection still shows — the operator dismissed THAT
+/// window's range, not the integration.
+fn dismiss_ide_pill(
+    model: &mut shadow_tui::render::Model,
+    ide_cache: &shadow_ide::CachedSelection,
+    dismissed: &mut std::collections::HashSet<u16>,
+) {
+    if let Some((key, _params)) = ide_cache.get_with_key() {
+        dismissed.insert(key);
+    }
+    model.ide_pill = None;
+}
+#[cfg(test)]
+mod tests {
+    use super::dismiss_ide_pill;
+    use shadow_ide::{CachedSelection, SelectionChangedParams};
+    use shadow_tui::render::Model;
+
+    fn params(file: &str) -> SelectionChangedParams {
+        SelectionChangedParams {
+            text: "body".to_owned(),
+            file_path: file.to_owned(),
+            file_url: String::new(),
+            selection: shadow_ide::protocol::SelectionRange {
+                start: shadow_ide::protocol::Position {
+                    line: 9,
+                    character: 0,
+                },
+                end: shadow_ide::protocol::Position {
+                    line: 14,
+                    character: 0,
+                },
+                is_empty: false,
+            },
+        }
+    }
+
+    // REQ-SHADOW-049-PILL: dismissing clears the rendered pill AND remembers
+    // WHICH window it came from, so the next editor event on that window
+    // cannot rebuild it a frame later.
+    #[test]
+    fn test_dismiss_ide_pill_clears_and_suppresses_the_key() {
+        let cache = CachedSelection::new();
+        cache.update(57001, params("/p/main.rs"));
+        let mut model = Model::new();
+        model.ide_pill = Some("[\u{29C9} 6 lines selected] ".to_owned());
+        let mut dismissed = std::collections::HashSet::new();
+
+        dismiss_ide_pill(&mut model, &cache, &mut dismissed);
+
+        assert!(model.ide_pill.is_none(), "the pill is gone this frame");
+        assert!(
+            dismissed.contains(&57001),
+            "the source window is remembered: {dismissed:?}"
+        );
+    }
+
+    // REQ-SHADOW-049-PILL-SCAN: dismissal is a PURE DISPLAY action. The pill
+    // was never in the buffer, so dropping it must not move a single byte of
+    // text or the caret — anything else would mean the pill had leaked into
+    // the input the scanners read.
+    #[test]
+    fn test_dismiss_ide_pill_leaves_buffer_untouched() {
+        let cache = CachedSelection::new();
+        cache.update(57001, params("/p/main.rs"));
+        let mut model = Model::new();
+        model.ide_pill = Some("[\u{29C9} 6 lines selected] ".to_owned());
+        let mut dismissed = std::collections::HashSet::new();
+
+        // A buffer with the caret parked mid-text.
+        let mut prompt = crate::editing::LineEdit::default();
+        prompt.insert("\u{89e3}\u{91ca}\u{4e00}\u{4e0b}\u{8fd9}\u{6bb5}");
+        prompt.left();
+        prompt.left();
+        let text_before = prompt.text().to_owned();
+        let caret_before = prompt.cursor();
+
+        dismiss_ide_pill(&mut model, &cache, &mut dismissed);
+
+        assert_eq!(prompt.text(), text_before, "the buffer is untouched");
+        assert_eq!(prompt.cursor(), caret_before, "the caret is untouched");
+        assert!(model.ide_pill.is_none(), "only the pill went away");
+    }
+
+    // REQ-SHADOW-049-PILL: dismissing one window leaves a DIFFERENT window's
+    // selection alone — the operator threw away that range, not the
+    // integration.
+    #[test]
+    fn test_dismiss_ide_pill_scopes_to_the_shown_window() {
+        let cache = CachedSelection::new();
+        cache.update(57001, params("/p/a.rs"));
+        cache.update(57002, params("/p/b.rs"));
+        let mut model = Model::new();
+        model.ide_pill = Some("[\u{29C9} 6 lines selected] ".to_owned());
+        let mut dismissed = std::collections::HashSet::new();
+
+        dismiss_ide_pill(&mut model, &cache, &mut dismissed);
+
+        // Only the aggregate's newest entry (57002) is suppressed.
+        assert_eq!(dismissed.len(), 1, "{dismissed:?}");
+        assert!(dismissed.contains(&57002), "{dismissed:?}");
+        assert!(!dismissed.contains(&57001), "{dismissed:?}");
+    }
 }

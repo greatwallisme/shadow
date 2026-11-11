@@ -1,7 +1,7 @@
 spec: capability
 name: "shadow-cli"
 tags: [capability]
-satisfies: [REQ-SHADOW-002-CLI, REQ-SHADOW-003, REQ-SHADOW-005, REQ-SHADOW-030, REQ-SHADOW-040-CLI, REQ-SHADOW-041-CLI, REQ-SHADOW-043-CLI, REQ-SHADOW-047-CLI, REQ-SHADOW-049-IDE-CMD, REQ-SHADOW-050-CLI, REQ-SHADOW-051, REQ-SHADOW-052-CLI, REQ-SHADOW-053-CLI, REQ-SHADOW-054-CLI]
+satisfies: [REQ-SHADOW-002-CLI, REQ-SHADOW-003, REQ-SHADOW-005, REQ-SHADOW-030, REQ-SHADOW-040-CLI, REQ-SHADOW-041-CLI, REQ-SHADOW-043-CLI, REQ-SHADOW-047-CLI, REQ-SHADOW-049-IDE-CMD, REQ-SHADOW-049-PILL-SCAN, REQ-SHADOW-049-PILL-DISMISS, REQ-SHADOW-049-PILL-CONSUME, REQ-SHADOW-050-CLI, REQ-SHADOW-051, REQ-SHADOW-052-CLI, REQ-SHADOW-053-CLI, REQ-SHADOW-054-CLI]
 ---
 
 ## 意图
@@ -3203,3 +3203,54 @@ body，`${SHADOW_ARGUMENTS}` 与 `${SHADOW_PROJECT_DIR}` 会以字面量进模�
   当 应用
   那么 插入文本分别是 `@README.md `、`@my\ notes.txt `、`@src/`——三者都能被提及语法重新解析出
     同一路径；含终止符或 `@` 的候选同样往返成立（只转义空格会解析成前缀，文件永远进不了模型）
+
+### Rule: ide-pill-scan-isolation — IDE pill 不进入任何扫描输入
+
+规则归属: REQ-SHADOW-049-PILL-SCAN / REQ-SHADOW-049-PILL-DISMISS / REQ-SHADOW-049-PILL-CONSUME
+
+IDE pill 是渲染期的虚拟前缀，但「虚拟」这件事必须由 CLI 侧的事实钉住，而不是靠 TUI 的实现细节。
+这里有三条读输入的路径，每条都能独立被污染：
+
+- 提交时的路由判定（`/` 是否在首位、命令名是什么）；
+- 补全扫描（`/` 命令名、`@` 提及、skill 名、文件路径）；
+- 交互式编辑器往缓冲区写入的每一个字节。
+
+只要这三处里的任何一处读到 pill，一个纯显示装饰就会把 `/co` 变成不匹配 `/commit`、把 `@src`
+变成不匹配 `src/`。所以这条规则断言的是**输入面的字节相等**，不是「pill 看起来不影响补全」。
+
+场景: 带 pill 时补全扫描输入与无 pill 完全相同
+  标签: critical
+  测试:
+    过滤: test_completion_scan_input_excludes_ide_pill
+  层级: 单元
+  假设 缓冲区内容为 `/co`，IDE pill 正在显示（`[⧉ 12 lines selected] `）
+  当 取补全扫描输入
+  那么 扫描输入恰为 `/co`（逐字节），与没有 pill 时相同；补全结果匹配 `/commit` 一类命令
+
+场景: 带 pill 时提及扫描输入与无 pill 完全相同
+  标签: critical
+  测试:
+    过滤: test_mention_scan_input_excludes_ide_pill
+  层级: 单元
+  假设 缓冲区内容为 `@src/ma`，IDE pill 正在显示
+  当 取提及扫描输入
+  那么 扫描输入恰为 `@src/ma`，解析出的提及路径为 `src/ma`（pill 的 `⧉`、括号与文件名
+    都不得出现在提及列表里）
+
+场景: 带 pill 时提交路由判定与无 pill 相同
+  标签: critical
+  测试:
+    过滤: test_route_decision_ignores_ide_pill
+  层级: 单元
+  假设 缓冲区内容分别为 `/ide` 与 `解释一下`，两种情况都带 pill
+  当 判定提交路由
+  那么 前者路由为 host 命令、后者路由为普通提示词——与无 pill 时逐项相同（pill 不得让一条
+    普通提示词被当成命令，也不得让命令退化成正提示词）
+
+场景: 丢弃 pill 不改变缓冲区
+  测试:
+    过滤: test_dismiss_ide_pill_leaves_buffer_untouched
+  层级: 单元
+  假设 缓冲区内容为 `解释一下这段`，pill 正在显示
+  当 丢弃 pill
+  那么 缓冲区文本与光标偏移都不变（丢弃是一个纯显示动作）

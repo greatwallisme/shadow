@@ -187,6 +187,123 @@ pub type SelectionSnapshot = Option<SelectionChangedParams>;
 /// constant, because this crate is the lean sensing layer.
 pub const IDE_TEXT_BUDGET_CHARS: usize = 200_000;
 
+/// The pill's inner-text cap (REQ-SHADOW-049-PILL).
+///
+/// The pill shares the input row with whatever the operator is typing, so it
+/// must stay short. 32 chars is the reference implementation's budget
+/// (`truncateMiddle(…, 32)` measures JS string length, i.e. code units) —
+/// counting chars here keeps the same cut point regardless of script. The
+/// CELL width of the resulting text is a separate question, and it is the
+/// TUI's job (the caret projection must know how many columns the pill
+/// actually occupies).
+pub const PILL_INNER_CHARS: usize = 32;
+
+/// The pill's leading glyph (U+29C9, the same marker claude-code uses).
+///
+/// A single narrow glyph is deliberate: it reads as "a selection rides along"
+/// without spending the row budget on a word, and it is distinct from every
+/// prefix the input band already draws (`❯ `, `› `).
+const PILL_GLYPH: char = '\u{29C9}';
+
+/// Truncate the middle of `text` to at most `max` chars.
+///
+/// Keeps BOTH ends: a path's head is almost always the shared repository root
+/// (`crates/shadow-tui/src/…`), so the tail — the file name — is the part that
+/// identifies it. `…` marks the cut.
+fn truncate_middle(text: &str, max: usize) -> String {
+    let count = text.chars().count();
+    if count <= max {
+        return text.to_owned();
+    }
+    // Reserve one char for the ellipsis itself.
+    let budget = max.saturating_sub(1);
+    let head_len = budget / 2;
+    let tail_len = budget - head_len;
+    let head: String = text.chars().take(head_len).collect();
+    let tail: String = text.chars().skip(count - tail_len).collect();
+    format!("{head}\u{2026}{tail}")
+}
+
+/// The input-band pill for one selection snapshot (REQ-SHADOW-049-PILL).
+///
+/// Shape is the reference implementation's `leadingPill`:
+///
+/// * a selection → `[⧉ 12 lines selected] `
+/// * a file only → `[⧉ In main.rs] `
+/// * nothing → `None` (never an empty `[⧉ In ]` shell)
+///
+/// Two normalizations matter and both come from the reference: inner `]`
+/// becomes `)` (a `]` in a file name would close the wrapper early), and
+/// newlines become spaces (the pill is ONE row — a newline would break the
+/// input band's layout budget). The result keeps a trailing space so it reads
+/// as a prefix glued to the operator's text rather than a word they typed.
+///
+/// This is a DISPLAY function only: it never reaches `prompt` and therefore
+/// never reaches the `/`, `@`, skill or path scanners
+/// (REQ-SHADOW-049-PILL-SCAN).
+#[must_use]
+pub fn pill_label(snapshot: &SelectionSnapshot) -> Option<String> {
+    let params = snapshot.as_ref()?;
+    if params.is_no_editor() {
+        return None;
+    }
+    let inner = if params.has_selection() {
+        let count = params.selection_line_count();
+        format!(
+            "{PILL_GLYPH} {count} {} selected",
+            if count == 1 { "line" } else { "lines" }
+        )
+    } else {
+        format!("{PILL_GLYPH} In {}", file_name_of(&params.file_path))
+    };
+    let flattened = inner.replace(']', ")").replace(['\r', '\n'], " ");
+    Some(format!(
+        "[{}] ",
+        truncate_middle(&flattened, PILL_INNER_CHARS)
+    ))
+}
+
+/// The one-line dim digest the timeline renders under the operator's own
+/// words (REQ-SHADOW-049-PILL).
+///
+/// Returns AN EMPTY STRING when there is nothing to describe — a caller that
+/// pushes the result blindly adds no row for a plain prompt.
+///
+/// Deliberately states FACTS only: the file, the line range and the count. It
+/// does not say "attached" or "injected" — whether the block actually reaches
+/// the model is decided by the submit choke point, and a display-layer
+/// sentence claiming otherwise would be a lie on the `Handled` path.
+#[must_use]
+pub fn timeline_summary(snapshot: &SelectionSnapshot) -> String {
+    let Some(params) = snapshot else {
+        return String::new();
+    };
+    if params.is_no_editor() {
+        return String::new();
+    }
+    let name = file_name_of(&params.file_path);
+    if params.has_selection() {
+        format!(
+            "{PILL_GLYPH} {name} \u{7b2c} {}-{} \u{884c} \u{b7} {} \u{884c}",
+            params.start_line_display(),
+            params.end_line_display(),
+            params.selection_line_count()
+        )
+    } else {
+        format!("{PILL_GLYPH} {name}")
+    }
+}
+
+/// The display name of a file path: its final component, or the whole path
+/// when it has none (a bare name is already its own last component).
+fn file_name_of(path: &str) -> String {
+    std::path::Path::new(path)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or(path)
+        .to_owned()
+}
+
 /// Render the `<ide-context>` block for prompt injection.
 ///
 /// Returns an empty string when there is nothing to inject — no snapshot, or a
@@ -528,6 +645,134 @@ mod tests {
             immediate.is_ok(),
             "a version already ahead of `seen` returns at once"
         );
+    }
+
+    // REQ-SHADOW-049-PILL: the pill carries the selection's LINE COUNT in the
+    // reference shape, with singular/plural handled — a "1 lines" pill is the
+    // kind of detail that makes an operator distrust the whole row.
+    #[test]
+    fn test_pill_label_with_selection() {
+        let snap = Some(make_params("body", "/p/src/main.rs", 9, 20, false));
+        assert_eq!(
+            pill_label(&snap).as_deref(),
+            Some("[\u{29C9} 12 lines selected] "),
+            "12 lines over rows 10-21"
+        );
+        let one = Some(make_params("x", "/p/src/main.rs", 4, 4, false));
+        assert_eq!(
+            pill_label(&one).as_deref(),
+            Some("[\u{29C9} 1 line selected] "),
+            "singular, not '1 lines'"
+        );
+    }
+
+    // REQ-SHADOW-049-PILL: a file-only snapshot names the FILE, never the path
+    // — the pill shares the row with the prompt, so the directory prefix is
+    // the first thing that must go.
+    #[test]
+    fn test_pill_label_file_only() {
+        let snap = Some(make_params("", "/home/me/project/src/lib.rs", 0, 0, true));
+        assert_eq!(pill_label(&snap).as_deref(), Some("[\u{29C9} In lib.rs] "));
+    }
+
+    // REQ-SHADOW-049-PILL: the pill is ONE row and cannot close its own
+    // wrapper. A long path truncates in the MIDDLE (the tail names the file);
+    // an inner `]` becomes `)`; a newline becomes a space.
+    #[test]
+    fn test_pill_label_truncates_long_path_middle() {
+        // The pill names only the FILE, so the long part must be the file
+        // name itself for the cap to engage.
+        let long_name = format!("{}.rs", "a".repeat(60));
+        let snap = Some(make_params(
+            "",
+            &format!("/repo/src/{long_name}"),
+            0,
+            0,
+            true,
+        ));
+        let pill = pill_label(&snap).expect("a long path still yields a pill");
+        let inner = pill
+            .trim_start_matches('[')
+            .trim_end_matches("] ")
+            .to_owned();
+        assert!(
+            inner.chars().count() <= PILL_INNER_CHARS,
+            "inner text capped at {} chars, got {}: {pill:?}",
+            PILL_INNER_CHARS,
+            inner.chars().count()
+        );
+        assert!(inner.contains('\u{2026}'), "the cut is marked: {pill:?}");
+        // The tail is what names the file, so it must survive the cut.
+        assert!(
+            inner.ends_with(&long_name[long_name.len() - 6..]),
+            "the tail survives: {pill:?}"
+        );
+        assert!(!pill.contains('\n'), "the pill is one row: {pill:?}");
+
+        // An inner `]` would close the wrapper early.
+        let bracket = Some(make_params("", "/p/we]ird.rs", 0, 0, true));
+        let pill = pill_label(&bracket).expect("bracket path");
+        assert_eq!(
+            pill.matches(']').count(),
+            1,
+            "exactly one closing: {pill:?}"
+        );
+        assert!(pill.contains("we)ird.rs"), "{pill:?}");
+    }
+
+    // REQ-SHADOW-049-PILL: no context means NO pill — never an empty shell.
+    #[test]
+    fn test_pill_label_none_without_context() {
+        assert!(pill_label(&None).is_none());
+        // The "no editor is open" snapshot carries no file either.
+        let closed = Some(make_params("", "", 0, 0, true));
+        assert!(
+            pill_label(&closed).is_none(),
+            "a closed editor renders no pill"
+        );
+    }
+
+    // REQ-SHADOW-049-PILL: the digest states FACTS (file, range, count) and
+    // never a promise about injection — that decision lives at the submit
+    // choke point, so a display-layer claim would be a lie on `Handled`.
+    #[test]
+    fn test_timeline_summary_with_and_without_selection() {
+        let sel = Some(make_params("body", "/p/src/main.rs", 9, 20, false));
+        assert_eq!(
+            timeline_summary(&sel),
+            "\u{29C9} main.rs \u{7b2c} 10-21 \u{884c} \u{b7} 12 \u{884c}"
+        );
+        let file = Some(make_params("", "/p/src/lib.rs", 0, 0, true));
+        assert_eq!(timeline_summary(&file), "\u{29C9} lib.rs");
+        assert!(timeline_summary(&None).is_empty());
+        assert!(
+            timeline_summary(&Some(make_params("", "", 0, 0, true))).is_empty(),
+            "a closed editor has no digest"
+        );
+        for summary in [timeline_summary(&sel), timeline_summary(&file)] {
+            for banned in ["attached", "injected", "已附加", "将注入"] {
+                assert!(
+                    !summary.contains(banned),
+                    "the digest never promises injection: {summary}"
+                );
+            }
+        }
+    }
+
+    // REQ-SHADOW-049-PILL: pill and digest must report the SAME count — one
+    // computing `end - start` and the other `end - start + 1` is exactly how
+    // "12 lines" ends up beside an 11-line block.
+    #[test]
+    fn test_pill_label_and_summary_agree_on_line_count() {
+        let snap = Some(make_params("body", "/p/main.rs", 9, 20, false));
+        let pill = pill_label(&snap).expect("pill");
+        let summary = timeline_summary(&snap);
+        assert!(pill.contains("12 lines"), "{pill}");
+        assert!(summary.contains("12 \u{884c}"), "{summary}");
+        // A single-line selection agrees too.
+        let one = Some(make_params("x", "/p/main.rs", 4, 4, false));
+        assert!(pill_label(&one).expect("pill").contains("1 line selected"));
+        assert!(timeline_summary(&one).contains("1 \u{884c}"));
     }
 
     // REQ-SHADOW-049-STATUS: status bar fragments.

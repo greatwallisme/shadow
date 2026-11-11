@@ -124,8 +124,12 @@ pub(super) struct RouteCtx<'a> {
 /// no selection while a bare prompt did.
 pub(super) async fn dispatch_route(ctx: RouteCtx<'_>, line: &str) -> RouteOutcome {
     // Captured before the `match` consumes `ctx`: the injection is read at
-    // submit time (REQ-SHADOW-049-CACHE), never at notification time.
-    let ide_block = shadow_ide::render_ide_context(&ctx.ide_cache.get());
+    // submit time (REQ-SHADOW-049-CACHE), never at notification time. The
+    // snapshot feeds BOTH the model block and the operator-facing digest, so
+    // the two faces describe the same selection (REQ-SHADOW-049-PILL).
+    let ide_snapshot = ctx.ide_cache.get();
+    let ide_block = shadow_ide::render_ide_context(&ide_snapshot);
+    let ide_summary = shadow_ide::timeline_summary(&ide_snapshot);
     let outcome = match super::route_submit(line) {
         SubmitRoute::Quit => on_quit(ctx),
         SubmitRoute::Prompt => on_prompt(ctx, line),
@@ -149,7 +153,7 @@ pub(super) async fn dispatch_route(ctx: RouteCtx<'_>, line: &str) -> RouteOutcom
         SubmitRoute::Effort(parsed) => on_effort(ctx, parsed),
         SubmitRoute::Bang { excluded, command } => on_bang(ctx, excluded, command).await,
     };
-    with_ide_context(outcome, &ide_block)
+    with_ide_context(outcome, &ide_block, &ide_summary)
 }
 
 /// Prefixes the IDE context block onto a turn-driving outcome.
@@ -160,8 +164,12 @@ pub(super) async fn dispatch_route(ctx: RouteCtx<'_>, line: &str) -> RouteOutcom
 /// something the model never sees. `TurnWithDisplay` keeps the caller's
 /// operator-facing `display_text` (a skill body's expansion, the typed skill
 /// line) so the block never leaks into the visible message.
-fn with_ide_context(outcome: RouteOutcome, ide_block: &str) -> RouteOutcome {
+fn with_ide_context(outcome: RouteOutcome, ide_block: &str, ide_summary: &str) -> RouteOutcome {
     if ide_block.is_empty() {
+        // No selection to inject. An existing expansion keeps its own digest
+        // slot empty; a plain turn stays a plain turn so a session with no IDE
+        // context keeps its pre-pill byte shape
+        // (REQ-SHADOW-049-PILL).
         return outcome;
     }
     match outcome {
@@ -171,16 +179,19 @@ fn with_ide_context(outcome: RouteOutcome, ide_block: &str) -> RouteOutcome {
             RouteOutcome::TurnWithDisplay {
                 model_text: format!("{ide_block}{model_text}"),
                 display_text: model_text,
+                ide_summary: ide_summary.to_owned(),
             }
         }
         RouteOutcome::TurnWithDisplay {
             model_text,
             display_text,
+            ..
         } => {
             // An expansion already carries its own display text: keep it.
             RouteOutcome::TurnWithDisplay {
                 model_text: format!("{ide_block}{model_text}"),
                 display_text,
+                ide_summary: ide_summary.to_owned(),
             }
         }
         other => other,
@@ -330,7 +341,11 @@ pub(super) fn compact_spin_key(
         | UiAction::Exit
         | UiAction::CycleMode
         | UiAction::OpenSubagentView
-        | UiAction::None => {}
+        | UiAction::None
+        // The pill is not rendered on the compact-spin face (nor does this
+        // loop own the model), so there is nothing to dismiss here
+        // (REQ-SHADOW-049-PILL).
+        | UiAction::DismissIdePill => {}
         UiAction::Submit(line) => {
             let line = line.trim().to_owned();
             prompt.clear();
@@ -893,6 +908,7 @@ async fn on_command(ctx: RouteCtx<'_>, line: String) -> RouteOutcome {
         return RouteOutcome::TurnWithDisplay {
             model_text: expanded,
             display_text: line.clone(),
+            ide_summary: String::new(),
         };
     }
     // Contract 183 revision: a host-only command submitted WITH
@@ -942,6 +958,7 @@ async fn on_command(ctx: RouteCtx<'_>, line: String) -> RouteOutcome {
             return RouteOutcome::TurnWithDisplay {
                 model_text: text,
                 display_text: line,
+                ide_summary: String::new(),
             };
         }
         shadow_commands::CommandResult::Error(e) => {
@@ -1954,7 +1971,10 @@ fn bang_handle_key(raw: &Event, ctx: BangKeyCtx<'_>) -> BangKeyOutcome {
         UiAction::CycleMode
         | UiAction::None
         | UiAction::HistoryPrevious
-        | UiAction::HistoryNext => {}
+        | UiAction::HistoryNext
+        // The bang (shell) face renders no IDE pill — its input band is the
+        // command line only (REQ-SHADOW-049-PILL).
+        | UiAction::DismissIdePill => {}
     }
     BangKeyOutcome::Continue
 }

@@ -446,6 +446,18 @@ pub fn session_migrations() -> Vec<MigrationStep> {
             "tool observability: tool_call_finished end boundary kind",
             "header unchanged; event lines gain the additive tool_call_finished kind",
         ),
+        // v34 -> v35 is purely additive (REQ-SHADOW-049-PILL, the IDE pill
+        // revision): `user_prompt` gains the optional `ide_summary` field
+        // (serde default, absent on v34-era lines) carrying the one-line dim
+        // digest the timeline renders under the operator's own words. The
+        // HEADER shape is unchanged and the field rides the additive-field
+        // discipline (the `notice` / `duration_ms` precedent), so the step is
+        // an identity on the header.
+        step(
+            35,
+            "ide selection digest: user_prompt ide_summary field",
+            "header unchanged; user_prompt events gain the additive ide_summary field",
+        ),
     ]
 }
 

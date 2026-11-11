@@ -304,6 +304,21 @@ impl ExitCtx<'_, '_> {
     }
 }
 
+/// The IDE pill's LIVE state, threaded into the turn driver
+/// (REQ-SHADOW-049-PILL).
+///
+/// Two handles, not one, because dismissal has to be remembered on the SHARED
+/// cache key while the rendered text lives on the model: the driver reads the
+/// first to learn WHICH window the operator just threw away, and writes the
+/// second so the same frame stops drawing the pill.
+///
+/// Bundled rather than added as two more positional parameters: `drive_turn`
+/// is already at the argument ceiling, and these two always travel together.
+pub(crate) struct IdePillHandles<'a> {
+    pub(crate) cache: &'a shadow_ide::CachedSelection,
+    pub(crate) dismissed: &'a mut std::collections::HashSet<u16>,
+}
+
 pub(crate) enum TurnDrive {
     /// The turn ran (or its submission failed): the caller `continue`s its
     /// idle loop.
@@ -678,6 +693,7 @@ pub(crate) fn resolved_display_text<'a>(
 pub(super) async fn snapshot_turn(
     line: &str,
     display_text: &str,
+    ide_summary: &str,
     origin: shadow_core::toolkit::QueuedOrigin,
     agent: &mut AgentLoop,
     model: &mut Model,
@@ -875,10 +891,16 @@ pub(super) async fn snapshot_turn(
         } else {
             display_text
         };
-        agent.submit_prompt_parts(effective_line, display, expansion.images, true)
+        agent.submit_prompt_parts(effective_line, display, ide_summary, expansion.images, true)
     } else {
         let display = resolved_display_text(display_text, operator_line, expansion.expanded);
-        agent.submit_prompt_parts(effective_line, display, expansion.images, false)
+        agent.submit_prompt_parts(
+            effective_line,
+            display,
+            ide_summary,
+            expansion.images,
+            false,
+        )
     };
     let prompt_event = match submit_result {
         Ok(event) => event,
@@ -1024,6 +1046,7 @@ pub(super) async fn snapshot_turn(
 pub(crate) async fn drive_turn(
     line: &str,
     display_text: &str,
+    ide_summary: &str,
     origin: shadow_core::toolkit::QueuedOrigin,
     agent: &mut AgentLoop,
     model: &mut Model,
@@ -1053,10 +1076,17 @@ pub(crate) async fn drive_turn(
     // source and the mid-turn alert drain channel.
     diag: Option<&shadow_debug::DiagShare>,
     diag_alert_rx: &mut tokio::sync::mpsc::UnboundedReceiver<shadow_debug::AlertRecord>,
+    ide: IdePillHandles<'_>,
 ) -> TurnDrive {
+    // Split once so the two busy-loop arms below see plain references.
+    let IdePillHandles {
+        cache: ide_cache,
+        dismissed: ide_pill_dismissed,
+    } = ide;
     match snapshot_turn(
         line,
         display_text,
+        ide_summary,
         origin,
         agent,
         model,
@@ -1101,6 +1131,8 @@ pub(crate) async fn drive_turn(
                 rewake_chain,
                 diag,
                 diag_alert_rx,
+                ide_cache,
+                ide_pill_dismissed,
             )
             .await
         }
@@ -1142,6 +1174,10 @@ pub(crate) async fn drive_loop(
     rewake_chain: &std::sync::Arc<std::sync::atomic::AtomicU32>,
     diag: Option<&shadow_debug::DiagShare>,
     diag_alert_rx: &mut tokio::sync::mpsc::UnboundedReceiver<shadow_debug::AlertRecord>,
+    // REQ-SHADOW-049-PILL: the busy select renders the input band too, so its
+    // two dismissal gestures need the same handles the idle editor uses.
+    ide_cache: &shadow_ide::CachedSelection,
+    ide_pill_dismissed: &mut std::collections::HashSet<u16>,
 ) -> TurnDrive {
     let TurnLive {
         rewake_notify,
@@ -1875,6 +1911,17 @@ pub(crate) async fn drive_loop(
                             prompt.replace_text(&text);
                         }
                     }
+                    // REQ-SHADOW-049-PILL: the pill is visible MID-TURN too
+                    // (the input band renders in both regimes), so the busy
+                    // loop must answer the same two dismissal gestures as the
+                    // idle editor. Backspace on an EMPTY buffer discards the
+                    // pill instead of a no-op.
+                    UiAction::DismissIdePill => {
+                        if let Some((key, _params)) = ide_cache.get_with_key() {
+                            ide_pill_dismissed.insert(key);
+                        }
+                        model.ide_pill = None;
+                    }
                     UiAction::CaretLeft => prompt.left(),
                     UiAction::CaretRight => prompt.right(),
                     UiAction::CaretHome => prompt.line_home(),
@@ -1884,7 +1931,18 @@ pub(crate) async fn drive_loop(
                     UiAction::Newline { eat_backslash } => prompt.newline(eat_backslash),
                     UiAction::Char(c) => prompt.insert(&c.to_string()),
                     UiAction::Insert(text) => prompt.insert(&text),
-                    UiAction::Backspace => prompt.backspace(),
+                    UiAction::Backspace => {
+                        // Same pill rule as the idle editor: an empty buffer's
+                        // Backspace answers the pill, never a silent no-op.
+                        if prompt.text().is_empty() && model.ide_pill.is_some() {
+                            if let Some((key, _params)) = ide_cache.get_with_key() {
+                                ide_pill_dismissed.insert(key);
+                            }
+                            model.ide_pill = None;
+                        } else {
+                            prompt.backspace();
+                        }
+                    }
                     UiAction::Submit(line) => {
                         // Contract 223 enqueue: an idle-only command refuses
                         // at enqueue time (the 192 refusal notice — the line

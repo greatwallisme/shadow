@@ -1521,6 +1521,7 @@ mod tests {
             kind: shadow_protocol::EventKind::UserPrompt {
                 text: "what did we decide about the cache prefix?".to_owned(),
                 display_text: String::new(),
+                ide_summary: String::new(),
                 images: Vec::new(),
             },
             origin: None,

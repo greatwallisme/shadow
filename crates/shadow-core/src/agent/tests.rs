@@ -13692,6 +13692,7 @@ async fn test_submit_parts_carries_text_display_and_images() {
         .submit_prompt_parts(
             "expanded body",
             "@a.rs",
+            "⧉ a.rs 第 1-3 行 · 3 行",
             vec![("image/png".to_owned(), "aGVsbG8=".to_owned())],
             false,
         )
@@ -13699,6 +13700,7 @@ async fn test_submit_parts_carries_text_display_and_images() {
     let EventKind::UserPrompt {
         text,
         display_text,
+        ide_summary,
         images,
     } = &event.kind
     else {
@@ -13706,6 +13708,10 @@ async fn test_submit_parts_carries_text_display_and_images() {
     };
     assert_eq!(text, "expanded body");
     assert_eq!(display_text, "@a.rs", "the operator's line rides along");
+    assert_eq!(
+        ide_summary, "⧉ a.rs 第 1-3 行 · 3 行",
+        "the IDE digest rides the same submission"
+    );
     assert_eq!(images.len(), 1, "the image part is carried");
     // One user message with a parts face (text + image), not two messages.
     let messages = loop_.messages();
@@ -13729,7 +13735,7 @@ async fn test_submit_parts_arms_expansion_face() {
     let context = Arc::new(ToolContext::new(cwd, std::env::temp_dir()));
     let mut loop_ = AgentLoop::new(provider, registry, context);
     loop_
-        .submit_prompt_parts("body", "/cmd", Vec::new(), true)
+        .submit_prompt_parts("body", "/cmd", "", Vec::new(), true)
         .expect("submits");
     assert!(
         loop_.hook_plane.take_prompt_expansion(),
@@ -13758,6 +13764,7 @@ async fn test_submit_parts_rejects_image_on_text_only_model_without_injecting() 
         .submit_prompt_parts(
             "hi",
             "",
+            "",
             vec![("image/png".to_owned(), "aGVsbG8=".to_owned())],
             false,
         )
@@ -13779,11 +13786,12 @@ async fn test_submit_parts_empty_degrades_to_plain_submit() {
     let context = Arc::new(ToolContext::new(cwd, std::env::temp_dir()));
     let mut loop_ = AgentLoop::new(provider, registry, context);
     let event = loop_
-        .submit_prompt_parts("plain", "", Vec::new(), false)
+        .submit_prompt_parts("plain", "", "", Vec::new(), false)
         .expect("submits");
     let EventKind::UserPrompt {
         text,
         display_text,
+        ide_summary,
         images,
     } = &event.kind
     else {
@@ -13794,9 +13802,13 @@ async fn test_submit_parts_empty_degrades_to_plain_submit() {
         display_text.is_empty(),
         "the plain form carries no display text"
     );
+    assert!(
+        ide_summary.is_empty(),
+        "the plain form carries no IDE digest — pre-pill sessions stay byte-identical"
+    );
     assert!(images.is_empty());
     let blank = loop_
-        .submit_prompt_parts("   ", "", Vec::new(), false)
+        .submit_prompt_parts("   ", "", "", Vec::new(), false)
         .expect_err("blank is still rejected");
     assert!(matches!(blank, super::LoopError::InvalidInject(_)));
 }
@@ -14267,7 +14279,7 @@ fn test_versioning_registers_permission_granted() {
     // provider_adapted kind at v31, the resource_alert kind at v32, the
     // destructive skill_tool_denied retirement at v33 / contract 234, and
     // the tool_call_finished end boundary at v34 / contract 236).
-    assert_eq!(shadow_protocol::CURRENT_SESSION_VERSION, 34);
+    assert_eq!(shadow_protocol::CURRENT_SESSION_VERSION, 35);
     let event = Event {
         seq: 2,
         ts: chrono::Utc::now(),
@@ -14442,7 +14454,7 @@ fn test_versioning_registers_turn_usage_event() {
     // hook_rewake completion kind at v30 / REQ-SHADOW-041, and the
     // tool_call_finished end boundary at v34 / contract 236). The kind
     // roundtrips through serde snake_case.
-    assert_eq!(shadow_protocol::CURRENT_SESSION_VERSION, 34);
+    assert_eq!(shadow_protocol::CURRENT_SESSION_VERSION, 35);
     let event = Event {
         seq: 1,
         ts: chrono::Utc::now(),
@@ -17947,6 +17959,7 @@ fn test_hook_event_unreachable_set_matches_rejection() {
                 shadow_hooks::HookEvent::UserPromptSubmit => EventKind::UserPrompt {
                     text: "t".to_owned(),
                     display_text: String::new(),
+                    ide_summary: String::new(),
                     images: Vec::new(),
                 },
                 shadow_hooks::HookEvent::PreToolUse => EventKind::ToolCall {

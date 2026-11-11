@@ -3973,6 +3973,7 @@ fn redact_event(event: &Event) -> Event {
         EventKind::UserPrompt {
             text,
             display_text,
+            ide_summary,
             images,
         } => EventKind::UserPrompt {
             // A user prompt can embed `api_key = sk-...` shaped text; the same
@@ -3980,6 +3981,11 @@ fn redact_event(event: &Event) -> Event {
             // it before export (contract 049 — both surfaces sanitize it).
             text: shadow_audit::sanitize_text(text),
             display_text: shadow_audit::sanitize_text(display_text),
+            // The IDE digest names a FILE PATH (workspace content, not
+            // operator prose) and rides the same scrub: a path is
+            // repo-controlled and the export face must not become the one
+            // place it slips through unredacted.
+            ide_summary: shadow_audit::sanitize_text(ide_summary),
             // The redacted export face (contract 181): the projection IS the
             // export, so image payloads ride it verbatim like the session
             // JSONL face (the audit record face is the one that redacts).
@@ -4466,6 +4472,7 @@ mod tests {
             kind: EventKind::UserPrompt {
                 text: format!("concurrent {n}"),
                 display_text: String::new(),
+                ide_summary: String::new(),
                 images: Vec::new(),
             },
             origin: None,
@@ -6058,6 +6065,7 @@ mod tests {
             kind: EventKind::UserPrompt {
                 text: text.to_owned(),
                 display_text: String::new(),
+                ide_summary: String::new(),
                 images: Vec::new(),
             },
             origin: None,
@@ -6481,6 +6489,7 @@ mod tests {
                     kind: EventKind::UserPrompt {
                         text: "hi".to_owned(),
                         display_text: String::new(),
+                        ide_summary: String::new(),
                         images: Vec::new(),
                     },
                     origin: None,
@@ -6542,6 +6551,7 @@ mod tests {
                     kind: EventKind::UserPrompt {
                         text: "parent prompt".to_owned(),
                         display_text: String::new(),
+                        ide_summary: String::new(),
                         images: Vec::new(),
                     },
                     origin: None,
@@ -6564,6 +6574,7 @@ mod tests {
                     kind: EventKind::UserPrompt {
                         text: "api_key = sk-branch-secret".to_owned(),
                         display_text: String::new(),
+                        ide_summary: String::new(),
                         images: Vec::new(),
                     },
                     origin: None,
@@ -6776,6 +6787,7 @@ mod tests {
             kind: EventKind::UserPrompt {
                 text: "go".to_owned(),
                 display_text: String::new(),
+                ide_summary: String::new(),
                 images: Vec::new(),
             },
             origin: None,
@@ -6826,6 +6838,7 @@ mod tests {
             kind: EventKind::UserPrompt {
                 text: "go".to_owned(),
                 display_text: String::new(),
+                ide_summary: String::new(),
                 images: Vec::new(),
             },
             origin: None,
@@ -7063,6 +7076,7 @@ mod tests {
             kind: EventKind::UserPrompt {
                 text: "external".to_owned(),
                 display_text: String::new(),
+                ide_summary: String::new(),
                 images: Vec::new(),
             },
             origin: None,
@@ -7289,6 +7303,7 @@ mod tests {
                     kind: EventKind::UserPrompt {
                         text: "the api_key=sk-abc123 was rejected".to_owned(),
                         display_text: String::new(),
+                        ide_summary: String::new(),
                         images: Vec::new(),
                     },
                     origin: None,
@@ -7424,6 +7439,7 @@ mod tests {
                     // display_text revision): the export face must
                     // sanitize BOTH text faces, not only the model one.
                     display_text: "op note api_key=sk-up223".to_owned(),
+                    ide_summary: String::new(),
                     images: vec![],
                 },
                 "sk-up222",
@@ -8329,6 +8345,7 @@ mod tests {
                 kind: EventKind::UserPrompt {
                     text: bearer.to_owned(),
                     display_text: String::new(),
+                    ide_summary: String::new(),
                     images: Vec::new(),
                 },
                 origin: None,
@@ -8833,6 +8850,7 @@ mod tests {
             parent(EventKind::UserPrompt {
                 text: "delegate".to_owned(),
                 display_text: String::new(),
+                ide_summary: String::new(),
                 images: Vec::new(),
             }),
             child(EventKind::SubagentStart {
@@ -8960,6 +8978,7 @@ mod tests {
                     kind: EventKind::UserPrompt {
                         text: "next".to_owned(),
                         display_text: String::new(),
+                        ide_summary: String::new(),
                         images: Vec::new(),
                     },
                     origin: None,
@@ -9116,6 +9135,7 @@ mod tests {
                 kind: EventKind::UserPrompt {
                     text: "what is this".to_owned(),
                     display_text: String::new(),
+                    ide_summary: String::new(),
                     images: vec![shadow_protocol::UserImagePart {
                         media_type: "image/png".to_owned(),
                         data_base64: "aGVsbG8=".to_owned(),
@@ -9148,6 +9168,7 @@ mod tests {
             kind: EventKind::UserPrompt {
                 text: text.to_owned(),
                 display_text: String::new(),
+                ide_summary: String::new(),
                 images: Vec::new(),
             },
             origin: None,
@@ -9494,7 +9515,8 @@ mod tests {
         assert_eq!(
             loaded.migrated,
             vec![
-                14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34
+                14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34,
+                35
             ],
             "exactly the v14..v34 steps apply (v33 rewrites the retired skill_tool_denied rows, v34 is the additive end boundary)"
         );
@@ -9536,7 +9558,7 @@ mod tests {
         assert_eq!(
             loaded.migrated,
             vec![
-                17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34
+                17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35
             ],
             "exactly the v17 + v18 + v19 + v20 + v21 + v22 + v23 + v24 + v25 + v26 + v27 + v28 + v29 + v30 + v31 + v32 identity steps apply"
         );
@@ -9589,7 +9611,7 @@ mod tests {
         assert_eq!(
             loaded.migrated,
             vec![
-                18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34
+                18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35
             ],
             "exactly the v18 + v19 + v20 + v21 + v22 + v23 + v24 + v25 + v26 + v27 + v28 + v29 + v30 + v31 + v32 identity steps apply"
         );
@@ -9668,9 +9690,9 @@ mod tests {
         assert_eq!(
             loaded.migrated,
             vec![
-                15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34
+                15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35
             ],
-            "exactly the v15..v34 steps apply (v33 rewrites the retired skill_tool_denied rows, v34 is the additive end boundary)"
+            "exactly the v15..v35 steps apply (v33 rewrites the retired skill_tool_denied rows, v34/v35 are additive)"
         );
         assert_eq!(
             loaded.header.version.0,
@@ -10466,6 +10488,7 @@ mod tests {
                     kind: shadow_protocol::EventKind::UserPrompt {
                         text: "hi".to_owned(),
                         display_text: String::new(),
+                        ide_summary: String::new(),
                         images: Vec::new(),
                     },
                     origin: None,
@@ -10623,6 +10646,7 @@ mod tests {
             kind: EventKind::UserPrompt {
                 text: text.to_owned(),
                 display_text: String::new(),
+                ide_summary: String::new(),
                 images: Vec::new(),
             },
             origin: None,

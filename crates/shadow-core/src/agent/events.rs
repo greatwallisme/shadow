@@ -820,18 +820,20 @@ impl AgentLoop {
     /// ONLY persistence face for an uploaded image, replayed on resume.
     #[must_use]
     pub fn user_prompt_event(&self, text: &str, images: Vec<UserImagePart>) -> Event {
-        self.user_prompt_event_with_display(text, String::new(), images)
+        self.user_prompt_event_with_display(text, String::new(), String::new(), images)
     }
 
     /// Builds a `UserPrompt` event with a separate operator-facing display
-    /// text (what the operator actually typed, before harness-side expansion).
-    /// When `display_text` is empty the event degenerates to the plain form
-    /// (`display_text` is skipped in serialization).
+    /// text (what the operator actually typed, before harness-side expansion)
+    /// and the IDE digest line the timeline renders under it
+    /// (REQ-SHADOW-049-PILL). When either string is empty its field is skipped
+    /// in serialization, so a plain prompt keeps the pre-existing byte shape.
     #[must_use]
     pub fn user_prompt_event_with_display(
         &self,
         text: &str,
         display_text: String,
+        ide_summary: String,
         images: Vec<UserImagePart>,
     ) -> Event {
         Event {
@@ -841,6 +843,7 @@ impl AgentLoop {
             kind: EventKind::UserPrompt {
                 text: text.to_owned(),
                 display_text,
+                ide_summary,
                 images,
             },
             origin: None,
@@ -857,11 +860,15 @@ impl AgentLoop {
     /// type-level single entry for prompt submission, replacing the scattered
     /// inject+persist call-site convention.
     ///
-    /// The three faces a submission can carry, all on this one call:
+    /// The four faces a submission can carry, all on this one call:
     ///
     /// * `text` — what the model receives (possibly an expansion product);
     /// * `display_text` — what the operator typed, rendered by the TUI instead
     ///   of the model text; empty degenerates to the plain form;
+    /// * `ide_summary` — the one-line dim digest of the IDE selection this
+    ///   submission carried (REQ-SHADOW-049-PILL), rendered under the operator's
+    ///   words; empty for a submission with no IDE context, which keeps the
+    ///   pre-existing serialized shape;
     /// * `images` — image parts forming ONE user message with the text (an
     ///   empty list is the text-only case).
     ///
@@ -878,6 +885,7 @@ impl AgentLoop {
         &mut self,
         text: &str,
         display_text: &str,
+        ide_summary: &str,
         images: Vec<(String, String)>,
         expanded: bool,
     ) -> Result<Event, LoopError> {
@@ -928,7 +936,12 @@ impl AgentLoop {
                 data_base64,
             })
             .collect();
-        Ok(self.user_prompt_event_with_display(text, display_text.to_owned(), event_images))
+        Ok(self.user_prompt_event_with_display(
+            text,
+            display_text.to_owned(),
+            ide_summary.to_owned(),
+            event_images,
+        ))
     }
 
     /// Submits a prompt that is the product of an expansion (contract 229,
@@ -948,7 +961,7 @@ impl AgentLoop {
     /// Returns [`LoopError::InvalidInject`] under the same conditions as
     /// [`Self::submit_prompt`].
     pub fn submit_prompt(&mut self, text: &str) -> Result<Event, LoopError> {
-        self.submit_prompt_parts(text, "", Vec::new(), false)
+        self.submit_prompt_parts(text, "", "", Vec::new(), false)
     }
 
     /// Submits a prompt that is the product of an expansion (contract 229,
@@ -972,7 +985,7 @@ impl AgentLoop {
         text: &str,
         display_text: &str,
     ) -> Result<Event, LoopError> {
-        self.submit_prompt_parts(text, display_text, Vec::new(), true)
+        self.submit_prompt_parts(text, display_text, "", Vec::new(), true)
     }
 
     /// Submits a prompt carrying image parts (contract 181) — the image
@@ -990,6 +1003,6 @@ impl AgentLoop {
         text: &str,
         images: Vec<(String, String)>,
     ) -> Result<Event, LoopError> {
-        self.submit_prompt_parts(text, "", images, false)
+        self.submit_prompt_parts(text, "", "", images, false)
     }
 }

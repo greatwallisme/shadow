@@ -601,6 +601,7 @@ fn test_checkpoint_disabled_engine_stands_down() {
         kind: EventKind::UserPrompt {
             text: "hi".to_owned(),
             display_text: String::new(),
+            ide_summary: String::new(),
             images: Vec::new(),
         },
         origin: None,

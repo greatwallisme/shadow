@@ -444,6 +444,7 @@ fn seed_turn(fixture: &ServeFixture, marker: &str) -> String {
         kind: shadow_protocol::EventKind::UserPrompt {
             text: "please answer".to_owned(),
             display_text: String::new(),
+            ide_summary: String::new(),
             images: Vec::new(),
         },
         origin: None,

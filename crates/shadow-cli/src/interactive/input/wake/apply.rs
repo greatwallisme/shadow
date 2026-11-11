@@ -11,11 +11,11 @@
 //! [`land`] without leaving this module's caller.
 
 use super::super::super::{
-    DrawDecision, IdleWake, RouteOutcome, TurnDrive, WakeKind, delegation_completion_body,
-    delegation_wake_admits, drive_turn, idle_approval_wake, log_rewake_events,
-    rebuild_completion_sources, record_drained_submission, register_mcp_prompt_commands,
-    render_policy, rewake_bodies_from, submit_route, swap_command_table, sync_question_dialog,
-    toolset_changed_notices,
+    DrawDecision, IdePillHandles, IdleWake, RouteOutcome, TurnDrive, WakeKind,
+    delegation_completion_body, delegation_wake_admits, drive_turn, idle_approval_wake,
+    log_rewake_events, rebuild_completion_sources, record_drained_submission,
+    register_mcp_prompt_commands, render_policy, rewake_bodies_from, submit_route,
+    swap_command_table, sync_question_dialog, toolset_changed_notices,
 };
 use super::{KeyCtx, Wake};
 
@@ -593,6 +593,7 @@ async fn rewake(ctx: &mut KeyCtx<'_>) -> std::io::Result<Wake> {
                 match drive_turn(
                     &effective,
                     "",
+                    "",
                     entry.origin,
                     agent,
                     model,
@@ -620,6 +621,10 @@ async fn rewake(ctx: &mut KeyCtx<'_>) -> std::io::Result<Wake> {
                     rewake_chain,
                     diag.as_ref(),
                     diag_alert_rx,
+                    IdePillHandles {
+                        cache: ctx.ide_cache,
+                        dismissed: ctx.ide_pill_dismissed,
+                    },
                 )
                 .await
                 {
@@ -631,10 +636,12 @@ async fn rewake(ctx: &mut KeyCtx<'_>) -> std::io::Result<Wake> {
             RouteOutcome::TurnWithDisplay {
                 model_text,
                 display_text,
+                ide_summary,
             } => {
                 match drive_turn(
                     &model_text,
                     &display_text,
+                    &ide_summary,
                     entry.origin,
                     agent,
                     model,
@@ -662,6 +669,10 @@ async fn rewake(ctx: &mut KeyCtx<'_>) -> std::io::Result<Wake> {
                     rewake_chain,
                     diag.as_ref(),
                     diag_alert_rx,
+                    IdePillHandles {
+                        cache: ctx.ide_cache,
+                        dismissed: ctx.ide_pill_dismissed,
+                    },
                 )
                 .await
                 {

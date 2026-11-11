@@ -633,7 +633,7 @@ mod tests {
             })
             .collect();
         assert!(
-            chunks.iter().all(|c| c.is_ok()),
+            chunks.iter().all(Result::is_ok),
             "no null-sequence frame may fail the stream: {chunks:?}"
         );
         assert_eq!(texts, vec!["hi"]);

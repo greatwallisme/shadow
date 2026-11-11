@@ -26,7 +26,8 @@ pub use lock::{
 };
 pub use protocol::{JsonRpcMessage, SelectionChangedParams};
 pub use selection::{
-    CachedSelection, IDE_TEXT_BUDGET_CHARS, SelectionSnapshot, render_ide_context,
+    CachedSelection, IDE_TEXT_BUDGET_CHARS, PILL_INNER_CHARS, SelectionSnapshot, pill_label,
+    render_ide_context, timeline_summary,
 };
 
 /// The directory (under the user's home) where IDE extensions write lock

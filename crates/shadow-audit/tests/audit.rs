@@ -67,6 +67,7 @@ fn test_audit_export() {
             EventKind::UserPrompt {
                 text: "hello".to_owned(),
                 display_text: String::new(),
+                ide_summary: String::new(),
                 images: Vec::new(),
             },
         ),
@@ -368,6 +369,7 @@ fn test_audit_rollout_projection_same_set() {
         EventKind::UserPrompt {
             text: "hi".into(),
             display_text: String::new(),
+            ide_summary: String::new(),
             images: Vec::new(),
         },
         EventKind::Error {
@@ -839,6 +841,7 @@ fn test_export_bytes_newline_terminated() {
         EventKind::UserPrompt {
             text: "q".to_owned(),
             display_text: String::new(),
+            ide_summary: String::new(),
             images: Vec::new(),
         },
     )];
@@ -1073,6 +1076,7 @@ fn audit_family_cases() -> Vec<(&'static str, EventKind, &'static str, WitnessEx
             EventKind::UserPrompt {
                 text: "note api_key=sk-up222".to_owned(),
                 display_text: String::new(),
+                ide_summary: String::new(),
                 images: vec![],
             },
             "sk-up222",
@@ -1574,6 +1578,7 @@ fn test_record_carries_event_timestamp() {
         EventKind::UserPrompt {
             text: "hello".to_owned(),
             display_text: String::new(),
+            ide_summary: String::new(),
             images: Vec::new(),
         },
     ))

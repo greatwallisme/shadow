@@ -39,7 +39,7 @@ shadow 在终端运行，对用户正在编辑器里看什么文件、选中哪�
 
 [REQ-SHADOW-049-IDE-CMD] shadow MUST 提供 `/ide` 斜杠命令，三态行为：（a）无锁文件 → 提示安装扩展，给出 marketplace 或 VSIX 路径；（b）有锁文件但未连接 → 尝试连接，成功则显示当前文件/选区状态，失败则报出原因；（c）已连接 → 显示当前缓存选区信息，用户确认后断开连接。
 
-[REQ-SHADOW-049-STATUS] TUI 状态栏在 IDE 已连接时 MUST 显示 `ide: <文件名>`；有选区时追加行范围（如 `ide: main.rs:10-15`）。断开时移除该标记。
+[REQ-SHADOW-049-STATUS] TUI 页脚 MUST NOT 显示 IDE 标记。IDE 连接状态与当前文件/选区 MUST 由输入栏 pill 承载（见 REQ-SHADOW-049-PILL）；`/ide` 是唯一的状态查询面。
 
 ### 安全约束
 
@@ -58,5 +58,6 @@ shadow 在终端运行，对用户正在编辑器里看什么文件、选中哪�
 - REQ-SHADOW-049-INJECT
 - REQ-SHADOW-049-IDE-CMD
 - REQ-SHADOW-049-STATUS
+- REQ-SHADOW-049-PILL
 - REQ-SHADOW-049-AUTH
 - REQ-SHADOW-049-LOOPBACK

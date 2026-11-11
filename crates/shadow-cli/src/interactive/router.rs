@@ -80,6 +80,11 @@ pub enum UiAction {
     OpenSubagentView,
     /// Cycle the runtime permission mode (shift+tab, contract 182).
     CycleMode,
+    /// Discard the IDE selection pill without touching the prompt buffer
+    /// (REQ-SHADOW-049-PILL). Triggered by `Ctrl+X`, or by Backspace on an
+    /// empty buffer. A display-only action: the buffer text and the caret
+    /// stay exactly where they were.
+    DismissIdePill,
     /// No action (e.g. the first Ctrl-C armed the exit confirmation).
     None,
 }
@@ -220,6 +225,16 @@ pub(crate) fn key_router(
         {
             state.exit_pending = false;
             UiAction::ToggleLatestTool
+        }
+        // Ctrl+X discards the IDE selection pill (REQ-SHADOW-049-PILL).
+        // shadow has no footer-selection mechanism like the reference
+        // implementation's (`footer:next` + `x`), so the dismissal needs a
+        // key of its own. The buffer is untouched — the pill was never in it.
+        Event::Key(key)
+            if key.code == KeyCode::Char('x') && key.modifiers.contains(KeyModifiers::CONTROL) =>
+        {
+            state.exit_pending = false;
+            UiAction::DismissIdePill
         }
         // Ctrl-T toggles the session task panel (contract 174 revision,
         // 2026-09-24; the CC todo-toggle-panel parity — standard key event,

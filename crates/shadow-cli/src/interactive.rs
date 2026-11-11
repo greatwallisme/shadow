@@ -56,8 +56,8 @@ pub(crate) use commands::{
 // The turn-driving cluster is re-exported at the parent path (same rule as
 // the session and command clusters: a file boundary, not an API boundary).
 pub(crate) use turn_feed::{
-    TurnDrive, delegation_completion_body, delegation_wake_admits, drive_turn, log_rewake_events,
-    persist_exit_batch, rewake_bodies_from,
+    IdePillHandles, TurnDrive, delegation_completion_body, delegation_wake_admits, drive_turn,
+    log_rewake_events, persist_exit_batch, rewake_bodies_from,
 };
 
 // The submit/command-table cluster is re-exported at the parent path (same
@@ -101,11 +101,23 @@ fn sync_frame(
     router: RouterState,
     menu: Option<&crate::completion::MenuState>,
     ide_cache: &shadow_ide::CachedSelection,
+    ide_pill_dismissed: &std::collections::HashSet<u16>,
 ) {
-    // REQ-SHADOW-049-STATUS: refresh the IDE status segment from the shared
-    // selection cache every frame — `None` when disconnected/no file, so the
-    // footer degrades away (byte-identical pre-IDE frames).
-    model.ide_status = ide_cache.status_bar_fragment();
+    // REQ-SHADOW-049-PILL: the input-band pill tracks the shared selection
+    // cache every frame. `None` when disconnected / no file / the operator
+    // dismissed THIS window's selection, so the input row degrades to its
+    // pre-IDE byte shape.
+    //
+    // The pill is a DISPLAY prefix only: `model.prompt` below is the raw
+    // buffer, so `/`, `@`, skill and path completion keep scanning exactly
+    // what the operator typed (REQ-SHADOW-049-PILL-SCAN).
+    let snapshot = ide_cache.get_with_key();
+    model.ide_pill = snapshot.as_ref().and_then(|(key, params)| {
+        if ide_pill_dismissed.contains(key) {
+            return None;
+        }
+        shadow_ide::pill_label(&Some(params.clone()))
+    });
     model.prompt.clear();
     model.prompt.push_str(prompt.text());
     model.prompt_caret = prompt.cursor();
@@ -2249,6 +2261,12 @@ async fn event_loop(
     let mut exec_counter: u64 = 0;
     // REQ-SHADOW-047: the alert arm's open gate (closed-channel hot-spin guard).
     let mut diag_alerts_open = true;
+    // REQ-SHADOW-049-PILL: the per-connection keys whose pill the operator
+    // dismissed. Keyed by PORT rather than by snapshot signature so a fresh
+    // editor event on the SAME window does not resurrect a pill that was
+    // explicitly thrown away (the reference implementation suppresses on
+    // `dismissIdeSelection` the same way).
+    let mut ide_pill_dismissed: std::collections::HashSet<u16> = std::collections::HashSet::new();
 
     // Every exit breaks out of THIS loop so the retirement tail below runs:
     // the field doc promises "session teardown retires the whole set", and a
@@ -2272,6 +2290,7 @@ async fn event_loop(
             router,
             menu.as_ref(),
             &ide_cache,
+            &ide_pill_dismissed,
         );
         terminal.draw(|frame| renderer.draw(frame, model))?;
         // The exit confirmation auto-disarms after a few seconds without a
@@ -2307,6 +2326,7 @@ async fn event_loop(
                 menu: &mut menu,
                 completion_dirty: &mut completion_dirty,
                 last_key_at: &mut last_key_at,
+                ide_pill_dismissed: &mut ide_pill_dismissed,
                 memory_rx: &mut memory_rx,
                 diag_alerts_open: &mut diag_alerts_open,
                 additional_signal_rx: &mut additional_signal_rx,
@@ -2397,6 +2417,7 @@ async fn event_loop(
                 menu: &mut menu,
                 completion_dirty: &mut completion_dirty,
                 last_key_at: &mut last_key_at,
+                ide_pill_dismissed: &mut ide_pill_dismissed,
                 memory_rx: &mut memory_rx,
                 diag_alerts_open: &mut diag_alerts_open,
                 additional_signal_rx: &mut additional_signal_rx,
@@ -2484,9 +2505,15 @@ pub(crate) enum RouteOutcome {
     /// is what the operator actually typed (rendered by the TUI instead of
     /// the model text). Used for skill expansions and `<ide-context>`
     /// injections where the display and model faces diverge.
+    ///
+    /// `ide_summary` is the one-line dim digest of the IDE selection this
+    /// submission carried (REQ-SHADOW-049-PILL): it rides the `UserPrompt`
+    /// event so the timeline can record what was attached without replaying
+    /// the selected text. Empty when the submission carried no selection.
     TurnWithDisplay {
         model_text: String,
         display_text: String,
+        ide_summary: String,
     },
     /// The line was fully handled; the caller `continue`s its loop.
     Handled,
@@ -4183,7 +4210,8 @@ mod tests {
         prompt.insert("a\r意");
         assert_eq!(prompt.cursor(), "a\r意".len());
         let area = ratatui::layout::Rect::new(0, 20, 80, 5);
-        let caret = shadow_tui::render::caret_at_offset(area, prompt.text(), prompt.cursor(), 0);
+        let caret =
+            shadow_tui::render::caret_at_offset(area, prompt.text(), prompt.cursor(), 0, None);
         assert!(
             caret.is_some(),
             "the caret still projects after a bare-CR paste"
@@ -5335,6 +5363,7 @@ mod tests {
                     kind: shadow_protocol::EventKind::UserPrompt {
                         text: "prior prompt".to_owned(),
                         display_text: String::new(),
+                        ide_summary: String::new(),
                         images: Vec::new(),
                     },
                     origin: None,
@@ -9324,6 +9353,7 @@ mod tests {
                 shadow_protocol::EventKind::UserPrompt {
                     text: "hello".to_owned(),
                     display_text: String::new(),
+                    ide_summary: String::new(),
                     images: Vec::new(),
                 },
             ),
@@ -9511,6 +9541,7 @@ mod tests {
                 shadow_protocol::EventKind::UserPrompt {
                     text: "hello".to_owned(),
                     display_text: String::new(),
+                    ide_summary: String::new(),
                     images: Vec::new(),
                 },
             ),
@@ -14294,6 +14325,7 @@ mod tests {
             kind: shadow_protocol::EventKind::UserPrompt {
                 text: text.to_owned(),
                 display_text: String::new(),
+                ide_summary: String::new(),
                 images: Vec::new(),
             },
             origin: None,
@@ -15305,6 +15337,7 @@ mod tests {
             super::RouteOutcome::TurnWithDisplay {
                 model_text,
                 display_text,
+                ..
             } => {
                 assert!(
                     model_text.contains("<ide-context>"),
@@ -15344,6 +15377,7 @@ mod tests {
             super::RouteOutcome::TurnWithDisplay {
                 model_text,
                 display_text,
+                ..
             } => {
                 assert!(
                     model_text.contains("current file: /p/lib.rs"),
@@ -15394,6 +15428,7 @@ mod tests {
             super::RouteOutcome::TurnWithDisplay {
                 model_text,
                 display_text,
+                ..
             } => {
                 assert!(
                     model_text.contains("current file: /p/b.rs"),
@@ -15426,6 +15461,7 @@ mod tests {
             super::RouteOutcome::TurnWithDisplay {
                 model_text,
                 display_text,
+                ..
             } => {
                 assert!(
                     model_text.contains("<ide-context>"),
@@ -15525,6 +15561,7 @@ mod tests {
         let super::RouteOutcome::TurnWithDisplay {
             model_text,
             display_text,
+            ide_summary,
         } = outcome
         else {
             panic!("a prompt drives a turn");
@@ -15537,6 +15574,111 @@ mod tests {
         assert!(
             !display_text.contains("ide-context"),
             "no block text in the display face"
+        );
+        // REQ-SHADOW-049-PILL: the digest is a FACT line (file, range, count)
+        // — never the block, and never a promise about injection.
+        assert_eq!(
+            ide_summary, "⧉ main.rs 第 10-15 行 · 6 行",
+            "the digest names the file, the 1-based range and the count"
+        );
+        assert!(
+            !ide_summary.contains("ide-context"),
+            "the digest is not the block"
+        );
+    }
+
+    /// REQ-SHADOW-049-PILL-SCAN: the pill is a DISPLAY prefix and must not
+    /// reach any scan input. This is the operator's hard constraint: a pure
+    /// decoration that leaked into the buffer would make `/co` stop matching
+    /// `/commit` and `@src` stop matching `src/`.
+    ///
+    /// The assertion is BYTE EQUALITY of what each scanner receives, not "the
+    /// pill does not look like a path": the scanners read `prompt.text()`, and
+    /// the pill lives on `Model::ide_pill`, so the two must never converge.
+    #[test]
+    fn test_completion_scan_input_excludes_ide_pill() {
+        // The completion refresh is handed `prompt.text()` and `prompt.cursor()`
+        // — the buffer, never the model. A pill on the model is therefore
+        // invisible to it by construction; this pins the call shape so a
+        // future refactor cannot start feeding it the rendered row.
+        let source =
+            std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/src/interactive.rs"))
+                .expect("interactive source readable");
+        let non_test = source.split("\n#[cfg(test)]").next().unwrap_or(&source);
+        assert!(
+            non_test.contains("crate::completion::refresh_detailed(prompt.text(), prompt.cursor()"),
+            "the completion scan reads the BUFFER"
+        );
+        for banned in [
+            "refresh_detailed(model.prompt",
+            "refresh_detailed(&model.ide_pill",
+            "refresh_detailed(input_lines",
+        ] {
+            assert!(
+                !non_test.contains(banned),
+                "the completion scan must never read a rendered/pill face: {banned}"
+            );
+        }
+    }
+
+    /// REQ-SHADOW-049-PILL-SCAN: the mention scanner reads the operator's
+    /// LINE, and the pill is not part of any line it can be handed.
+    #[test]
+    fn test_mention_scan_input_excludes_ide_pill() {
+        use shadow_tui::complete::mentions_in;
+        let pill = "[\u{29C9} 12 lines selected] ";
+        let line = "@src/ma";
+        // What the scanner sees is the buffer verbatim.
+        let tokens = mentions_in(line);
+        assert_eq!(tokens.len(), 1, "{tokens:?}");
+        assert_eq!(tokens[0].path, "src/ma");
+        // Prepending the pill shifts every offset by its length. The path
+        // still parses (an `@` is a mention wherever it starts a word), but
+        // the SPANS move — and those spans are what Tab-apply and the caret
+        // use to replace the right range. A shifted span silently rewrites
+        // the wrong slice of the line, so the byte-exact input is the
+        // invariant that matters.
+        let leaked = format!("{pill}{line}");
+        let leaked_tokens = mentions_in(&leaked);
+        let plain = mentions_in(line);
+        assert_eq!(
+            leaked_tokens.first().map(|t| t.path.as_str()),
+            plain.first().map(|t| t.path.as_str()),
+            "the PATH survives a prefix"
+        );
+        assert_ne!(
+            leaked_tokens.first().map(|t| t.start),
+            plain.first().map(|t| t.start),
+            "but the SPANS shift by the pill's length — the reason the scan \
+             input must stay byte-identical"
+        );
+    }
+
+    /// REQ-SHADOW-049-PILL-SCAN: the submit router decides on the LINE, so a
+    /// pill cannot turn a prompt into a command (or the reverse).
+    #[test]
+    fn test_route_decision_ignores_ide_pill() {
+        // The router is a pure function of the line; the pill is not a
+        // parameter of it. Pin both faces of the decision.
+        assert!(
+            matches!(super::route_submit("/ide"), super::SubmitRoute::Ide(_)),
+            "a slash line routes as the host command"
+        );
+        assert!(
+            matches!(
+                super::route_submit("\u{89e3}\u{91ca}\u{4e00}\u{4e0b}"),
+                super::SubmitRoute::Prompt
+            ),
+            "a plain line routes as a prompt"
+        );
+        // The pill as a PREFIX would change the first decision — proof the
+        // leak matters, and proof the router never sees it.
+        assert!(
+            matches!(
+                super::route_submit("[\u{29C9} 12 lines selected] /ide"),
+                super::SubmitRoute::Prompt
+            ),
+            "a pill-prefixed command would degrade to a prompt — the leak this test exists to prevent"
         );
     }
 
@@ -15600,6 +15742,7 @@ mod tests {
             super::RouteOutcome::TurnWithDisplay {
                 model_text,
                 display_text,
+                ..
             } => {
                 assert_eq!(
                     model_text, "remember this: ship the release",
@@ -17525,6 +17668,7 @@ mod tests {
                         kind: shadow_protocol::EventKind::UserPrompt {
                             text: format!("user message {seq} first line"),
                             display_text: String::new(),
+                            ide_summary: String::new(),
                             images: Vec::new(),
                         },
                         origin: None,
@@ -17647,6 +17791,7 @@ mod tests {
                 kind: shadow_protocol::EventKind::UserPrompt {
                     text: format!("user message {seq} {}", "long first line ".repeat(8)),
                     display_text: String::new(),
+                    ide_summary: String::new(),
                     images: Vec::new(),
                 },
                 origin: None,
@@ -17715,6 +17860,7 @@ mod tests {
             kind: shadow_protocol::EventKind::UserPrompt {
                 text: "kept prompt".to_owned(),
                 display_text: String::new(),
+                ide_summary: String::new(),
                 images: Vec::new(),
             },
             origin: None,
@@ -17743,6 +17889,7 @@ mod tests {
         let mut blocks = std::collections::VecDeque::new();
         blocks.push_back(shadow_tui::render::TimelineBlock::User {
             text: "second".to_owned(),
+            ide_summary: String::new(),
             height: shadow_tui::render::BlockHeight::default(),
             seq: 2,
         });
@@ -17826,6 +17973,7 @@ mod tests {
             kind: shadow_protocol::EventKind::UserPrompt {
                 text: text.to_owned(),
                 display_text: String::new(),
+                ide_summary: String::new(),
                 images: Vec::new(),
             },
             origin: None,

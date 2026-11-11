@@ -146,6 +146,7 @@ pub(crate) async fn mcp_prompt_expansion(
             Some(RouteOutcome::TurnWithDisplay {
                 model_text: expanded,
                 display_text: line.to_owned(),
+                ide_summary: String::new(),
             })
         }
         Err(e) => {

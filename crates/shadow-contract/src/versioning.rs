@@ -829,6 +829,19 @@ pub fn shipped_changelog() -> ChangeLog {
         "session: additive event kind only — header identity, no data migration",
     )
     .expect("shipped session v34 migration registers");
+    // REQ-SHADOW-049-PILL: `user_prompt` gains the optional `ide_summary`
+    // field — the one-line dim digest the timeline renders under the
+    // operator's own words. Purely additive (serde default), so a pre-v35
+    // line deserializes an empty summary and renders exactly as before.
+    log.register(
+        BreakingChange {
+            version: 35,
+            surface: Surface::Session,
+            description: "ide selection digest: user_prompt ide_summary field".to_owned(),
+        },
+        "session: additive field only — header identity, no data migration",
+    )
+    .expect("shipped session v35 migration registers");
     // Contract 205: the CLI surface gains the `--minimal` global flag (the
     // folded startup profile, accepted on every mode including serve).
     // Additive flag only — no data migration.

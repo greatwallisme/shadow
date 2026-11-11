@@ -323,7 +323,23 @@ pub use uri::{file_path, file_url};
 /// step is an identity on the header, and writing into a pre-v34 file omits
 /// the line (a bounded observability loss: the same duration still rides the
 /// result).
-pub const CURRENT_SESSION_VERSION: u32 = 34;
+///
+/// v34 -> v35 is an ADDITIVE FIELD (REQ-SHADOW-049-PILL): `user_prompt`
+/// gains the optional `ide_summary` string — the one-line dim digest the
+/// timeline renders under the operator's own words. It is additive
+/// serde-default, so a pre-v35 file deserializes an empty summary and renders
+/// exactly as before (no digest row), and a v35 writer appending into a
+/// pre-v35 file simply omits the key — the `duration_ms` / `notice`
+/// precedent, an identity on the header.
+pub const CURRENT_SESSION_VERSION: u32 = 35;
+
+/// The wire version that introduced the IDE digest fields (REQ-SHADOW-049-PILL):
+/// `user_prompt.ide_summary` — the one-line dim digest the timeline renders
+/// under the operator's words, and the same single source the input-band pill
+/// and the submit path read. Purely additive serde-default, so readers need no
+/// vintage gate for correctness; the constant documents the surface boundary
+/// and anchors the migration registration and tests.
+pub const SESSION_VERSION_IDE_SUMMARY: u32 = 35;
 
 /// The wire version that introduced the runtime resource-alert kind
 /// (REQ-SHADOW-047): `resource_alert`. NEW vocabulary, not an additive

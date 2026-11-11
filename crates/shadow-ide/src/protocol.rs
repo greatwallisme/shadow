@@ -95,6 +95,22 @@ impl SelectionChangedParams {
         self.selection.end.line + 1
     }
 
+    /// How many lines this selection covers, as a 1-based CLOSED range.
+    ///
+    /// The pill, the timeline digest and the injected block must agree on this
+    /// number (REQ-SHADOW-049-PILL): computing `end - start` in one place and
+    /// `end - start + 1` in another is how a "12 lines" pill ends up beside an
+    /// 11-line block. A file-only snapshot (`isEmpty`) covers one line — the
+    /// cursor's own.
+    #[must_use]
+    pub fn selection_line_count(&self) -> u32 {
+        self.selection
+            .end
+            .line
+            .saturating_sub(self.selection.start.line)
+            + 1
+    }
+
     /// Short display: `<file-name>` or `<file-name>:<start>-<end>`.
     #[must_use]
     pub fn display_summary(&self) -> String {

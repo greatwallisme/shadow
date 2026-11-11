@@ -415,6 +415,19 @@ pub enum EventKind {
         /// Old session files without it deserialize empty.
         #[serde(default, skip_serializing_if = "String::is_empty")]
         display_text: String,
+        /// The one-line dim digest of the IDE selection this submission
+        /// carried, rendered under the operator's own words
+        /// (REQ-SHADOW-049-PILL): `⧉ main.rs 第 10-21 行 · 12 行`.
+        ///
+        /// A separate field rather than a suffix on `display_text`:
+        /// `display_text` is the operator's verbatim line and rides prompt
+        /// history, so appending a digest there would hand the operator
+        /// their own words plus a machine annotation on Up recall. Empty
+        /// for submissions that carried no IDE context (additive serde
+        /// default, so pre-v35 session files deserialize empty and render
+        /// exactly as before — no digest row).
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        ide_summary: String,
         /// Uploaded image payloads (contract 181). Old session files
         /// without it deserialize empty; the empty form never serializes.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -2171,10 +2184,14 @@ pub fn consolidate_deltas_for_version_owned(events: Vec<Event>, header_version: 
                         ),
                     },
                     EventKind::UserPrompt {
-                        text, display_text, ..
+                        text,
+                        display_text,
+                        ide_summary,
+                        ..
                     } => EventKind::UserPrompt {
                         text,
                         display_text,
+                        ide_summary,
                         images: Vec::new(),
                     },
                     other => other,
@@ -2704,6 +2721,50 @@ mod tests {
     }
 
     #[test]
+    fn test_user_prompt_ide_summary_is_additive_and_absent_by_default() {
+        // REQ-SHADOW-049-PILL: `ide_summary` is the one-line dim digest the
+        // timeline renders under the operator's own words. It is an ADDITIVE
+        // field (serde default + skip_if_empty), so three facts must hold:
+        // an empty digest serializes no key (pre-pill sessions stay
+        // byte-identical), a v34-era line deserializes to empty, and a
+        // populated digest roundtrips verbatim.
+        let plain = EventKind::UserPrompt {
+            text: "hi".to_owned(),
+            display_text: String::new(),
+            ide_summary: String::new(),
+            images: Vec::new(),
+        };
+        let json = serde_json::to_string(&plain).expect("serializes");
+        assert!(
+            !json.contains("ide_summary") && !json.contains("display_text"),
+            "the plain form grows no keys: {json}"
+        );
+
+        // A v34-era line (no ide_summary) reads back with an empty digest.
+        let legacy = r#"{"type":"user_prompt","text":"hi"}"#;
+        let parsed: EventKind = serde_json::from_str(legacy).expect("v34-era line parses");
+        let EventKind::UserPrompt { ide_summary, .. } = &parsed else {
+            panic!("parsed as user_prompt");
+        };
+        assert!(
+            ide_summary.is_empty(),
+            "the digest defaults to empty on old lines"
+        );
+
+        // A populated digest survives the roundtrip byte-for-byte.
+        let with_digest = EventKind::UserPrompt {
+            text: "hi".to_owned(),
+            display_text: String::new(),
+            ide_summary: "⧉ main.rs 第 10-21 行 · 12 行".to_owned(),
+            images: Vec::new(),
+        };
+        let json = serde_json::to_string(&with_digest).expect("serializes");
+        assert!(json.contains(r#""ide_summary""#), "{json}");
+        let back: EventKind = serde_json::from_str(&json).expect("roundtrips");
+        assert_eq!(back, with_digest);
+    }
+
+    #[test]
     fn test_tool_result_notice_display_text_is_the_shared_wording() {
         // REQ-SHADOW-036 revision (review fixes): the display wording is
         // single-sourced here — the core textual twin, the TUI notice row,
@@ -2992,6 +3053,7 @@ mod tests {
                 EventKind::UserPrompt {
                     text: "hi".to_owned(),
                     display_text: String::new(),
+                    ide_summary: String::new(),
                     images: Vec::new(),
                 },
             ),
@@ -3439,7 +3501,7 @@ mod tests {
         // through serde snake_case tagging. The migration registry lives
         // in shadow-contract (checked there — protocol has no internal
         // dependencies).
-        assert_eq!(crate::CURRENT_SESSION_VERSION, 34);
+        assert_eq!(crate::CURRENT_SESSION_VERSION, 35);
         // The tool-result notice constant names the vintage that introduced
         // the additive `tool_result` `notice` field (REQ-SHADOW-036) and
         // must never drift from this bump.
@@ -3712,7 +3774,7 @@ mod tests {
         };
         assert_eq!(blocking.min_session_version(), 30);
         assert_eq!(crate::SESSION_VERSION_HOOK_REWAKE, 30);
-        assert_eq!(crate::CURRENT_SESSION_VERSION, 34);
+        assert_eq!(crate::CURRENT_SESSION_VERSION, 35);
         assert_eq!(blocking.type_name(), "hook_rewake");
         assert!(blocking.is_audit_event());
         // A silent (non-blocking) completion is the same vocabulary — the
@@ -4034,6 +4096,7 @@ mod tests {
             EventKind::UserPrompt {
                 text: "q".to_owned(),
                 display_text: String::new(),
+                ide_summary: String::new(),
                 images: Vec::new(),
             },
             EventKind::TurnUsage {
@@ -4813,7 +4876,7 @@ mod tests {
         assert_eq!(kind.type_name(), "resource_alert");
         assert_eq!(kind.min_session_version(), 32);
         assert_eq!(crate::SESSION_VERSION_RESOURCE_ALERT, 32);
-        assert_eq!(crate::CURRENT_SESSION_VERSION, 34);
+        assert_eq!(crate::CURRENT_SESSION_VERSION, 35);
         assert!(!kind.is_audit_event(), "self-observation is not audited");
         assert!(kind.persists_mid_turn(None), "a parent alert persists");
         let EventKind::ResourceAlert { alert, .. } = &kind else {
@@ -5038,6 +5101,7 @@ mod tests {
                 EventKind::UserPrompt {
                     text: "q".to_owned(),
                     display_text: String::new(),
+                    ide_summary: String::new(),
                     images: Vec::new(),
                 },
             ),

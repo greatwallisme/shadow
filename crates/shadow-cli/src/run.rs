@@ -5050,19 +5050,24 @@ pub async fn run(
     // `display_text` so a resumed session replays what was typed, never the
     // file body. The interactive face makes the same call (REQ-SHADOW-054-CLI).
     let display = crate::mention::display_text_for(&prompt, expansion.expanded);
-    let prompt_event =
-        match agent.submit_prompt_parts(&expansion.model_text, display, expansion.images, false) {
-            Ok(event) => event,
-            Err(e) => {
-                // Contract 160 (2026-11-03 revision): the selector started just
-                // above for a prompt that was never accepted — close it out, or it
-                // settles against words no turn will ever carry.
-                if let Some(recaller) = recaller.as_ref() {
-                    recaller.finish_recall_prefetch();
-                }
-                return fail(json, &e.to_string(), 2);
+    let prompt_event = match agent.submit_prompt_parts(
+        &expansion.model_text,
+        display,
+        "",
+        expansion.images,
+        false,
+    ) {
+        Ok(event) => event,
+        Err(e) => {
+            // Contract 160 (2026-11-03 revision): the selector started just
+            // above for a prompt that was never accepted — close it out, or it
+            // settles against words no turn will ever carry.
+            if let Some(recaller) = recaller.as_ref() {
+                recaller.finish_recall_prefetch();
             }
-        };
+            return fail(json, &e.to_string(), 2);
+        }
+    };
     // C2: a REAL operator submission re-arms the unattended completion chain —
     // the same reset the interactive host's `rewake_chain.store(0)` performs.
     // Without it the counter would only ever climb within one process.
@@ -6113,6 +6118,7 @@ mod tests {
                     EventKind::UserPrompt {
                         text: "original".to_owned(),
                         display_text: String::new(),
+                        ide_summary: String::new(),
                         images: Vec::new(),
                     },
                 ),
@@ -6183,6 +6189,7 @@ mod tests {
                     EventKind::UserPrompt {
                         text: "what is this".to_owned(),
                         display_text: String::new(),
+                        ide_summary: String::new(),
                         images: vec![shadow_protocol::UserImagePart {
                             media_type: "image/png".to_owned(),
                             data_base64: "aGVsbG8=".to_owned(),
@@ -6420,6 +6427,7 @@ mod tests {
                 EventKind::UserPrompt {
                     text: "pre-compaction history".to_owned(),
                     display_text: String::new(),
+                    ide_summary: String::new(),
                     images: Vec::new(),
                 },
             ),
@@ -6442,6 +6450,7 @@ mod tests {
                 EventKind::UserPrompt {
                     text: "post-compaction prompt".to_owned(),
                     display_text: String::new(),
+                    ide_summary: String::new(),
                     images: Vec::new(),
                 },
             ),
@@ -6492,6 +6501,7 @@ mod tests {
                 EventKind::UserPrompt {
                     text: "hi".to_owned(),
                     display_text: String::new(),
+                    ide_summary: String::new(),
                     images: Vec::new(),
                 },
             ),
@@ -6533,6 +6543,7 @@ mod tests {
                 EventKind::UserPrompt {
                     text: "hi".to_owned(),
                     display_text: String::new(),
+                    ide_summary: String::new(),
                     images: Vec::new(),
                 },
             ),
@@ -6603,6 +6614,7 @@ mod tests {
                 EventKind::UserPrompt {
                     text: "hi".to_owned(),
                     display_text: String::new(),
+                    ide_summary: String::new(),
                     images: Vec::new(),
                 },
             ),
@@ -6693,6 +6705,7 @@ mod tests {
                 EventKind::UserPrompt {
                     text: body.clone(),
                     display_text: String::new(),
+                    ide_summary: String::new(),
                     images: Vec::new(),
                 },
             );
@@ -7115,6 +7128,7 @@ mod tests {
                 EventKind::UserPrompt {
                     text: "hi".to_owned(),
                     display_text: String::new(),
+                    ide_summary: String::new(),
                     images: Vec::new(),
                 },
             ),
@@ -7179,6 +7193,7 @@ mod tests {
                 EventKind::UserPrompt {
                     text: "hi".to_owned(),
                     display_text: String::new(),
+                    ide_summary: String::new(),
                     images: Vec::new(),
                 },
             ),
@@ -7219,6 +7234,7 @@ mod tests {
                 EventKind::UserPrompt {
                     text: "hi".to_owned(),
                     display_text: String::new(),
+                    ide_summary: String::new(),
                     images: Vec::new(),
                 },
             ),
@@ -7255,6 +7271,7 @@ mod tests {
                 EventKind::UserPrompt {
                     text: "hi".to_owned(),
                     display_text: String::new(),
+                    ide_summary: String::new(),
                     images: Vec::new(),
                 },
             ),
@@ -8674,6 +8691,7 @@ mod tests {
                     EventKind::UserPrompt {
                         text: "hello".to_owned(),
                         display_text: String::new(),
+                        ide_summary: String::new(),
                         images: Vec::new(),
                     },
                 ),
@@ -8836,6 +8854,7 @@ mod tests {
                     EventKind::UserPrompt {
                         text: "hello".to_owned(),
                         display_text: String::new(),
+                        ide_summary: String::new(),
                         images: Vec::new(),
                     },
                 ),
@@ -8891,6 +8910,7 @@ mod tests {
                     EventKind::UserPrompt {
                         text: "hello".to_owned(),
                         display_text: String::new(),
+                        ide_summary: String::new(),
                         images: Vec::new(),
                     },
                 ),
@@ -9194,6 +9214,7 @@ mod tests {
                 EventKind::UserPrompt {
                     text: "go".to_owned(),
                     display_text: String::new(),
+                    ide_summary: String::new(),
                     images: Vec::new(),
                 },
             ),
@@ -9255,6 +9276,7 @@ mod tests {
                 EventKind::UserPrompt {
                     text: "继续".to_owned(),
                     display_text: String::new(),
+                    ide_summary: String::new(),
                     images: Vec::new(),
                 },
             ),
@@ -9296,6 +9318,7 @@ mod tests {
                     EventKind::UserPrompt {
                         text: "go".to_owned(),
                         display_text: String::new(),
+                        ide_summary: String::new(),
                         images: Vec::new(),
                     },
                 ),
@@ -12570,6 +12593,7 @@ shadow.register_tool(
                 EventKind::UserPrompt {
                     text: "go".to_owned(),
                     display_text: String::new(),
+                    ide_summary: String::new(),
                     images: Vec::new(),
                 },
             ),
@@ -12658,6 +12682,7 @@ shadow.register_tool(
                 EventKind::UserPrompt {
                     text: "hi".to_owned(),
                     display_text: String::new(),
+                    ide_summary: String::new(),
                     images: Vec::new(),
                 },
             ),
@@ -12762,6 +12787,7 @@ shadow.register_tool(
                 EventKind::UserPrompt {
                     text: "hi".to_owned(),
                     display_text: String::new(),
+                    ide_summary: String::new(),
                     images: Vec::new(),
                 },
             ),
@@ -12936,6 +12962,7 @@ shadow.register_tool(
                         EventKind::UserPrompt {
                             text: "hello".to_owned(),
                             display_text: String::new(),
+                            ide_summary: String::new(),
                             images: Vec::new(),
                         },
                     ),
@@ -12985,6 +13012,7 @@ shadow.register_tool(
                         EventKind::UserPrompt {
                             text: "hello".to_owned(),
                             display_text: String::new(),
+                            ide_summary: String::new(),
                             images: Vec::new(),
                         },
                     ),
@@ -13143,6 +13171,7 @@ shadow.register_tool(
                 EventKind::UserPrompt {
                     text: "q".to_owned(),
                     display_text: String::new(),
+                    ide_summary: String::new(),
                     images: Vec::new(),
                 },
             ),
@@ -13338,6 +13367,7 @@ shadow.register_tool(
             EventKind::UserPrompt {
                 text: text.to_owned(),
                 display_text: String::new(),
+                ide_summary: String::new(),
                 images: Vec::new(),
             },
         )

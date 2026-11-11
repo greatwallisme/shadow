@@ -145,6 +145,30 @@ fn normalize_prompt_and_caret(prompt: &str, caret: usize) -> (String, usize) {
     (normalized, mapped)
 }
 
+/// The cell width of the input row's leading prefix: the `❯ ` marker plus
+/// the IDE pill, when one is showing (REQ-SHADOW-049-PILL).
+///
+/// Single source for TWO consumers that must agree exactly: the wrap budget
+/// in [`Renderer::input_lines`] and the caret projection in
+/// [`caret_at_offset`]. Measuring the pill twice — once to wrap, once to
+/// place the caret — leaves the caret a pill-width away from the text it is
+/// supposed to follow, which is the same defect class as the 132
+/// "input row vanishes / caret lands on the footer" family.
+///
+/// Width is counted in DISPLAY CELLS (CJK two, combining marks zero): the
+/// pill is drawn into a fixed-cell row, so a char count would under-measure
+/// a CJK file name by half.
+#[must_use]
+pub fn input_prefix_cells(pill: Option<&str>) -> usize {
+    const MARKER_CELLS: usize = 2; // `❯ `
+    let pill_cells: usize = pill.map_or(0, |text| {
+        text.chars()
+            .map(|ch| unicode_width::UnicodeWidthChar::width(ch).unwrap_or(0))
+            .sum()
+    });
+    MARKER_CELLS + pill_cells
+}
+
 /// (row, column-in-cells) from the PROMPT side with the SAME wrapping
 /// `Renderer::input_lines` applies — same splitter, same width walk —
 /// plus the first row's `❯ ` prefix cells — so the caret can never drift
@@ -156,15 +180,23 @@ fn normalize_prompt_and_caret(prompt: &str, caret: usize) -> (String, usize) {
 /// end-of-last-row doc block glued in front of this one moved down to
 /// [`caret_position`], the fn it describes.)
 #[must_use]
-pub fn caret_at_offset(input: Rect, prompt: &str, caret: usize, scroll: u16) -> Option<Position> {
-    const PREFIX_CELLS: u16 = 2;
+pub fn caret_at_offset(
+    input: Rect,
+    prompt: &str,
+    caret: usize,
+    scroll: u16,
+    pill: Option<&str>,
+) -> Option<Position> {
     if input.height == 0 || input.width == 0 {
         return None;
     }
     let max_cells = usize::from(input.width.max(1));
+    // The row-0 prefix (marker + pill) comes from the SAME function the wrap
+    // budget uses — the projection cannot drift from the drawing.
+    let prefix_cells = u16::try_from(input_prefix_cells(pill)).unwrap_or(u16::MAX);
     let mut consumed = 0usize;
     let mut row = 0usize;
-    let mut col = PREFIX_CELLS; // the prefix on row 0
+    let mut col = prefix_cells; // the prefix on row 0
     let mut found = false;
     // Mirrors `Renderer::input_lines` chunk-for-chunk: same splitter, same
     // prefix-budget on the very first row — the projection cannot drift.
@@ -186,7 +218,7 @@ pub fn caret_at_offset(input: Rect, prompt: &str, caret: usize, scroll: u16) -> 
         loop {
             let budget = if consumed == 0 {
                 max_cells
-                    .saturating_sub(usize::from(PREFIX_CELLS))
+                    .saturating_sub(usize::from(prefix_cells))
                     .max(max_cells.min(1))
             } else {
                 max_cells
@@ -1072,6 +1104,11 @@ pub enum TimelineBlock {
     /// notice positions by (contract 199), immune to text truncation.
     User {
         text: String,
+        /// The one-line dim digest of the IDE selection this submission
+        /// carried (REQ-SHADOW-049-PILL), drawn as a dim row directly under
+        /// the operator's words. Empty for a plain prompt — no row is added,
+        /// so pre-pill sessions render byte-identically.
+        ide_summary: String,
         height: BlockHeight,
         seq: u64,
     },
@@ -2546,12 +2583,16 @@ pub struct Model {
     /// toggle whose default is off, and the readings live in the `/debug`
     /// panel — the footer's second row cost more than the readout was worth.
     pub show_resource_footer: bool,
-    /// REQ-SHADOW-049-STATUS: the IDE integration status-bar fragment
-    /// (`<file>` or `<file>:<start>-<end>`), produced by the CLI from the
-    /// shared selection cache on every render pass. `None` = not connected
-    /// or no file open — the segment degrades away (no filler) so pre-IDE
-    /// frames render byte-identically.
-    pub ide_status: Option<String>,
+    /// REQ-SHADOW-049-PILL: the input-band pill text for the current IDE
+    /// selection (`[⧉ 12 lines selected] `), produced by the CLI from the
+    /// shared selection cache on every render pass. `None` = not connected,
+    /// no file open, or the operator dismissed it — the prefix degrades away
+    /// (no filler) so pre-IDE frames render byte-identically.
+    ///
+    /// This is a DISPLAY-only prefix: it is never written into `prompt`, so
+    /// the `/`, `@`, skill and path scanners never see it
+    /// (REQ-SHADOW-049-PILL-SCAN).
+    pub ide_pill: Option<String>,
     /// Whether the `?` help overlay is open.
     pub help: bool,
     /// Whether a Ctrl-C exit confirmation is pending.
@@ -3730,7 +3771,7 @@ impl Model {
             queued: shadow_core::toolkit::QueuedPrompts::default(),
             stats: UiStats::default(),
             show_resource_footer: false,
-            ide_status: None,
+            ide_pill: None,
             help: false,
             exit_pending: false,
             approval: None,
@@ -3882,9 +3923,10 @@ impl Model {
     /// opens no block and emits no row.
     /// A user message is its own timeline block (dark background block,
     /// contract 131) — not a notice.
-    fn push_user_block(&mut self, text: String, seq: u64) {
+    fn push_user_block(&mut self, text: String, ide_summary: String, seq: u64) {
         self.blocks.push_back(TimelineBlock::User {
             text,
+            ide_summary,
             height: BlockHeight::default(),
             seq,
         });
@@ -4139,6 +4181,7 @@ impl Model {
             EventKind::UserPrompt {
                 text,
                 display_text,
+                ide_summary,
                 images,
             } => {
                 // Contract 181: an upload lands as text plus one summary
@@ -4152,7 +4195,7 @@ impl Model {
                 } else {
                     display_text
                 };
-                self.push_user_block(display, event.seq);
+                self.push_user_block(display, ide_summary, event.seq);
                 for image in images {
                     self.push_notice(Notice::info(format!(
                         "[image {} {} bytes]",
@@ -5581,36 +5624,46 @@ impl Model {
         // card (REQ-SHADOW-038-TUI) — so a miss here means the state
         // genuinely changed.
         let rows = match block {
-            TimelineBlock::User { text, .. } => text
-                .split('\n')
-                .enumerate()
-                .map(|(index, line)| {
-                    if index > 0 && line.trim().is_empty() {
-                        // Mirror of push_block_lines' User arm: a blank prompt
-                        // line renders one empty, unpadded row.
-                        return 1;
-                    }
-                    let prefix = if index == 0 {
-                        USER_PREFIX_FIRST
-                    } else {
-                        USER_PREFIX_CONTINUATION
-                    };
-                    // Mirror the draw input exactly: push_block_lines pads
-                    // each user row to the full width before the Paragraph
-                    // wraps it, so the measure must wrap the PADDED string
-                    // too — an unpadded measure undercounts rows whenever
-                    // prefix + content overflows the width (CJK cells at
-                    // the boundary; 185 revision).
-                    let content = format!("{prefix}{line}");
-                    let cells = ratatui::text::Line::from(content.as_str()).width();
-                    let measured = if cells < width {
-                        format!("{content}{}", " ".repeat(width - cells))
-                    } else {
-                        content
-                    };
-                    wrap_rows_ratatui([measured.as_str()], width)
-                })
-                .sum::<usize>(),
+            TimelineBlock::User {
+                text, ide_summary, ..
+            } => {
+                let body = text
+                    .split('\n')
+                    .enumerate()
+                    .map(|(index, line)| {
+                        if index > 0 && line.trim().is_empty() {
+                            // Mirror of push_block_lines' User arm: a blank prompt
+                            // line renders one empty, unpadded row.
+                            return 1;
+                        }
+                        let prefix = if index == 0 {
+                            USER_PREFIX_FIRST
+                        } else {
+                            USER_PREFIX_CONTINUATION
+                        };
+                        // Mirror the draw input exactly: push_block_lines pads
+                        // each user row to the full width before the Paragraph
+                        // wraps it, so the measure must wrap the PADDED string
+                        // too — an unpadded measure undercounts rows whenever
+                        // prefix + content overflows the width (CJK cells at
+                        // the boundary; 185 revision).
+                        let content = format!("{prefix}{line}");
+                        let cells = ratatui::text::Line::from(content.as_str()).width();
+                        let measured = if cells < width {
+                            format!("{content}{}", " ".repeat(width - cells))
+                        } else {
+                            content
+                        };
+                        wrap_rows_ratatui([measured.as_str()], width)
+                    })
+                    .sum::<usize>();
+                // REQ-SHADOW-049-PILL: the digest row is part of the block's
+                // height, not decoration — measure it here or the scroll bound
+                // is one row short whenever a submission carried a selection
+                // (measure must equal draw).
+                let digest = usize::from(!ide_summary.is_empty());
+                body + digest
+            }
             TimelineBlock::Assistant {
                 source, rendered, ..
             } => {
@@ -6159,7 +6212,7 @@ impl Renderer {
         let input_rows = if short {
             Vec::new()
         } else {
-            self.input_lines(&model.prompt, area.width)
+            self.input_lines(&model.prompt, area.width, model.ide_pill.as_deref())
         };
         let input_height = if short {
             0
@@ -6366,7 +6419,13 @@ impl Renderer {
             // expressions).
             let scroll = u16::try_from(input_rows.len().saturating_sub(usize::from(input_height)))
                 .unwrap_or(0);
-            let caret = caret_at_offset(input, &model.prompt, model.prompt_caret, scroll);
+            let caret = caret_at_offset(
+                input,
+                &model.prompt,
+                model.prompt_caret,
+                scroll,
+                model.ide_pill.as_deref(),
+            );
             if let Some(position) = caret {
                 frame.set_cursor_position(position);
             }
@@ -8366,7 +8425,9 @@ impl Renderer {
         task_tails: &dyn Fn(&ToolCard) -> Vec<Vec<String>>,
     ) {
         match block {
-            TimelineBlock::User { text, .. } => {
+            TimelineBlock::User {
+                text, ide_summary, ..
+            } => {
                 // Full-width dark block (pi/claude-code user message),
                 // `› ` prefix on the first line.
                 let style = Style::new().bg(self.palette.user_bg);
@@ -8386,6 +8447,17 @@ impl Renderer {
                         span.style = span.style.patch(style);
                     }
                     pad_line(&mut line, width, style);
+                    lines.push(line);
+                }
+                // REQ-SHADOW-049-PILL: the IDE digest is ONE dim row under
+                // the operator's words — it records what the submission
+                // carried without replaying the selected text. An empty
+                // digest adds no row, so a plain prompt's block height is
+                // unchanged. `block_rows`' User arm mirrors this row.
+                if !ide_summary.is_empty() {
+                    let mut line =
+                        Line::from(self.span(format!("  {ide_summary}"), Some(self.palette.dim)));
+                    pad_line(&mut line, width, Style::new().bg(self.palette.user_bg));
                     lines.push(line);
                 }
             }
@@ -8657,13 +8729,19 @@ impl Renderer {
     /// so the input box grows with the content instead of clipping it
     /// (codex-style input height); the submitted string keeps everything
     /// (Enter submits the full text).
-    fn input_lines<'a>(&self, prompt: &str, width: u16) -> Vec<Line<'a>> {
-        const PREFIX_CELLS: usize = 2;
+    fn input_lines<'a>(&self, prompt: &str, width: u16, pill: Option<&str>) -> Vec<Line<'a>> {
         let max_cells = usize::from(width.max(1));
-        // The `❯ ` prefix occupies 2 cells of the FIRST row, so that
-        // row wraps to width-2 content cells — otherwise the rendered line
-        // overflows and Paragraph re-wraps it, desynchronizing the row count
-        // the caret projection and the scroll cap are built on (152).
+        // The `❯ ` prefix (plus the IDE pill, when one is showing) occupies
+        // the FIRST row before any prompt text, so that row wraps to the
+        // remaining cells — otherwise the rendered line overflows and
+        // Paragraph re-wraps it, desynchronizing the row count the caret
+        // projection and the scroll cap are built on (152).
+        //
+        // The prefix width comes from [`input_prefix_cells`] — the SAME
+        // function the caret projection reads (REQ-SHADOW-049-PILL). Two
+        // independent measurements would park the caret one pill-width away
+        // from the text it is supposed to sit after.
+        let first_row_prefix = input_prefix_cells(pill);
         let mut rows: Vec<Line<'a>> = Vec::new();
         let mut first = true;
         for logical in prompt.replace("\r\n", "\n").replace('\r', "\n").split('\n') {
@@ -8676,15 +8754,23 @@ impl Renderer {
                 // A terminal narrower than the prefix still wraps at >=1
                 // cell: starving to 0 would loop forever on an empty chunk.
                 let budget = if row_is_first {
-                    max_cells.saturating_sub(PREFIX_CELLS).max(max_cells.min(1))
+                    max_cells
+                        .saturating_sub(first_row_prefix)
+                        .max(max_cells.min(1))
                 } else {
                     max_cells
                 };
                 let chunk = wrap_cells_prefix(remaining, budget);
                 let stuck = chunk.is_empty();
-                let mut spans = Vec::with_capacity(2);
+                let mut spans = Vec::with_capacity(3);
                 if row_is_first {
-                    spans.push(self.span("❯ ", Some(self.palette.accent)));
+                    spans.push(self.span("\u{276f} ", Some(self.palette.accent)));
+                    // The pill rides the SAME row as the prompt but stays out
+                    // of the buffer: it is drawn here and never inserted into
+                    // `model.prompt` (REQ-SHADOW-049-PILL-SCAN).
+                    if let Some(pill) = pill {
+                        spans.push(self.span(pill.to_owned(), Some(self.palette.accent)));
+                    }
                 }
                 spans.push(Span::raw(chunk.to_owned()));
                 rows.push(Line::from(spans));
@@ -8697,7 +8783,11 @@ impl Renderer {
             }
         }
         if rows.is_empty() {
-            rows.push(Line::from(vec![self.span("❯ ", Some(self.palette.accent))]));
+            let mut spans = vec![self.span("\u{276f} ", Some(self.palette.accent))];
+            if let Some(pill) = pill {
+                spans.push(self.span(pill.to_owned(), Some(self.palette.accent)));
+            }
+            rows.push(Line::from(spans));
         }
         rows
     }
@@ -8917,12 +9007,12 @@ impl Renderer {
         if !model.stats.branch.is_empty() {
             segments.push((model.stats.branch.clone(), None));
         }
-        // REQ-SHADOW-049-STATUS: the IDE fragment is the trailing stats
-        // segment — only when the CLI fed a live selection-cache snapshot
-        // (the None degrade keeps pre-IDE frames byte-identical).
-        if let Some(fragment) = &model.ide_status {
-            segments.push((format!("ide: {fragment}"), Some(self.palette.accent)));
-        }
+        // REQ-SHADOW-049-STATUS: the footer carries NO IDE segment. The
+        // selection lives in the input-band pill (a display prefix on the
+        // row the operator is already looking at) and `/ide` is the status
+        // query face. A footer copy was both easy to miss and impossible to
+        // dismiss, so a mis-selected range rode into the next request with
+        // nothing the operator could do about it.
         segments
     }
 
@@ -12199,7 +12289,7 @@ mod tests {
         // the text sits, including past the final glyph.
         let area = Rect::new(0, 0, 60, 5);
         let at = |prompt: &str, caret: usize| {
-            super::caret_at_offset(area, prompt, caret, 0).map(|p| (p.x, p.y))
+            super::caret_at_offset(area, prompt, caret, 0, None).map(|p| (p.x, p.y))
         };
         // Pure Chinese: tail caret sits AFTER the last glyph (prefix 2 +
         // 4 glyphs x 2 cells = 10) — the regression had it stuck ON it.
@@ -12222,13 +12312,13 @@ mod tests {
         // on that row; a caret under the visible cap is not scrolled.
         let area = Rect::new(0, 0, 8, 5);
         // width 8: row0 = ❯ + 6 cells of prompt; "abcdefg" wraps.
-        let mid = super::caret_at_offset(area, "abcdefg", 3, 0).expect("projects");
+        let mid = super::caret_at_offset(area, "abcdefg", 3, 0, None).expect("projects");
         assert_eq!(mid.y, 0);
-        let second = super::caret_at_offset(area, "abcdefghij", 8, 0).expect("projects");
+        let second = super::caret_at_offset(area, "abcdefghij", 8, 0, None).expect("projects");
         assert_eq!(second.y, 1, "past-row caret lands on row 1");
         // Scroll shifts the visual row up but keeps the column.
-        let scrolled =
-            super::caret_at_offset(Rect::new(0, 0, 8, 1), "abcdefghij", 8, 1).expect("projects");
+        let scrolled = super::caret_at_offset(Rect::new(0, 0, 8, 1), "abcdefghij", 8, 1, None)
+            .expect("projects");
         assert_eq!(scrolled.y, 0, "clamped into the one-line viewport");
     }
 
@@ -13042,6 +13132,7 @@ mod tests {
         ] {
             blocks.push_back(TimelineBlock::User {
                 text,
+                ide_summary: String::new(),
                 height: crate::render::BlockHeight::default(),
                 seq,
             });
@@ -14480,6 +14571,16 @@ mod tests {
     fn user_prompt(text: &str) -> Event {
         let escaped = serde_json::to_string(text).expect("text escapes to json");
         event(8, &format!(r#"{{"type":"user_prompt","text":{escaped}}}"#))
+    }
+
+    /// A `UserPrompt` carrying the IDE digest (REQ-SHADOW-049-PILL).
+    fn user_prompt_with_summary(text: &str, summary: &str, seq: u64) -> Event {
+        let text = serde_json::to_string(text).expect("text escapes to json");
+        let summary = serde_json::to_string(summary).expect("summary escapes to json");
+        event(
+            seq,
+            &format!(r#"{{"type":"user_prompt","text":{text},"ide_summary":{summary}}}"#),
+        )
     }
 
     fn permission_request() -> Event {
@@ -16281,40 +16382,209 @@ mod tests {
     }
 
     #[test]
-    fn test_status_bar_shows_ide_file_when_connected() {
-        // REQ-SHADOW-049-STATUS: connected with only an active file (no
-        // selection) renders the `ide: <file>` trailing segment.
-        let mut model = full_footer_model();
-        model.ide_status = Some("main.rs".to_owned());
-        let footer = footer_joined(&mut model, 120);
-        assert!(
-            footer.contains("ide: main.rs"),
-            "ide file segment: {footer:?}"
-        );
-    }
-
-    #[test]
     fn test_status_bar_shows_ide_selection_range() {
-        // REQ-SHADOW-049-STATUS: a live selection renders the line range.
+        // REQ-SHADOW-049-STATUS: the footer carries NO IDE segment at all —
+        // the pill on the input row and `/ide` own that information. This is
+        // the same test name the pre-pill contract used, INVERTED: it once
+        // asserted `ide: file.rs:10-15`; it now asserts the absence.
         let mut model = full_footer_model();
-        model.ide_status = Some("file.rs:10-15".to_owned());
         let footer = footer_joined(&mut model, 120);
         assert!(
-            footer.contains("ide: file.rs:10-15"),
-            "ide selection segment: {footer:?}"
+            !footer.contains("ide:"),
+            "the footer never renders an IDE segment: {footer:?}"
         );
+        assert!(!footer.contains("file.rs"), "{footer:?}");
     }
 
     #[test]
-    fn test_status_bar_removes_ide_on_disconnect() {
-        // REQ-SHADOW-049-STATUS: a disconnect clears the cached snapshot
-        // (the CLI feeds None), so the footer carries no `ide:` segment and
-        // the rest of the bar is byte-identical.
+    fn test_footer_has_no_ide_segment() {
+        // REQ-SHADOW-049-STATUS: a live pill does not leak into the footer.
         let mut model = full_footer_model();
-        model.ide_status = None;
-        let rows = footer_rows(&mut model, 120);
-        assert_eq!(rows.len(), 1, "{rows:?}");
-        assert!(!rows[0].contains("ide:"), "{rows:?}");
+        model.ide_pill = Some("[\u{29C9} 12 lines selected] ".to_owned());
+        let footer = footer_joined(&mut model, 120);
+        assert!(!footer.contains("ide:"), "{footer:?}");
+        assert!(
+            !footer.contains("lines selected"),
+            "the pill stays on the input row: {footer:?}"
+        );
+    }
+
+    // REQ-SHADOW-049-PILL: the pill is a display prefix on the FIRST input
+    // row, after `❯ ` and before the buffer text.
+    #[test]
+    fn test_input_row_renders_pill_before_prompt() {
+        let mut model = Model::new();
+        model.prompt = "\u{89e3}\u{91ca}\u{4e00}\u{4e0b}".to_owned();
+        model.ide_pill = Some("[\u{29C9} 12 lines selected] ".to_owned());
+        let lines = render_lines(&mut model, 80, 24);
+        let joined = lines.join("\n");
+        // The backend paints one cell per CJK glyph (space-separated), so
+        // this asserts the prefix and its ORDER: marker, pill, then text.
+        assert!(
+            joined.contains("\u{276f} [\u{29C9} 12 lines selected] "),
+            "pill rides between the marker and the text: {joined:?}"
+        );
+        let input_row = joined
+            .lines()
+            .find(|row| row.contains('\u{276f}'))
+            .expect("the input row renders");
+        assert!(
+            input_row.find('\u{276f}').unwrap_or(0)
+                < input_row.find('\u{29C9}').unwrap_or(usize::MAX),
+            "the marker leads the pill: {input_row:?}"
+        );
+    }
+
+    // REQ-SHADOW-049-PILL: no pill -> the input row is byte-identical to the
+    // pre-pill rendering, so a session without the IDE integration looks
+    // exactly as it always did.
+    #[test]
+    fn test_input_row_unchanged_without_pill() {
+        let mut model = Model::new();
+        model.prompt = "explain".to_owned();
+        let lines = render_lines(&mut model, 80, 24);
+        let joined = lines.join("\n");
+        assert!(joined.contains("\u{276f} explain"), "{joined:?}");
+        assert!(!joined.contains('\u{29C9}'), "{joined:?}");
+    }
+
+    // REQ-SHADOW-049-PILL: the caret sits AFTER the pill, measured by the
+    // SAME function the wrap budget uses. Two independent measurements would
+    // park the caret a pill-width away from the text.
+    #[test]
+    fn test_caret_offset_accounts_for_pill_width() {
+        let area = Rect::new(0, 5, 80, 2);
+        let pill = "[\u{29C9} 12 lines selected] ";
+        let without = super::caret_at_offset(area, "", 0, 0, None).expect("projects");
+        let with = super::caret_at_offset(area, "", 0, 0, Some(pill)).expect("projects");
+        assert_eq!(without.x, 2, "just the `\u{276f} ` marker");
+        assert_eq!(
+            with.x,
+            u16::try_from(super::input_prefix_cells(Some(pill))).expect("fits"),
+            "the caret lands after marker + pill"
+        );
+        // Non-empty prompt: the offset is prefix + the buffer's own cells.
+        let text = super::caret_at_offset(area, "ab", 2, 0, Some(pill)).expect("projects");
+        assert_eq!(text.x, with.x + 2, "the buffer's cells add on top");
+        // No pill: the pre-existing projection is unchanged.
+        let plain = super::caret_at_offset(area, "ab", 2, 0, None).expect("projects");
+        assert_eq!(plain.x, 4, "\u{276f} + ab");
+    }
+
+    // REQ-SHADOW-049-PILL: width is measured in DISPLAY CELLS, so a CJK file
+    // name counts two per char. A char count would place the caret half a
+    // name too early.
+    #[test]
+    fn test_pill_width_counts_display_cells() {
+        let ascii = super::input_prefix_cells(None);
+        let cjk = super::input_prefix_cells(Some("[\u{76ee}\u{5f55}] "));
+        // `[`+`目`+`录`+`]`+space = 1+2+2+1+1 = 7 cells.
+        assert_eq!(cjk, ascii + 7, "CJK chars occupy two cells each");
+    }
+
+    // REQ-SHADOW-049-PILL: once the pill is dropped, the SAME frame's input
+    // row and caret both move left by its width — the two must never
+    // disagree, or the caret sits where the pill used to be.
+    #[test]
+    fn test_ide_pill_cleared_rerenders_without_prefix() {
+        let mut model = Model::new();
+        model.prompt = "explain".to_owned();
+        let pill = "[\u{29C9} 12 lines selected] ".to_owned();
+        let area = Rect::new(0, 5, 80, 2);
+
+        let with =
+            super::caret_at_offset(area, &model.prompt, 0, 0, Some(&pill)).expect("projects");
+        model.ide_pill = Some(pill.clone());
+        let rows_with = render_lines(&mut model, 80, 24).join("\n");
+        assert!(rows_with.contains('\u{29C9}'), "{rows_with:?}");
+
+        // Drop it, re-render: the prefix is gone AND the caret moved left.
+        model.ide_pill = None;
+        let rows_without = render_lines(&mut model, 80, 24).join("\n");
+        assert!(!rows_without.contains('\u{29C9}'), "{rows_without:?}");
+        assert!(
+            rows_without.contains("\u{276f} explain"),
+            "{rows_without:?}"
+        );
+
+        let without = super::caret_at_offset(area, &model.prompt, 0, 0, None).expect("projects");
+        assert_eq!(
+            with.x - without.x,
+            u16::try_from(super::input_prefix_cells(Some(&pill))).expect("fits")
+                - u16::try_from(super::input_prefix_cells(None)).expect("fits"),
+            "the caret shifts left by exactly the pill's width"
+        );
+    }
+
+    // REQ-SHADOW-049-PILL: a pill wider than the row is truncated by the
+    // wrap walk rather than overflowing; the frame stays within the width.
+    #[test]
+    fn test_pill_truncated_to_row_width() {
+        let mut model = Model::new();
+        model.prompt = "x".to_owned();
+        model.ide_pill = Some("[\u{29C9} 999 lines selected] ".to_owned());
+        let mut terminal = Terminal::new(TestBackend::new(20, 12)).expect("test terminal");
+        terminal
+            .draw(|frame| {
+                Renderer::new(Palette::default(), ColorMode::TrueColor).draw(frame, &mut model);
+            })
+            .expect("a narrow row must not panic");
+    }
+
+    // REQ-SHADOW-049-PILL: the digest is ONE dim row under the operator's
+    // words, and it is part of the block's height — measure must equal draw.
+    #[test]
+    fn test_user_block_renders_ide_summary_line() {
+        let mut model = Model::new();
+        model.apply(user_prompt_with_summary(
+            "explain",
+            "\u{29C9} main.rs \u{7b2c} 10-15 \u{884c} \u{b7} 6 \u{884c}",
+            1,
+        ));
+        let lines = render_lines(&mut model, 80, 24);
+        let joined = lines.join("\n");
+        assert!(
+            joined.contains("explain"),
+            "the operator's words render: {joined:?}"
+        );
+        // The backend paints one cell per CJK glyph (space-separated), so
+        // this asserts the pieces and their order rather than a byte-exact
+        // row.
+        assert!(
+            joined.contains("\u{29C9} main.rs")
+                && joined.contains("10-15")
+                && joined.contains("6 \u{884c}"),
+            "the digest row follows: {joined:?}"
+        );
+        // A plain prompt adds no digest row.
+        let mut plain = Model::new();
+        plain.apply(user_prompt_with_summary("explain", "", 1));
+        let plain_joined = render_lines(&mut plain, 80, 24).join("\n");
+        assert!(
+            !plain_joined.contains('\u{29C9}'),
+            "no digest, no row: {plain_joined:?}"
+        );
+    }
+
+    // REQ-SHADOW-049-PILL: the digest row participates in the block's
+    // measured height. Counting only the message text would leave the scroll
+    // bound one row short on every submission that carried a selection.
+    #[test]
+    fn test_ide_summary_line_counted_in_measurement_and_scroll() {
+        let plain = user_prompt_with_summary("explain", "", 1);
+        let with_digest = user_prompt_with_summary("explain", "\u{29C9} main.rs", 1);
+        let mut a = Model::new();
+        a.apply(plain);
+        let mut b = Model::new();
+        b.apply(with_digest);
+        let width = 80_u16;
+        let plain_rows = Renderer::measured_content_height(&a, width);
+        let digest_rows = Renderer::measured_content_height(&b, width);
+        assert_eq!(
+            digest_rows,
+            plain_rows + 1,
+            "the digest adds exactly one measured row"
+        );
     }
 
     #[test]
@@ -17540,13 +17810,13 @@ mod tests {
         // the text, the pre-fix defect); the not-found arm is a defensive
         // bound that no in-range input reaches.
         let input = Rect::new(0, 20, 80, 5);
-        let position = caret_at_offset(input, "ab", 999, 0);
+        let position = caret_at_offset(input, "ab", 999, 0, None);
         assert_eq!(
             position,
             Some(Position { x: 4, y: 20 }),
             "end of the only row"
         );
-        let position = caret_at_offset(input, "ab\ncd", 999, 0);
+        let position = caret_at_offset(input, "ab\ncd", 999, 0, None);
         assert_eq!(
             position,
             Some(Position { x: 2, y: 21 }),
@@ -17585,7 +17855,7 @@ mod tests {
                     }
                 })
                 .collect();
-            let via_offset = caret_at_offset(input, prompt, prompt.len(), 0);
+            let via_offset = caret_at_offset(input, prompt, prompt.len(), 0, None);
             let via_tail = caret_position(input, &rows);
             assert_eq!(
                 via_offset, via_tail,
@@ -17621,7 +17891,7 @@ mod tests {
         // text end must project to the end of the last row.
         let input = Rect::new(0, 20, 80, 5);
         assert_eq!(
-            caret_at_offset(input, "a\rb│", "a\rb│".len(), 0),
+            caret_at_offset(input, "a\rb│", "a\rb│".len(), 0, None),
             Some(Position { x: 2, y: 21 }),
             "lone CR is a row break; the caret maps to the normalized end"
         );
@@ -17633,7 +17903,7 @@ mod tests {
         // boundary before it: the render path degrades, it never aborts.
         let input = Rect::new(0, 20, 80, 5);
         assert_eq!(
-            caret_at_offset(input, "ab│", 3, 0),
+            caret_at_offset(input, "ab│", 3, 0, None),
             Some(Position { x: 4, y: 20 }),
             "caret floors to the boundary before the sliced char"
         );

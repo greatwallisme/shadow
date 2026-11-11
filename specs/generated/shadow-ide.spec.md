@@ -1,7 +1,7 @@
 spec: capability
 name: "shadow-ide"
 tags: [capability]
-satisfies: [REQ-SHADOW-049-LOCK, REQ-SHADOW-049-DISCOVER, REQ-SHADOW-049-WS, REQ-SHADOW-049-RECONNECT, REQ-SHADOW-049-NOTIFY, REQ-SHADOW-049-CACHE, REQ-SHADOW-049-INJECT, REQ-SHADOW-049-AUTH, REQ-SHADOW-049-LOOPBACK, REQ-SHADOW-049-STATUS]
+satisfies: [REQ-SHADOW-049-LOCK, REQ-SHADOW-049-DISCOVER, REQ-SHADOW-049-WS, REQ-SHADOW-049-RECONNECT, REQ-SHADOW-049-NOTIFY, REQ-SHADOW-049-CACHE, REQ-SHADOW-049-INJECT, REQ-SHADOW-049-AUTH, REQ-SHADOW-049-LOOPBACK, REQ-SHADOW-049-PILL-SUM]
 ---
 
 ## 意图
@@ -48,6 +48,8 @@ satisfies: [REQ-SHADOW-049-LOCK, REQ-SHADOW-049-DISCOVER, REQ-SHADOW-049-WS, REQ
 - 禁在本 crate 实现 `/ide` 命令面、状态栏渲染或 prompt 注入时机——那些属 shadow-cli / shadow-tui；本 crate 只产出上下文文本与状态片段
 - 禁在多条通知之间保留历史——缓存是「最新一条」，不是流水账
 - 禁让 `isEmpty=true` 的通知携带选区文本——切文件时必须明确「只有文件、没有选区」
+- 禁让 pill 标签或时间线摘要替注入路径表态（「已附加」「将注入」这类承诺句）——注入与否由 shadow-cli 的提交收口决定
+- 禁让 pill 标签跨行——它挤在输入行里，换行会撑破输入带的排版
 
 ## 完成条件
 
@@ -201,14 +203,14 @@ satisfies: [REQ-SHADOW-049-LOCK, REQ-SHADOW-049-DISCOVER, REQ-SHADOW-049-WS, REQ
     过滤: test_status_bar_fragment
     过滤: test_wait_for_change_wakes_on_update
     层级: 单元
-  假设 带选区渲染完整上下文块：缓存里有文件路径、行范围与选中文本；无选区时只给文件路径：缓存只有文件路径；无快照时输出为空：缓存里没有任何快照；状态栏片段：缓存分别处于无数据、有选区快照、断开三种状态
-  当 带选区渲染完整上下文块：渲染上下文；无选区时只给文件路径：渲染上下文；无快照时输出为空：渲染上下文；状态栏片段：取状态栏片段
+  假设 带选区渲染完整上下文块：缓存里有文件路径、行范围与选中文本；无选区时只给文件路径：缓存只有文件路径；无快照时输出为空：缓存里没有任何快照；状态片段：缓存分别处于无数据、有选区快照、断开三种状态
+  当 带选区渲染完整上下文块：渲染上下文；无选区时只给文件路径：渲染上下文；无快照时输出为空：渲染上下文；状态片段：取状态片段
   那么 以下各条同时成立：
-    - 等待唤醒：一次写入唤醒 idle 等待者；版本已领先于 `seen` 时立即返回（读写竞态不得漏掉唤醒，否则页脚不按键盘就不重画）
+    - 等待唤醒：一次写入唤醒 idle 等待者；版本已领先于 `seen` 时立即返回（读写竞态不得漏掉唤醒，否则输入栏 pill 不按键盘就不重画）
     - 带选区渲染完整上下文块：输出以 `<ide-context>` 包裹，含 `current file: <路径>`、`selected: lines <起>-<止>` 与 选中文本本身，并以 `</ide-context>` 结束
     - 无选区时只给文件路径：含 `current file:` 且不含任何 `selected:` 行（不得凭空造一个空选区）
     - 无快照时输出为空：返回空串（不产出空框架——空的 `<ide-context></ide-context>` 会被读作「有上下文但内容为空」）
-    - 状态栏片段：无数据时为 None；有快照时给出片段（带选区时含范围）；断开后回到 None
+    - 状态片段：无数据时为 None；有快照时给出片段（带选区时含范围）；断开后回到 None——该片段是 `/ide` 的状态查询面与输入栏 pill 的共同来源，页脚已不再渲染它
 
 场景: 选中文本以数据边界包裹并受限
   标签: critical
@@ -224,3 +226,75 @@ satisfies: [REQ-SHADOW-049-LOCK, REQ-SHADOW-049-DISCOVER, REQ-SHADOW-049-WS, REQ
     - 伪造的块边界与围栏被中和，模型读到的仍是一个数据块，选中内容无法改写 `<ide-context>` 结构
     - 超出预算的部分被截断并保留可判读的说明，稳定前缀不会被单次选区撑爆
     - 预算常量与 `@` 提及的聚合预算相等（由 shadow-cli 侧的 `test_ide_text_budget_matches_mention_budget` 钉住，两侧不得漂移）
+
+### Rule: ide-summary — 缩略标签与时间线摘要的单源
+
+规则归属: REQ-SHADOW-049-PILL-SUM
+
+输入栏 pill 与时间线摘要都是「这份选区是什么」的短投影，必须由同一处构造。两处各写一份拼接，
+会让 `12 lines` 与 `12 行`、`selected` 与 `第 10-21 行` 这类措辞缓慢分叉，而两处都不可测地互相比对。
+
+两条形态规则对着两个真实约束：
+
+1. **pill 必须短。** 它挤在输入行里，与操作者正在打的字共用同一行宽。超过 32 字符就中段截断，
+   保留文件名尾部（`crates/sh…/render`）——路径的前缀几乎总是相同的仓库根，尾部才是辨识位。
+2. **摘要必须只描述事实。** 不写「已附加」「将注入」这类承诺句：注入是否发生由 `with_ide_context`
+   在提交那一刻决定，一个显示层的句子替它表态就会在 `Handled` 路径上撒谎。
+
+场景: 带选区的 pill 标签
+  标签: critical
+  测试:
+    过滤: test_pill_label_with_selection
+    层级: 单元
+  假设 缓存里有一段选区：文件 `/p/src/main.rs`、1-based 显示行 10-21（共 12 行）
+  当 构造 pill 标签
+  那么 形如 `[⧉ 12 lines selected] `（含尾随空格），1 行时为 `[⧉ 1 line selected] `（单数不加 s）
+
+场景: 只有文件的 pill 标签
+  测试:
+    过滤: test_pill_label_file_only
+    层级: 单元
+  假设 缓存里只有一个文件路径、没有选区
+  当 构造 pill 标签
+  那么 形如 `[⧉ In main.rs] `（只取文件名，不带目录）
+
+场景: pill 标签超长中段截断
+  标签: critical
+  测试:
+    过滤: test_pill_label_truncates_long_path_middle
+  层级: 单元
+  假设 文件名使 pill 内文超过 32 字符上限（如 `crates/shadow-tui/src/render/mod.rs`）
+  当 构造 pill 标签
+  那么 内文被中段截断（保留首尾，形如 `crates/sh…/mod.rs`）；内部的 `]` 被替换为 `)`；
+    换行被压成空格——pill 恒为单行，且不得用 `]` 提前闭合自己的包裹括号
+
+场景: 无编辑器时没有 pill
+  测试:
+    过滤: test_pill_label_none_without_context
+    层级: 单元
+  假设 缓存为空，或缓存里是「没有活动编辑器」的空快照
+  当 构造 pill 标签
+  那么 返回 None——不得渲染 `[⧉ In ]` 这种空壳
+
+场景: 时间线摘要只描述事实
+  标签: critical
+  测试:
+    过滤: test_timeline_summary_with_and_without_selection
+    层级: 单元
+  假设 缓存分别（a）有选区、（b）只有文件
+  当 构造时间线摘要
+  那么 以下各条同时成立：
+    - 有选区时形如 `⧉ main.rs 第 10-21 行 · 12 行`（文件名用 1-based 行号）
+    - 只有文件时形如 `⧉ main.rs`
+    - 两者都不含「已附加」「将注入」「attached」这类承诺句——注入与否由提交路径决定，不是摘要能宣称的事实
+    - 无快照或 no-editor 快照返回空串（不产出半截摘要）
+
+场景: 单复数与行数口径一致
+  测试:
+    过滤: test_pill_label_and_summary_agree_on_line_count
+    层级: 单元
+  假设 同一份快照（选区跨 10-21 行）
+  当 分别构造 pill 标签与时间线摘要
+  那么 两处报出的行数相同（都是 12），都按 1-based 闭区间计算——两处不得一个算
+    `end - start` 一个算 `end - start + 1`
+

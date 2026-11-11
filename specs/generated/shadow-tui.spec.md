@@ -1,7 +1,7 @@
 spec: capability
 name: "shadow-tui"
 tags: [capability]
-satisfies: [REQ-SHADOW-004, REQ-SHADOW-009, REQ-SHADOW-033-TUI, REQ-SHADOW-036-TUI, REQ-SHADOW-038-TUI, REQ-SHADOW-039-TUI, REQ-SHADOW-040-TUI, REQ-SHADOW-041-TUI, REQ-SHADOW-047-TUI, REQ-SHADOW-054-TUI]
+satisfies: [REQ-SHADOW-004, REQ-SHADOW-009, REQ-SHADOW-033-TUI, REQ-SHADOW-036-TUI, REQ-SHADOW-038-TUI, REQ-SHADOW-039-TUI, REQ-SHADOW-040-TUI, REQ-SHADOW-041-TUI, REQ-SHADOW-047-TUI, REQ-SHADOW-049-PILL, REQ-SHADOW-049-STATUS, REQ-SHADOW-054-TUI]
 ---
 
 ## 意图
@@ -1741,18 +1741,15 @@ satisfies: [REQ-SHADOW-004, REQ-SHADOW-009, REQ-SHADOW-033-TUI, REQ-SHADOW-036-T
     过滤: test_minimal_tui_status_bar_shows_marker
     过滤: test_operator_stop_renders_as_stopped_by_request
     过滤: test_orphan_subagent_usage_is_silent
-    过滤: test_status_bar_shows_ide_file_when_connected
     过滤: test_status_bar_shows_ide_selection_range
-    过滤: test_status_bar_removes_ide_on_disconnect
-  假设 标题层级：各级标题；表格 emoji 呈现宽度：一个含 `⚠`（U+26A0 + VS16）的单元格；未闭合表格的保留：一个在表格内部结束的流式源；LSP 诊断 notice：一条带 summary/preview 的诊断事件；以及一条 v17 时代没有这对字段的旧事件；活动行与状态栏：进入压缩阶段；一个 Minimal 会话；一次操作者停止；一条无主的子代理 usage；IDE 状态栏：已连接且只有文件、已连接且有选区、以及断开
-  当 标题层级：渲染；表格 emoji 呈现宽度：测量列宽；未闭合表格的保留：渲染；LSP 诊断 notice：渲染；活动行与状态栏：渲染；IDE 状态栏：渲染状态栏
+  假设 标题层级：各级标题；表格 emoji 呈现宽度：一个含 `⚠`（U+26A0 + VS16）的单元格；未闭合表格的保留：一个在表格内部结束的流式源；LSP 诊断 notice：一条带 summary/preview 的诊断事件；以及一条 v17 时代没有这对字段的旧事件；活动行与状态栏：进入压缩阶段；一个 Minimal 会话；一次操作者停止；一条无主的子代理 usage
+  当 标题层级：渲染；表格 emoji 呈现宽度：测量列宽；未闭合表格的保留：渲染；LSP 诊断 notice：渲染；活动行与状态栏：渲染
   那么 以下各条同时成立：
     - 标题层级：H1/H2 用亮色强调声部、H3+ 降一档，层级在去掉标记后仍成立
     - 表格 emoji 呈现宽度：它占**两格**——unicode-width 只算一格，按它排版会错位
     - 未闭合表格的保留：标记 `table_open`，让流式调用方保留半张表（否则会先渲染半张再重排）
     - LSP 诊断 notice：标题带严重度摘要、正文引用细节行（细节行以两格缩进绘制，所以高度测量必须含那段缩进—— 否则测量与绘制不一致）；旧事件折叠成单行 notice
     - 活动行与状态栏：压缩阶段用专用 spinner 文案替换已用时长；Minimal 标记挂在模式段之后；操作者停止渲染为 「按请求停止」而不是失败；无主的 usage 静默
-    - IDE 状态栏：分别渲染 `ide: <file>`、带行范围、以及断开后整段移除（REQ-SHADOW-049-STATUS）
 
 场景: vault 面板键面 等 3 项见证
   测试:
@@ -1864,3 +1861,104 @@ hunk 合成一段）。
   假设 `mail me at a@b.com`；空行
   当 取全部提及
   那么 前者零提及（`@` 不在词首）；后者零提及
+
+### Rule: ide-pill — 输入栏 IDE 缩略 pill
+
+规则归属: REQ-SHADOW-049-PILL
+
+IDE 选区此前只有页脚一处呈现：既不显眼，也无法在提交前撤销，误选的文本于是静默跟着下一条消息
+进入模型上下文。pill 把同一份信息搬到操作者的视线焦点上，代价是它与正在打的字共用输入行。
+
+三条约束由此而来，每条都对着一个具体的坏结果：
+
+1. **pill 不进 `prompt` 缓冲区。** 它是渲染期虚拟前缀。一旦把它写进缓冲区，`/` 命令前缀、`@` 提及、
+   skill 名与文件路径补全的扫描输入都会带上这段文字，`/co` 不再匹配 `/commit`，`@src` 不再匹配
+   `src/` —— 一个显示装饰会把补全面整体打坏。这条是操作者明确的硬约束。
+2. **pill 的宽度必须与光标投影共用同一个测量。** 光标是「缓冲区偏移 → 屏幕格」的投影，pill 占据
+   row 0 的前若干格。两处各算一次，光标就会在带 pill 时整体左移——这正是历史上 132 那条
+   「输入行消失 / 光标落到页脚」缺陷的同类。
+3. **摘要行与 pill 都只描述事实。** 注入是否真的发生由 CLI 的提交收口决定；渲染面写「已附加」
+   会在 `Handled` 路径上撒谎。
+
+场景: 有 pill 时首行前缀顺序正确
+  标签: critical
+  测试:
+    过滤: test_input_row_renders_pill_before_prompt
+    层级: 单元
+  假设 model.prompt = "解释一下" 且 IDE pill 为 `[⧉ 12 lines selected] `
+  当 渲染一帧
+  那么 首行形如 `❯ [⧉ 12 lines selected] 解释一下`——pill 紧跟在 `❯ ` 之后、缓冲区文本之前
+
+场景: 无 pill 时渲染字节不变
+  测试:
+    过滤: test_input_row_unchanged_without_pill
+    层级: 单元
+  假设 model.prompt = "解释一下" 且没有 pill
+  当 渲染一帧
+  那么 首行仍是 `❯ 解释一下`（未接入 IDE 的会话逐字节不变）
+
+场景: pill 的显示宽度计入光标投影
+  标签: critical
+  测试:
+    过滤: test_caret_offset_accounts_for_pill_width
+  假设 pill 为 `[⧉ 12 lines selected] `（22 格）与一个 4 格宽的 pill，prompt 分别为空与非空
+  当 计算光标位置
+  那么 光标列 = `❯ `(2) + pill 显示宽度 + 缓冲区内的格数；无 pill 时退化为原来的 2 + 格数
+    （同一函数、同一宽度度量——不得在 pill 路径上另起一份计算）
+
+场景: pill 宽度按显示格而非字符数
+  测试:
+    过滤: test_pill_width_counts_display_cells
+  层级: 单元
+  假设 pill 文本含 CJK（`[⧉ In 目录.rs] `，其中「目录」每字两格）
+  当 计算 pill 显示宽度作为光标偏移量
+  那么 按 unicode 宽度累加（CJK 两格），与渲染时实际占据的格数一致
+
+场景: pill 长于行宽时截断而非溢出
+  测试:
+    过滤: test_pill_truncated_to_row_width
+  层级: 单元
+  假设 终端宽度 20，pill 需要 22 格，prompt 非空
+  当 渲染一帧
+  那么 该行不超出 20 格（pill 被压缩或截断），且不 panic；缓冲区内容不得被推掉整行
+
+场景: 用户消息块跟随一行 dim 摘要
+  标签: critical
+  测试:
+    过滤: test_user_block_renders_ide_summary_line
+    层级: 单元
+  假设 一条 `UserPrompt` 事件的 `display_text` 为「解释一下」且 `ide_summary` 为
+    `⧉ main.rs 第 10-21 行 · 12 行`
+  当 渲染一帧
+  那么 原话块之后紧跟一行 dim 摘要；摘要为空时该行不存在（普通提示词零新增行）
+
+场景: 摘要行计入测量与滚动
+  标签: critical
+  测试:
+    过滤: test_ide_summary_line_counted_in_measurement_and_scroll
+  层级: 单元
+  假设 一条带摘要的用户块
+  当 测量该块高度、并滚动到底
+  那么 测量高度包含摘要那一行（测量 = 绘制，否则滚动边界会少一行）
+
+场景: 页脚不再渲染 IDE 段
+  标签: critical
+  测试:
+    过滤: test_footer_has_no_ide_segment
+    过滤: test_status_bar_shows_ide_selection_range
+  层级: 单元
+  假设 IDE 缓存里有选区快照、model 也不再携带任何 IDE 页脚字段
+  当 渲染一帧
+  那么 页脚拼接文本不含 `ide:`，任何位置都不出现文件名与行范围的组合
+    （该信息只由输入栏 pill 与 `/ide` 承载）。两条见证各守一面：
+    `test_status_bar_shows_ide_selection_range` 是该规则的**反向**——它沿用了
+    pill 之前那份合约的测试名，断言从「显示 `ide: file.rs:10-15`」翻转为
+    「页脚不含该段」；`test_footer_has_no_ide_segment` 守另一面：pill 正在显示时
+    也不得漏进页脚。测试名不改，是为了让历史读者能一眼看到这条规则的翻转。
+
+场景: pill 丢弃后渲染立刻消失
+  测试:
+    过滤: test_ide_pill_cleared_rerenders_without_prefix
+  假设 首帧带 pill，随后 model.ide_pill 置空
+  当 再渲染一帧
+  那么 首行回到 `❯ 解释一下`，且光标列随之左移相应格数（同一帧内 pill 与光标同步）
