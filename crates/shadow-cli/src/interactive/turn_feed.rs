@@ -304,21 +304,6 @@ impl ExitCtx<'_, '_> {
     }
 }
 
-/// The IDE pill's LIVE state, threaded into the turn driver
-/// (REQ-SHADOW-049-PILL).
-///
-/// Two handles, not one, because dismissal has to be remembered on the SHARED
-/// cache key while the rendered text lives on the model: the driver reads the
-/// first to learn WHICH window the operator just threw away, and writes the
-/// second so the same frame stops drawing the pill.
-///
-/// Bundled rather than added as two more positional parameters: `drive_turn`
-/// is already at the argument ceiling, and these two always travel together.
-pub(crate) struct IdePillHandles<'a> {
-    pub(crate) cache: &'a shadow_ide::CachedSelection,
-    pub(crate) dismissed: &'a mut std::collections::HashSet<u16>,
-}
-
 pub(crate) enum TurnDrive {
     /// The turn ran (or its submission failed): the caller `continue`s its
     /// idle loop.
@@ -1076,13 +1061,12 @@ pub(crate) async fn drive_turn(
     // source and the mid-turn alert drain channel.
     diag: Option<&shadow_debug::DiagShare>,
     diag_alert_rx: &mut tokio::sync::mpsc::UnboundedReceiver<shadow_debug::AlertRecord>,
-    ide: IdePillHandles<'_>,
+    // REQ-SHADOW-049-PILL: the live selection cache. The busy loop renders the
+    // same input band, so its two dismissal gestures answer through the same
+    // cache the idle editor uses — one owner, so the pill and the injection
+    // path cannot disagree.
+    ide_cache: &shadow_ide::CachedSelection,
 ) -> TurnDrive {
-    // Split once so the two busy-loop arms below see plain references.
-    let IdePillHandles {
-        cache: ide_cache,
-        dismissed: ide_pill_dismissed,
-    } = ide;
     match snapshot_turn(
         line,
         display_text,
@@ -1132,7 +1116,6 @@ pub(crate) async fn drive_turn(
                 diag,
                 diag_alert_rx,
                 ide_cache,
-                ide_pill_dismissed,
             )
             .await
         }
@@ -1175,9 +1158,10 @@ pub(crate) async fn drive_loop(
     diag: Option<&shadow_debug::DiagShare>,
     diag_alert_rx: &mut tokio::sync::mpsc::UnboundedReceiver<shadow_debug::AlertRecord>,
     // REQ-SHADOW-049-PILL: the busy select renders the input band too, so its
-    // two dismissal gestures need the same handles the idle editor uses.
+    // two dismissal gestures answer through the same cache the idle editor
+    // uses (one owner: the cache, so the pill and the injection path cannot
+    // disagree).
     ide_cache: &shadow_ide::CachedSelection,
-    ide_pill_dismissed: &mut std::collections::HashSet<u16>,
 ) -> TurnDrive {
     let TurnLive {
         rewake_notify,
@@ -1917,9 +1901,11 @@ pub(crate) async fn drive_loop(
                     // idle editor. Backspace on an EMPTY buffer discards the
                     // pill instead of a no-op.
                     UiAction::DismissIdePill => {
-                        if let Some((key, _params)) = ide_cache.get_with_key() {
-                            ide_pill_dismissed.insert(key);
-                        }
+                        // The CACHE owns the dismissal, so the submit choke
+                        // point honours it too — a row that stops drawing the
+                        // pill must not keep injecting it
+                        // (REQ-SHADOW-049-PILL-DISMISS).
+                        ide_cache.consume();
                         model.ide_pill = None;
                     }
                     UiAction::CaretLeft => prompt.left(),
@@ -1935,9 +1921,7 @@ pub(crate) async fn drive_loop(
                         // Same pill rule as the idle editor: an empty buffer's
                         // Backspace answers the pill, never a silent no-op.
                         if prompt.text().is_empty() && model.ide_pill.is_some() {
-                            if let Some((key, _params)) = ide_cache.get_with_key() {
-                                ide_pill_dismissed.insert(key);
-                            }
+                            ide_cache.consume();
                             model.ide_pill = None;
                         } else {
                             prompt.backspace();
@@ -1981,6 +1965,11 @@ pub(crate) async fn drive_loop(
                 model.prompt.clear();
                 model.prompt.push_str(prompt.text());
                 model.prompt_caret = prompt.cursor();
+                // REQ-SHADOW-049-PILL: this regime renders the input band too,
+                // and a submit inside it CONSUMES the selection — without the
+                // re-derive the row would keep drawing a pill the cache no
+                // longer holds for the rest of the turn.
+                super::sync_ide_pill(model, ide_cache);
                 // The 清空复位 rule mid-turn too (contract 196 fix round): a
                 // buffer the operator emptied by hand — or the busy Submit's
                 // own clear after enqueue — returns the shared walk to the

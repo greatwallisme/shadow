@@ -56,8 +56,8 @@ pub(crate) use commands::{
 // The turn-driving cluster is re-exported at the parent path (same rule as
 // the session and command clusters: a file boundary, not an API boundary).
 pub(crate) use turn_feed::{
-    IdePillHandles, TurnDrive, delegation_completion_body, delegation_wake_admits, drive_turn,
-    log_rewake_events, persist_exit_batch, rewake_bodies_from,
+    TurnDrive, delegation_completion_body, delegation_wake_admits, drive_turn, log_rewake_events,
+    persist_exit_batch, rewake_bodies_from,
 };
 
 // The submit/command-table cluster is re-exported at the parent path (same
@@ -85,6 +85,19 @@ pub(crate) use host_loop::{
     spawn_event_reader, spawn_torn_tty_watchdog, surface_diag_alert, toolset_changed_notices,
 };
 
+/// Re-derive `Model::ide_pill` from the shared selection cache
+/// (REQ-SHADOW-049-PILL).
+///
+/// The ONE derivation, called from both the idle frame sync and the busy
+/// loop's repaint. Two call sites that each rebuilt the prefix is how a
+/// consumed selection kept drawing: the submit choke point empties the cache,
+/// so the very next repaint of EITHER regime must drop the row — a single
+/// derivation makes that automatic rather than a rule each loop has to
+/// remember.
+pub(crate) fn sync_ide_pill(model: &mut Model, ide_cache: &shadow_ide::CachedSelection) {
+    model.ide_pill = shadow_ide::pill_label(&ide_cache.get());
+}
+
 /// The per-frame sync from the editor/router state into the render model.
 ///
 /// Split out of `event_loop`'s head (opt-cli §四): the loop's body is the
@@ -101,7 +114,6 @@ fn sync_frame(
     router: RouterState,
     menu: Option<&crate::completion::MenuState>,
     ide_cache: &shadow_ide::CachedSelection,
-    ide_pill_dismissed: &std::collections::HashSet<u16>,
 ) {
     // REQ-SHADOW-049-PILL: the input-band pill tracks the shared selection
     // cache every frame. `None` when disconnected / no file / the operator
@@ -111,13 +123,12 @@ fn sync_frame(
     // The pill is a DISPLAY prefix only: `model.prompt` below is the raw
     // buffer, so `/`, `@`, skill and path completion keep scanning exactly
     // what the operator typed (REQ-SHADOW-049-PILL-SCAN).
-    let snapshot = ide_cache.get_with_key();
-    model.ide_pill = snapshot.as_ref().and_then(|(key, params)| {
-        if ide_pill_dismissed.contains(key) {
-            return None;
-        }
-        shadow_ide::pill_label(&Some(params.clone()))
-    });
+    //
+    // The dismissal is applied by the CACHE, not here: `CachedSelection`
+    // owns it so the submit choke point (which reads the same cache) cannot
+    // inject what this row has stopped drawing
+    // (REQ-SHADOW-049-PILL-DISMISS).
+    sync_ide_pill(model, ide_cache);
     model.prompt.clear();
     model.prompt.push_str(prompt.text());
     model.prompt_caret = prompt.cursor();
@@ -2261,12 +2272,6 @@ async fn event_loop(
     let mut exec_counter: u64 = 0;
     // REQ-SHADOW-047: the alert arm's open gate (closed-channel hot-spin guard).
     let mut diag_alerts_open = true;
-    // REQ-SHADOW-049-PILL: the per-connection keys whose pill the operator
-    // dismissed. Keyed by PORT rather than by snapshot signature so a fresh
-    // editor event on the SAME window does not resurrect a pill that was
-    // explicitly thrown away (the reference implementation suppresses on
-    // `dismissIdeSelection` the same way).
-    let mut ide_pill_dismissed: std::collections::HashSet<u16> = std::collections::HashSet::new();
 
     // Every exit breaks out of THIS loop so the retirement tail below runs:
     // the field doc promises "session teardown retires the whole set", and a
@@ -2290,7 +2295,6 @@ async fn event_loop(
             router,
             menu.as_ref(),
             &ide_cache,
-            &ide_pill_dismissed,
         );
         terminal.draw(|frame| renderer.draw(frame, model))?;
         // The exit confirmation auto-disarms after a few seconds without a
@@ -2326,7 +2330,6 @@ async fn event_loop(
                 menu: &mut menu,
                 completion_dirty: &mut completion_dirty,
                 last_key_at: &mut last_key_at,
-                ide_pill_dismissed: &mut ide_pill_dismissed,
                 memory_rx: &mut memory_rx,
                 diag_alerts_open: &mut diag_alerts_open,
                 additional_signal_rx: &mut additional_signal_rx,
@@ -2417,7 +2420,6 @@ async fn event_loop(
                 menu: &mut menu,
                 completion_dirty: &mut completion_dirty,
                 last_key_at: &mut last_key_at,
-                ide_pill_dismissed: &mut ide_pill_dismissed,
                 memory_rx: &mut memory_rx,
                 diag_alerts_open: &mut diag_alerts_open,
                 additional_signal_rx: &mut additional_signal_rx,
@@ -15543,6 +15545,76 @@ mod tests {
             model_text.matches("<ide-context>").count(),
             1,
             "the block must appear exactly once: {model_text}"
+        );
+    }
+
+    /// REQ-SHADOW-049-PILL-CONSUME: a submission carrying a selection consumes
+    /// it — the SAME context must not ride the next message. The pill vanishes
+    /// on the same fact (both faces read the cache), and a later editor event
+    /// re-arms it.
+    #[tokio::test]
+    async fn test_ide_selection_consumed_on_submit() {
+        let cache = shadow_ide::CachedSelection::new();
+        cache.update(
+            TEST_IDE_PORT,
+            ide_selection_params("fn main() {}", "/p/main.rs", 9, 14, false),
+        );
+        let first = submit_prompt_with_ide_cache("explain", &cache).await;
+        let super::RouteOutcome::TurnWithDisplay { model_text, .. } = first else {
+            panic!("a prompt drives a turn");
+        };
+        assert!(
+            model_text.contains("<ide-context>"),
+            "the first submission carries the block: {model_text}"
+        );
+        assert!(
+            cache.get().is_none(),
+            "and consumes it — the pill is gone and nothing is left to inject"
+        );
+
+        // The SECOND submission must carry no stale context.
+        let second = submit_prompt_with_ide_cache("and now the next one", &cache).await;
+        let super::RouteOutcome::Turn(second_text) = second else {
+            panic!("a prompt drives a turn: {second:?}");
+        };
+        assert!(
+            !second_text.contains("<ide-context>"),
+            "a consumed selection does not ride the next message: {second_text}"
+        );
+
+        // A NEW editor selection re-arms the pill.
+        cache.update(
+            TEST_IDE_PORT,
+            ide_selection_params("fn other() {}", "/p/other.rs", 1, 3, false),
+        );
+        let third = submit_prompt_with_ide_cache("third", &cache).await;
+        let super::RouteOutcome::TurnWithDisplay { model_text, .. } = third else {
+            panic!("a prompt drives a turn");
+        };
+        assert!(
+            model_text.contains("current file: /p/other.rs"),
+            "a fresh selection rides the next submission: {model_text}"
+        );
+    }
+
+    /// REQ-SHADOW-049-PILL-CONSUME: only a TURN-DRIVING outcome consumes. A
+    /// host-handled line drives no turn, so throwing the selection away there
+    /// would silently detach context from a message the operator never sent.
+    #[tokio::test]
+    async fn test_handled_route_does_not_consume_the_selection() {
+        let cache = shadow_ide::CachedSelection::new();
+        cache.update(
+            TEST_IDE_PORT,
+            ide_selection_params("fn main() {}", "/p/main.rs", 9, 14, false),
+        );
+        let outcome = submit_with_ide_cache("/clear", &cache).await;
+        assert!(
+            matches!(outcome, super::RouteOutcome::Handled),
+            "the command is host-handled: {outcome:?}"
+        );
+        assert!(
+            cache.get().is_some(),
+            "a handled line leaves the selection for the next real message"
         );
     }
 

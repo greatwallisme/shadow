@@ -3254,3 +3254,36 @@ IDE pill 是渲染期的虚拟前缀，但「虚拟」这件事必须由 CLI 侧
   假设 缓冲区内容为 `解释一下这段`，pill 正在显示
   当 丢弃 pill
   那么 缓冲区文本与光标偏移都不变（丢弃是一个纯显示动作）
+
+场景: 丢弃同时切断注入
+  标签: critical
+  测试:
+    过滤: test_dismiss_ide_pill_clears_and_suppresses_the_key
+  层级: 单元
+  假设 缓存里有一段选区并正在显示 pill
+  当 丢弃 pill
+  那么 pill 消失，且缓存不再向注入路径提供该快照——下一次提交不得再拼出 `<ide-context>` 块
+    （渲染面与注入面读同一个源，行变空而块仍进前缀即为违约）
+
+场景: 丢弃只作用于当前快照
+  标签: critical
+  测试:
+    过滤: test_dismissal_rearms_on_a_new_selection
+    过滤: test_dismiss_ide_pill_scopes_to_the_shown_window
+  层级: 单元
+  假设 丢弃了某连接口的一条选区
+  当 同一快照被重新广播；随后该窗口报告另一条不同的选区
+  那么 同一快照的重播不重新显示 pill（扩展在每次焦点变化时都会重推当前状态）；而一条新的
+    选区重新显示——丢弃回答的是一条快照，不是整个集成（另一窗口的选区自始至终不受影响）
+
+场景: 提交消耗选集且只消耗一次
+  标签: critical
+  测试:
+    过滤: test_ide_selection_consumed_on_submit
+    过滤: test_handled_route_does_not_consume_the_selection
+  层级: 单元
+  假设 缓存里有选区，先提交一条会驱动回合的消息，再提交第二条
+  当 两次提交依次发生
+  那么 第一条携带 `<ide-context>` 块并将其消耗；第二条不携带任何块（同一份上下文不得连续
+    挂两条消息）；此后一条新选区重新被下一条提交携带。被 host 接管的命令（`/clear`）不驱动
+    回合，因此不消耗选集

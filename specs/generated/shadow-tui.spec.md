@@ -1915,12 +1915,14 @@ IDE 选区此前只有页脚一处呈现：既不显眼，也无法在提交前�
   那么 按 unicode 宽度累加（CJK 两格），与渲染时实际占据的格数一致
 
 场景: pill 长于行宽时截断而非溢出
+  标签: critical
   测试:
     过滤: test_pill_truncated_to_row_width
   层级: 单元
-  假设 终端宽度 20，pill 需要 22 格，prompt 非空
+  假设 终端宽度 20，pill 需要 26 格，prompt 非空
   当 渲染一帧
-  那么 该行不超出 20 格（pill 被压缩或截断），且不 panic；缓冲区内容不得被推掉整行
+  那么 每一行都不超出 20 格（pill 被裁到只留一格给正文，且绘制与测量消费同一个裁剪结果），
+    不 panic；正文不得被整行推掉
 
 场景: 用户消息块跟随一行 dim 摘要
   标签: critical
@@ -1936,10 +1938,12 @@ IDE 选区此前只有页脚一处呈现：既不显眼，也无法在提交前�
   标签: critical
   测试:
     过滤: test_ide_summary_line_counted_in_measurement_and_scroll
+    过滤: test_ide_summary_wider_than_pane_measures_its_wrapped_rows
   层级: 单元
-  假设 一条带摘要的用户块
+  假设 一条带摘要的用户块；以及同一个块在窄到摘要必须换行的终端上
   当 测量该块高度、并滚动到底
-  那么 测量高度包含摘要那一行（测量 = 绘制，否则滚动边界会少一行）
+  那么 测量高度包含摘要那一行（测量 = 绘制，否则滚动边界会少一行）；摘要宽于面板时按换行后的
+    行数计入——它被画进会换行的时间线 Paragraph，按一行计数同样会让滚动边界偏短
 
 场景: 页脚不再渲染 IDE 段
   标签: critical

@@ -24,7 +24,13 @@ pub struct JsonRpcNotification {
 }
 
 /// Parameters of the `selection_changed` notification.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+///
+/// `PartialEq` is load-bearing: the cache compares a re-sent snapshot against
+/// the cached one to decide whether a DISMISSAL still applies
+/// (REQ-SHADOW-049-PILL-DISMISS) — the extension re-broadcasts the current
+/// state on every focus change, and an identical re-send must not resurrect a
+/// pill the operator threw away.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SelectionChangedParams {
     /// The selected text (empty when `selection.is_empty`).
@@ -39,7 +45,7 @@ pub struct SelectionChangedParams {
 }
 
 /// A selection range in the editor.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SelectionRange {
     /// Start position (0-based line, 0-based character).
     pub start: Position,
@@ -51,7 +57,7 @@ pub struct SelectionRange {
 }
 
 /// A position in the editor (0-based).
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Position {
     /// 0-based line number.
     pub line: u32,

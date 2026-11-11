@@ -158,6 +158,12 @@ fn normalize_prompt_and_caret(prompt: &str, caret: usize) -> (String, usize) {
 /// Width is counted in DISPLAY CELLS (CJK two, combining marks zero): the
 /// pill is drawn into a fixed-cell row, so a char count would under-measure
 /// a CJK file name by half.
+///
+/// The pill is CLIPPED to leave the row's last cell for the operator's own
+/// text: a pill wider than the pane would otherwise consume the whole row and
+/// the wrap budget would floor at 1 cell, pushing every typed glyph onto a
+/// row of its own. One cell is the documented floor — the narrowest terminal
+/// still shows the marker, a slice of the pill, and the text after it.
 #[must_use]
 pub fn input_prefix_cells(pill: Option<&str>) -> usize {
     const MARKER_CELLS: usize = 2; // `❯ `
@@ -167,6 +173,35 @@ pub fn input_prefix_cells(pill: Option<&str>) -> usize {
             .sum()
     });
     MARKER_CELLS + pill_cells
+}
+
+/// The pill as the input row DRAWS it: clipped so the row keeps at least one
+/// cell for the buffer text (REQ-SHADOW-049-PILL).
+///
+/// The draw half and the caret/wrap arithmetic must consume the SAME clipped
+/// string — clipping one and measuring the other is the drift this module
+/// already guards elsewhere. Both go through [`input_prefix_cells`] on the
+/// value this returns.
+///
+/// Returns the input unchanged when it already fits, so the common case pays
+/// nothing and the rendered bytes are untouched.
+#[must_use]
+pub fn clipped_pill(pill: &str, width: u16) -> &str {
+    const MARKER_CELLS: usize = 2;
+    const TEXT_FLOOR: usize = 1;
+    let row = usize::from(width.max(1));
+    let Some(budget) = row.checked_sub(MARKER_CELLS + TEXT_FLOOR) else {
+        return "";
+    };
+    let mut cells = 0usize;
+    for (idx, ch) in pill.char_indices() {
+        let w = unicode_width::UnicodeWidthChar::width(ch).unwrap_or(0);
+        if cells + w > budget {
+            return &pill[..idx];
+        }
+        cells += w;
+    }
+    pill
 }
 
 /// (row, column-in-cells) from the PROMPT side with the SAME wrapping
@@ -191,8 +226,10 @@ pub fn caret_at_offset(
         return None;
     }
     let max_cells = usize::from(input.width.max(1));
-    // The row-0 prefix (marker + pill) comes from the SAME function the wrap
-    // budget uses — the projection cannot drift from the drawing.
+    // The row-0 prefix (marker + pill) comes from the SAME functions the wrap
+    // budget and the draw use — the projection cannot drift from the drawing.
+    // The pill is clipped FIRST: what is drawn is what is measured.
+    let pill = pill.map(|text| clipped_pill(text, input.width));
     let prefix_cells = u16::try_from(input_prefix_cells(pill)).unwrap_or(u16::MAX);
     let mut consumed = 0usize;
     let mut row = 0usize;
@@ -5661,7 +5698,25 @@ impl Model {
                 // height, not decoration — measure it here or the scroll bound
                 // is one row short whenever a submission carried a selection
                 // (measure must equal draw).
-                let digest = usize::from(!ide_summary.is_empty());
+                //
+                // Measured through the SAME pad-then-wrap walk the body rows
+                // use, because the draw half pushes it into the wrapping
+                // timeline Paragraph: a digest wider than the pane (a long or
+                // CJK file name on a narrow terminal) wraps to two rows, and
+                // counting it as one leaves the scroll bound short exactly as
+                // an unmeasured row would.
+                let digest = if ide_summary.is_empty() {
+                    0
+                } else {
+                    let content = format!("  {ide_summary}");
+                    let cells = ratatui::text::Line::from(content.as_str()).width();
+                    let measured = if cells < width {
+                        format!("{content}{}", " ".repeat(width - cells))
+                    } else {
+                        content
+                    };
+                    wrap_rows_ratatui([measured.as_str()], width)
+                };
                 body + digest
             }
             TimelineBlock::Assistant {
@@ -8741,6 +8796,13 @@ impl Renderer {
         // function the caret projection reads (REQ-SHADOW-049-PILL). Two
         // independent measurements would park the caret one pill-width away
         // from the text it is supposed to sit after.
+        // Clip FIRST: the same slice is measured here and drawn below, so an
+        // oversized pill cannot consume the row and push the text off it.
+        // Clip FIRST: the same slice is measured here and drawn below, so an
+        // oversized pill cannot consume the row and push the text off it.
+        // Clip FIRST: the same slice is measured here and drawn below, so an
+        // oversized pill cannot consume the row and push the text off it.
+        let pill = pill.map(|text| clipped_pill(text, width));
         let first_row_prefix = input_prefix_cells(pill);
         let mut rows: Vec<Line<'a>> = Vec::new();
         let mut first = true;
@@ -16529,6 +16591,35 @@ mod tests {
                 Renderer::new(Palette::default(), ColorMode::TrueColor).draw(frame, &mut model);
             })
             .expect("a narrow row must not panic");
+
+        // "No panic" is not the promise: the pill must be CLIPPED so the
+        // operator's own text still reaches the row. The pre-fix shape let a
+        // wider-than-pane pill consume the whole row and starved the buffer.
+        let rows = super::Renderer::input_lines(
+            &super::Renderer::new(Palette::default(), ColorMode::TrueColor),
+            "hello",
+            20,
+            Some("[\u{29C9} 999 lines selected] "),
+        );
+        // The DISCRIMINATING fact: every built row FITS the pane. An
+        // un-clipped pill is wider than the row, so each built line exceeds
+        // the width and the Paragraph re-wraps it — the built row count then
+        // disagrees with what is drawn, which is the 132-family desync.
+        for row in &rows {
+            assert!(
+                row.width() <= 20,
+                "a clipped pill keeps every row inside the pane: {:?}",
+                rows.iter()
+                    .map(ratatui::text::Line::width)
+                    .collect::<Vec<_>>()
+            );
+        }
+        // And the clipped pill is measured the same as it is drawn.
+        let clipped = super::clipped_pill("[\u{29C9} 999 lines selected] ", 20);
+        assert!(
+            super::input_prefix_cells(Some(clipped)) < 20,
+            "the prefix leaves cells for the text: {clipped:?}"
+        );
     }
 
     // REQ-SHADOW-049-PILL: the digest is ONE dim row under the operator's
@@ -16584,6 +16675,49 @@ mod tests {
             digest_rows,
             plain_rows + 1,
             "the digest adds exactly one measured row"
+        );
+    }
+
+    /// REQ-SHADOW-049-PILL: the digest is drawn into the WRAPPING timeline
+    /// Paragraph, so a digest wider than the pane costs more than one row. The
+    /// measurement has to wrap it too, or the scroll bound is short by the
+    /// overflow — the same "measure must equal draw" rule the body rows obey.
+    #[test]
+    fn test_ide_summary_wider_than_pane_measures_its_wrapped_rows() {
+        use ratatui::widgets::{Paragraph, Wrap};
+        // A CJK name: each glyph is two cells, so this digest overflows a
+        // narrow pane and must report the wrapped row count, not 1.
+        let long = "\u{29c9} \u{975e}\u{5e38}\u{957f}\u{7684}\u{6587}\u{4ef6}\u{540d} \u{7b2c} 10-21 \u{884c} \u{b7} 12 \u{884c}";
+        let mut model = Model::new();
+        model.apply(user_prompt_with_summary("explain", long, 1));
+        let renderer = Renderer::new(Palette::default(), ColorMode::TrueColor);
+        for width in [12usize, 20, 80] {
+            let block = model
+                .blocks
+                .iter()
+                .find(|b| matches!(b, TimelineBlock::User { .. }))
+                .expect("user block");
+            let measured = Model::block_rows(block, width, |_| Vec::new());
+            let mut drawn = Vec::new();
+            renderer.push_block_lines(block, width, &mut drawn, None, &|_| Vec::new());
+            let drawn_rows = Paragraph::new(drawn)
+                .wrap(Wrap { trim: false })
+                .line_count(width as u16);
+            assert_eq!(
+                measured, drawn_rows,
+                "measure == drawn at width {width}: a wrapped digest must not \
+                 leave the scroll bound short"
+            );
+        }
+        // At the narrow width the digest really did overflow one row.
+        let block = model
+            .blocks
+            .iter()
+            .find(|b| matches!(b, TimelineBlock::User { .. }))
+            .expect("user block");
+        assert!(
+            Model::block_rows(block, 12, |_| Vec::new()) > 2,
+            "the narrow pane wraps both the body and the digest"
         );
     }
 

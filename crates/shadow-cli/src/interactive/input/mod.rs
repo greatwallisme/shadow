@@ -188,10 +188,6 @@ pub(super) struct KeyCtx<'a> {
     /// The completion debounce anchor (contract 152): the wake layer stamps
     /// it on every key and the loop head compares against it.
     pub(super) last_key_at: &'a mut std::time::Instant,
-    /// REQ-SHADOW-049-PILL: the connection keys whose pill the operator
-    /// dismissed. A dismissal writes the CURRENTLY showing key here, so the
-    /// next editor event on that same window does not resurrect it.
-    pub(super) ide_pill_dismissed: &'a mut std::collections::HashSet<u16>,
     /// The memory arms' live face and the `--debug` trace drain (both wake
     /// the idle select; `None` retires their arms).
     pub(super) memory_rx: &'a mut tokio::sync::mpsc::UnboundedReceiver<shadow_protocol::Event>,

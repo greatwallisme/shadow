@@ -45,6 +45,25 @@ pub struct CachedSelection {
     /// complaint.
     version: Arc<std::sync::atomic::AtomicU64>,
     notify: Arc<tokio::sync::Notify>,
+    /// Per-connection DISMISSAL watermark: the write order of the snapshot the
+    /// operator discarded (REQ-SHADOW-049-PILL-DISMISS).
+    ///
+    /// Lives on the CACHE, not on the TUI model, because the dismissal has to
+    /// bind the INJECTION path as well as the render path: the submit choke
+    /// point reads this same cache, so a pill the operator threw away must not
+    /// still ride the next request. Keeping the set in the CLI's model made
+    /// the two faces disagree — the row went blank while the block still
+    /// entered the prefix.
+    ///
+    /// Scoped by WRITE ORDER rather than by the bare port: a connection keeps
+    /// producing new selections, and a dismissal answers ONE of them. Storing
+    /// only the port would suppress every later selection on that window for
+    /// the rest of the process — the operator could never attach anything
+    /// again — so the watermark hides the dismissed snapshot and any write
+    /// that arrived before it, while a genuinely newer selection re-arms.
+    /// `update` drops the stale watermark on an actually-new selection, so the
+    /// map never pins a dead generation.
+    dismissed: Arc<RwLock<BTreeMap<u16, u64>>>,
 }
 
 impl CachedSelection {
@@ -96,10 +115,71 @@ impl CachedSelection {
     /// panic into a cache the status bar could never read again, so every
     /// later render panicked too — an occasional fault amplified into a
     /// permanently broken panel.
+    ///
+    /// A DISMISSAL survives a re-send of the SAME selection but not a new one
+    /// (REQ-SHADOW-049-PILL-DISMISS): the extension re-broadcasts the current
+    /// state on every focus change, so an identical snapshot must not
+    /// resurrect a pill the operator just threw away, while a genuinely
+    /// different selection must — otherwise the client would never show
+    /// another pill for the rest of the process
+    /// (REQ-SHADOW-049-PILL-CONSUME). The comparison runs here, on the
+    /// notification path, so the per-frame read stays a map lookup.
+    ///
+    /// An identical re-send is a total no-op — it does not even advance the
+    /// write order. Advancing it would silently invalidate a dismissal
+    /// watermark that is compared against exactly that number, so the pill
+    /// would come back on the very focus change the dismissal exists to
+    /// survive.
     pub fn update(&self, key: u16, params: SelectionChangedParams) {
+        let mut slots = shadow_protocol::lock::write(&self.inner);
+        let unchanged = slots
+            .get(&key)
+            .is_some_and(|(_order, previous)| *previous == params);
+        if unchanged {
+            return;
+        }
         let order = self.clock.next();
-        shadow_protocol::lock::write(&self.inner).insert(key, (order, params));
+        slots.insert(key, (order, params));
+        drop(slots);
+        shadow_protocol::lock::write(&self.dismissed).remove(&key);
         self.publish();
+    }
+
+    /// Discard `key`'s CURRENT snapshot: it stops reaching the pill AND the
+    /// prompt-injection path (REQ-SHADOW-049-PILL-DISMISS).
+    ///
+    /// Returns `false` when that connection holds nothing to dismiss, so a key
+    /// press on an empty cache does not record a stale watermark.
+    #[must_use]
+    pub fn dismiss(&self, key: u16) -> bool {
+        let Some(order) = shadow_protocol::lock::read(&self.inner)
+            .get(&key)
+            .map(|(order, _params)| *order)
+        else {
+            return false;
+        };
+        shadow_protocol::lock::write(&self.dismissed).insert(key, order);
+        self.publish();
+        true
+    }
+
+    /// Discard the aggregated selection — the CONSUME half of the pill
+    /// lifecycle (REQ-SHADOW-049-PILL-CONSUME): one submission carries one
+    /// selection, so the block it injected must not ride the next one.
+    ///
+    /// Returns whether something was consumed. Every caller is a dismissal
+    /// gesture that acts on the pill state, never on the outcome, so the bool
+    /// is informational — a `#[must_use]` would force each of them into a
+    /// meaningless `let _ =`.
+    #[expect(
+        clippy::must_use_candidate,
+        reason = "a dismissal gesture consumes unconditionally; the bool is diagnostic only"
+    )]
+    pub fn consume(&self) -> bool {
+        match self.get_with_key() {
+            Some((key, _params)) => self.dismiss(key),
+            None => false,
+        }
     }
 
     /// Read the aggregated snapshot: the most recently written entry across
@@ -110,17 +190,34 @@ impl CachedSelection {
         self.get_with_key().map(|(_key, params)| params)
     }
 
+    /// The aggregated snapshot WITHOUT the dismissal filter — what a
+    /// diagnostic face may show (`/ide` names the window even while its pill
+    /// is suppressed).
+    #[must_use]
+    pub fn peek_with_key(&self) -> Option<(u16, SelectionChangedParams)> {
+        shadow_protocol::lock::read(&self.inner)
+            .iter()
+            .filter(|(_key, (_order, params))| !params.is_no_editor())
+            .max_by_key(|(_key, (order, _params))| *order)
+            .map(|(key, (_order, params))| (*key, params.clone()))
+    }
+
     /// The aggregated snapshot together with the port it came from — the
     /// `/ide` face needs to name the window, and a caller may need to know
     /// which connection a stale value belongs to.
     ///
     /// A connection whose last notification said "no editor is open" is
-    /// skipped: it is live, but it holds no file to show or inject.
+    /// skipped: it is live, but it holds no file to show or inject. A
+    /// connection the operator DISMISSED is skipped too, and only for the
+    /// snapshot that was dismissed: the pill is gone, and what the operator
+    /// threw away must not be injected (REQ-SHADOW-049-PILL-DISMISS).
     #[must_use]
     pub fn get_with_key(&self) -> Option<(u16, SelectionChangedParams)> {
+        let dismissed = shadow_protocol::lock::read(&self.dismissed);
         shadow_protocol::lock::read(&self.inner)
             .iter()
             .filter(|(_key, (_order, params))| !params.is_no_editor())
+            .filter(|(key, (order, _params))| dismissed.get(key) != Some(order))
             .max_by_key(|(_key, (order, _params))| *order)
             .map(|(key, (_order, params))| (*key, params.clone()))
     }
@@ -132,6 +229,10 @@ impl CachedSelection {
     /// window closing, so `clear` is always scoped to a key. Use
     /// [`Self::clear_all`] only for an explicit operator-wide disconnect.
     pub fn clear(&self, key: u16) {
+        // The dismissal watermark retires with the entry it belongs to: a
+        // reconnect reuses the port, and a stale watermark would silently
+        // suppress the first selection of the new session.
+        shadow_protocol::lock::write(&self.dismissed).remove(&key);
         if shadow_protocol::lock::write(&self.inner)
             .remove(&key)
             .is_some()
@@ -142,6 +243,7 @@ impl CachedSelection {
 
     /// Drop every connection's entry (operator-wide `/ide disconnect`).
     pub fn clear_all(&self) {
+        shadow_protocol::lock::write(&self.dismissed).clear();
         let mut guard = shadow_protocol::lock::write(&self.inner);
         if !guard.is_empty() {
             guard.clear();
@@ -163,12 +265,18 @@ impl CachedSelection {
         shadow_protocol::lock::read(&self.inner).len()
     }
 
-    /// Render the status-bar fragment, e.g. `main.rs:10-15` (no prefix —
-    /// the TUI footer owns the `ide: ` label).
+    /// Render the status fragment, e.g. `main.rs:10-15` (no prefix — the
+    /// caller owns the label).
+    ///
+    /// Reads the UNFILTERED aggregate on purpose: this is the `/ide` face,
+    /// and "the window you are looking at is reporting lines 10-15" stays
+    /// true even while the operator has dismissed that selection's pill. The
+    /// pill and the injection path read [`Self::get`], which honours the
+    /// dismissal (REQ-SHADOW-049-PILL-DISMISS).
     /// Returns `None` when no connection holds a cached value.
     #[must_use]
     pub fn status_bar_fragment(&self) -> Option<String> {
-        self.get().map(|p| p.display_summary())
+        self.peek_with_key().map(|(_key, p)| p.display_summary())
     }
 }
 
@@ -224,6 +332,18 @@ fn truncate_middle(text: &str, max: usize) -> String {
     format!("{head}\u{2026}{tail}")
 }
 
+/// Flattens a display fragment to ONE row: inner `]` becomes `)` and any line
+/// break becomes a space (REQ-SHADOW-049-PILL).
+///
+/// Shared by the pill and the digest because both embed the FILE NAME, which
+/// is workspace-controlled text: a POSIX file name may contain both `]` and a
+/// literal newline. An unflattened `]` closes the pill's wrapper early, and a
+/// newline splits a "one-line" digest into two rows the block measurement
+/// never counted — so one normalizer, applied by both producers.
+fn flatten_one_row(text: &str) -> String {
+    text.replace(']', ")").replace(['\r', '\n'], " ")
+}
+
 /// The input-band pill for one selection snapshot (REQ-SHADOW-049-PILL).
 ///
 /// Shape is the reference implementation's `leadingPill`:
@@ -256,7 +376,7 @@ pub fn pill_label(snapshot: &SelectionSnapshot) -> Option<String> {
     } else {
         format!("{PILL_GLYPH} In {}", file_name_of(&params.file_path))
     };
-    let flattened = inner.replace(']', ")").replace(['\r', '\n'], " ");
+    let flattened = flatten_one_row(&inner);
     Some(format!(
         "[{}] ",
         truncate_middle(&flattened, PILL_INNER_CHARS)
@@ -273,6 +393,10 @@ pub fn pill_label(snapshot: &SelectionSnapshot) -> Option<String> {
 /// does not say "attached" or "injected" — whether the block actually reaches
 /// the model is decided by the submit choke point, and a display-layer
 /// sentence claiming otherwise would be a lie on the `Handled` path.
+///
+/// Flattened through the same [`flatten_one_row`] the pill uses: it embeds the
+/// file name too, and the timeline block measures this digest as ONE logical
+/// row before wrapping it.
 #[must_use]
 pub fn timeline_summary(snapshot: &SelectionSnapshot) -> String {
     let Some(params) = snapshot else {
@@ -283,14 +407,14 @@ pub fn timeline_summary(snapshot: &SelectionSnapshot) -> String {
     }
     let name = file_name_of(&params.file_path);
     if params.has_selection() {
-        format!(
+        flatten_one_row(&format!(
             "{PILL_GLYPH} {name} \u{7b2c} {}-{} \u{884c} \u{b7} {} \u{884c}",
             params.start_line_display(),
             params.end_line_display(),
             params.selection_line_count()
-        )
+        ))
     } else {
-        format!("{PILL_GLYPH} {name}")
+        flatten_one_row(&format!("{PILL_GLYPH} {name}"))
     }
 }
 
@@ -718,6 +842,26 @@ mod tests {
             "exactly one closing: {pill:?}"
         );
         assert!(pill.contains("we)ird.rs"), "{pill:?}");
+    }
+
+    // REQ-SHADOW-049-PILL-SUM: the digest embeds the same workspace-controlled
+    // file name the pill does, so it must be flattened by the SAME normalizer.
+    // A POSIX name may carry a newline; an unflattened one would split a
+    // "one-line" digest into two rows the block measurement never counted.
+    #[test]
+    fn test_timeline_summary_flattens_breaks_and_brackets() {
+        let snap = Some(make_params("body", "/p/we\nird].rs", 0, 2, false));
+        let summary = timeline_summary(&snap);
+        assert!(
+            !summary.contains('\n'),
+            "the digest is one row: {summary:?}"
+        );
+        assert!(!summary.contains('\r'), "no carriage return: {summary:?}");
+        assert!(
+            !summary.contains(']'),
+            "no bracket that would close a wrapper: {summary:?}"
+        );
+        assert!(summary.contains("we ird).rs"), "{summary:?}");
     }
 
     // REQ-SHADOW-049-PILL: no context means NO pill — never an empty shell.

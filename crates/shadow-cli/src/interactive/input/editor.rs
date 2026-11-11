@@ -20,7 +20,7 @@
 use crossterm::event::Event;
 
 use super::super::{
-    DrawDecision, IdePillHandles, RouteOutcome, TurnDrive, UiAction, WakeKind, cycle_runtime_mode,
+    DrawDecision, RouteOutcome, TurnDrive, UiAction, WakeKind, cycle_runtime_mode,
     delegation_completion_body, drive_turn, hydrate_subagent_view_logs, hydrate_task_card_streams,
     invalidate_history_recall, persist_exit_batch, record_drained_submission, render_policy,
     submit_route, swap_command_table,
@@ -97,7 +97,6 @@ pub(super) async fn dispatch(ctx: KeyCtx<'_>, event: &Event) -> std::io::Result<
         branch,
         ide_client,
         ide_cache,
-        ide_pill_dismissed,
         ..
     } = ctx;
     // The bag keeps the model-side `cwd` for the completion refresh path; the
@@ -447,10 +446,7 @@ pub(super) async fn dispatch(ctx: KeyCtx<'_>, event: &Event) -> std::io::Result<
                             rewake_chain,
                             diag.as_ref(),
                             &mut *diag_alert_rx,
-                            IdePillHandles {
-                                cache: ide_cache,
-                                dismissed: ide_pill_dismissed,
-                            },
+                            ide_cache,
                         )
                         .await
                         {
@@ -629,10 +625,7 @@ pub(super) async fn dispatch(ctx: KeyCtx<'_>, event: &Event) -> std::io::Result<
                             rewake_chain,
                             diag.as_ref(),
                             &mut *diag_alert_rx,
-                            IdePillHandles {
-                                cache: ide_cache,
-                                dismissed: ide_pill_dismissed,
-                            },
+                            ide_cache,
                         )
                         .await
                         {
@@ -815,7 +808,7 @@ pub(super) async fn dispatch(ctx: KeyCtx<'_>, event: &Event) -> std::io::Result<
             // buffer, so this is the only "delete" it can ever answer — and
             // it is the gesture an operator reaches for after a mis-select.
             if prompt.text().is_empty() && model.ide_pill.is_some() {
-                dismiss_ide_pill(model, ide_cache, ide_pill_dismissed);
+                dismiss_ide_pill(model, ide_cache);
             } else {
                 prompt.backspace();
             }
@@ -825,28 +818,25 @@ pub(super) async fn dispatch(ctx: KeyCtx<'_>, event: &Event) -> std::io::Result<
             // Ctrl+X: discard at any time, buffer untouched (the pill was
             // never in it). No completion-dirty bump — the scan input did not
             // change (REQ-SHADOW-049-PILL-SCAN).
-            dismiss_ide_pill(model, ide_cache, ide_pill_dismissed);
+            dismiss_ide_pill(model, ide_cache);
         }
     }
     Ok(InputFlow::Consumed)
 }
 
-/// Discards the IDE pill and remembers WHICH window's selection was thrown
-/// away (REQ-SHADOW-049-PILL).
+/// Discards the IDE pill (REQ-SHADOW-049-PILL).
 ///
-/// The suppression is keyed by the connection port rather than by the pill
-/// text: the next editor event on that same window would otherwise rebuild
-/// the identical pill a frame later, making the dismissal look broken. A
-/// different window's selection still shows — the operator dismissed THAT
-/// window's range, not the integration.
+/// The DISMISSAL lives on the selection cache, not here: the submit choke
+/// point reads that same cache, so writing the suppression anywhere else
+/// would let the row go blank while the block still entered the next request
+/// (REQ-SHADOW-049-PILL-DISMISS). The cache also scopes the suppression to
+/// the snapshot that was showing, so the next genuinely different selection
+/// on that window re-arms the pill.
 fn dismiss_ide_pill(
     model: &mut shadow_tui::render::Model,
     ide_cache: &shadow_ide::CachedSelection,
-    dismissed: &mut std::collections::HashSet<u16>,
 ) {
-    if let Some((key, _params)) = ide_cache.get_with_key() {
-        dismissed.insert(key);
-    }
+    ide_cache.consume();
     model.ide_pill = None;
 }
 #[cfg(test)]
@@ -874,23 +864,29 @@ mod tests {
         }
     }
 
-    // REQ-SHADOW-049-PILL: dismissing clears the rendered pill AND remembers
-    // WHICH window it came from, so the next editor event on that window
-    // cannot rebuild it a frame later.
+    // REQ-SHADOW-049-PILL-DISMISS: dismissing clears the rendered pill AND
+    // stops the cache from handing that selection to the injection path — the
+    // two faces read ONE source, so a blanked row can never ride the next
+    // request.
     #[test]
     fn test_dismiss_ide_pill_clears_and_suppresses_the_key() {
         let cache = CachedSelection::new();
         cache.update(57001, params("/p/main.rs"));
         let mut model = Model::new();
         model.ide_pill = Some("[\u{29C9} 6 lines selected] ".to_owned());
-        let mut dismissed = std::collections::HashSet::new();
+        assert!(cache.get().is_some(), "the selection starts visible");
 
-        dismiss_ide_pill(&mut model, &cache, &mut dismissed);
+        dismiss_ide_pill(&mut model, &cache);
 
         assert!(model.ide_pill.is_none(), "the pill is gone this frame");
         assert!(
-            dismissed.contains(&57001),
-            "the source window is remembered: {dismissed:?}"
+            cache.get().is_none(),
+            "and the INJECTION path no longer sees it — the block must not \
+             still reach the model (REQ-SHADOW-049-PILL-DISMISS)"
+        );
+        assert!(
+            !shadow_ide::render_ide_context(&cache.get()).contains("<ide-context>"),
+            "no block is rendered from a dismissed selection"
         );
     }
 
@@ -904,7 +900,6 @@ mod tests {
         cache.update(57001, params("/p/main.rs"));
         let mut model = Model::new();
         model.ide_pill = Some("[\u{29C9} 6 lines selected] ".to_owned());
-        let mut dismissed = std::collections::HashSet::new();
 
         // A buffer with the caret parked mid-text.
         let mut prompt = crate::editing::LineEdit::default();
@@ -914,15 +909,15 @@ mod tests {
         let text_before = prompt.text().to_owned();
         let caret_before = prompt.cursor();
 
-        dismiss_ide_pill(&mut model, &cache, &mut dismissed);
+        dismiss_ide_pill(&mut model, &cache);
 
         assert_eq!(prompt.text(), text_before, "the buffer is untouched");
         assert_eq!(prompt.cursor(), caret_before, "the caret is untouched");
         assert!(model.ide_pill.is_none(), "only the pill went away");
     }
 
-    // REQ-SHADOW-049-PILL: dismissing one window leaves a DIFFERENT window's
-    // selection alone — the operator threw away that range, not the
+    // REQ-SHADOW-049-PILL-DISMISS: dismissing one window leaves a DIFFERENT
+    // window's selection alone — the operator threw away that range, not the
     // integration.
     #[test]
     fn test_dismiss_ide_pill_scopes_to_the_shown_window() {
@@ -931,13 +926,42 @@ mod tests {
         cache.update(57002, params("/p/b.rs"));
         let mut model = Model::new();
         model.ide_pill = Some("[\u{29C9} 6 lines selected] ".to_owned());
-        let mut dismissed = std::collections::HashSet::new();
 
-        dismiss_ide_pill(&mut model, &cache, &mut dismissed);
+        // The aggregate shows the NEWEST write (57002); dismiss that one.
+        dismiss_ide_pill(&mut model, &cache);
 
-        // Only the aggregate's newest entry (57002) is suppressed.
-        assert_eq!(dismissed.len(), 1, "{dismissed:?}");
-        assert!(dismissed.contains(&57002), "{dismissed:?}");
-        assert!(!dismissed.contains(&57001), "{dismissed:?}");
+        let shown = cache.get_with_key().expect("the other window still shows");
+        assert_eq!(shown.0, 57001, "the sibling window's selection survives");
+        assert_eq!(shown.1.file_path, "/p/a.rs");
+    }
+
+    // REQ-SHADOW-049-PILL-CONSUME: a dismissal answers ONE snapshot. When the
+    // editor reports a genuinely different selection on the same window, the
+    // pill must come back — otherwise the operator could never attach
+    // anything again for the rest of the process.
+    #[test]
+    fn test_dismissal_rearms_on_a_new_selection() {
+        let cache = CachedSelection::new();
+        cache.update(57001, params("/p/main.rs"));
+        let mut model = Model::new();
+        dismiss_ide_pill(&mut model, &cache);
+        assert!(cache.get().is_none(), "dismissed");
+
+        // The same snapshot re-broadcast (the extension re-pushes on every
+        // focus change) must NOT resurrect it.
+        cache.update(57001, params("/p/main.rs"));
+        assert!(
+            cache.get().is_none(),
+            "an identical re-send stays dismissed"
+        );
+
+        // A different selection re-arms the pill.
+        let mut moved = params("/p/main.rs");
+        moved.selection.end.line = 20;
+        cache.update(57001, moved);
+        assert!(
+            cache.get().is_some(),
+            "a new selection on the same window shows again"
+        );
     }
 }

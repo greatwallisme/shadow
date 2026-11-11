@@ -11,11 +11,11 @@
 //! [`land`] without leaving this module's caller.
 
 use super::super::super::{
-    DrawDecision, IdePillHandles, IdleWake, RouteOutcome, TurnDrive, WakeKind,
-    delegation_completion_body, delegation_wake_admits, drive_turn, idle_approval_wake,
-    log_rewake_events, rebuild_completion_sources, record_drained_submission,
-    register_mcp_prompt_commands, render_policy, rewake_bodies_from, submit_route,
-    swap_command_table, sync_question_dialog, toolset_changed_notices,
+    DrawDecision, IdleWake, RouteOutcome, TurnDrive, WakeKind, delegation_completion_body,
+    delegation_wake_admits, drive_turn, idle_approval_wake, log_rewake_events,
+    rebuild_completion_sources, record_drained_submission, register_mcp_prompt_commands,
+    render_policy, rewake_bodies_from, submit_route, swap_command_table, sync_question_dialog,
+    toolset_changed_notices,
 };
 use super::{KeyCtx, Wake};
 
@@ -621,10 +621,7 @@ async fn rewake(ctx: &mut KeyCtx<'_>) -> std::io::Result<Wake> {
                     rewake_chain,
                     diag.as_ref(),
                     diag_alert_rx,
-                    IdePillHandles {
-                        cache: ctx.ide_cache,
-                        dismissed: ctx.ide_pill_dismissed,
-                    },
+                    ctx.ide_cache,
                 )
                 .await
                 {
@@ -669,10 +666,7 @@ async fn rewake(ctx: &mut KeyCtx<'_>) -> std::io::Result<Wake> {
                     rewake_chain,
                     diag.as_ref(),
                     diag_alert_rx,
-                    IdePillHandles {
-                        cache: ctx.ide_cache,
-                        dismissed: ctx.ide_pill_dismissed,
-                    },
+                    ctx.ide_cache,
                 )
                 .await
                 {

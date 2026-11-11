@@ -3502,6 +3502,10 @@ mod tests {
         // in shadow-contract (checked there — protocol has no internal
         // dependencies).
         assert_eq!(crate::CURRENT_SESSION_VERSION, 35);
+        // The IDE-digest constant names the vintage that introduced the
+        // additive `user_prompt` `ide_summary` field (REQ-SHADOW-049-PILL)
+        // and must never drift from this bump.
+        assert_eq!(crate::SESSION_VERSION_IDE_SUMMARY, 35);
         // The tool-result notice constant names the vintage that introduced
         // the additive `tool_result` `notice` field (REQ-SHADOW-036) and
         // must never drift from this bump.

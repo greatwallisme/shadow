@@ -328,9 +328,12 @@ pub use uri::{file_path, file_url};
 /// gains the optional `ide_summary` string — the one-line dim digest the
 /// timeline renders under the operator's own words. It is additive
 /// serde-default, so a pre-v35 file deserializes an empty summary and renders
-/// exactly as before (no digest row), and a v35 writer appending into a
-/// pre-v35 file simply omits the key — the `duration_ms` / `notice`
-/// precedent, an identity on the header.
+/// exactly as before (no digest row). A v35 writer appending into a pre-v35
+/// file still emits the key: an additive field rides its own line the way
+/// `duration_ms` / `notice` do, and `Event` has no `deny_unknown_fields`, so
+/// an older reader parses the line and ignores the key instead of failing
+/// (nothing is lost, and no projection pass is owed). The step is an
+/// identity on the header.
 pub const CURRENT_SESSION_VERSION: u32 = 35;
 
 /// The wire version that introduced the IDE digest fields (REQ-SHADOW-049-PILL):

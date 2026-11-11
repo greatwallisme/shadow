@@ -130,6 +130,9 @@ pub(super) async fn dispatch_route(ctx: RouteCtx<'_>, line: &str) -> RouteOutcom
     let ide_snapshot = ctx.ide_cache.get();
     let ide_block = shadow_ide::render_ide_context(&ide_snapshot);
     let ide_summary = shadow_ide::timeline_summary(&ide_snapshot);
+    // The cache is `Copy` (a shared handle); capture it before the match moves
+    // `ctx` so the consume step below can still reach it.
+    let ide_cache = ctx.ide_cache;
     let outcome = match super::route_submit(line) {
         SubmitRoute::Quit => on_quit(ctx),
         SubmitRoute::Prompt => on_prompt(ctx, line),
@@ -153,7 +156,21 @@ pub(super) async fn dispatch_route(ctx: RouteCtx<'_>, line: &str) -> RouteOutcom
         SubmitRoute::Effort(parsed) => on_effort(ctx, parsed),
         SubmitRoute::Bang { excluded, command } => on_bang(ctx, excluded, command).await,
     };
-    with_ide_context(outcome, &ide_block, &ide_summary)
+    let outcome = with_ide_context(outcome, &ide_block, &ide_summary);
+    // REQ-SHADOW-049-PILL-CONSUME: one submission carries ONE selection. The
+    // consumption happens ONLY on a turn-driving outcome — a `Handled`,
+    // `Exit` or `Quit` line drives no turn, so throwing the selection away
+    // there would silently detach context from a message the operator never
+    // sent. The pill disappears because the cache (which both the pill and
+    // this choke point read) no longer offers the snapshot; a later editor
+    // event re-arms it.
+    if matches!(
+        outcome,
+        RouteOutcome::Turn(_) | RouteOutcome::TurnWithDisplay { .. }
+    ) {
+        ide_cache.consume();
+    }
+    outcome
 }
 
 /// Prefixes the IDE context block onto a turn-driving outcome.
