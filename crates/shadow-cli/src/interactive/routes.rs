@@ -322,6 +322,10 @@ pub(super) fn compact_spin_key(
     match action {
         UiAction::Interrupt => return CompactSpinKey::Cancel,
         UiAction::Scroll(delta) => model.scroll_by(delta),
+        UiAction::ScrollPage(direction) => {
+            model.scroll_by(direction.saturating_mul(model.page_scroll_step()));
+        }
+        UiAction::ScrollToBottom => model.scroll_to_bottom(),
         UiAction::ToggleLatestTool => {
             model.toggle_latest_tool();
         }
@@ -1918,6 +1922,10 @@ fn bang_handle_key(raw: &Event, ctx: BangKeyCtx<'_>) -> BangKeyOutcome {
         }
         UiAction::Exit => return BangKeyOutcome::Exit,
         UiAction::Scroll(delta) => model.scroll_by(delta),
+        UiAction::ScrollPage(direction) => {
+            model.scroll_by(direction.saturating_mul(model.page_scroll_step()));
+        }
+        UiAction::ScrollToBottom => model.scroll_to_bottom(),
         UiAction::ToggleLatestTool => {
             if let Some(call_id) = model.toggle_latest_tool() {
                 hydrate_task_card_streams(model, store, session_id, &call_id);

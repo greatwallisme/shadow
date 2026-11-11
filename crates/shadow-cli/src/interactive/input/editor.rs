@@ -105,6 +105,10 @@ pub(super) async fn dispatch(ctx: KeyCtx<'_>, event: &Event) -> std::io::Result<
     let action = super::route_editor_key(router, prompt, event);
     match action {
         UiAction::Scroll(delta) => model.scroll_by(delta),
+        UiAction::ScrollPage(direction) => {
+            model.scroll_by(direction.saturating_mul(model.page_scroll_step()));
+        }
+        UiAction::ScrollToBottom => model.scroll_to_bottom(),
         UiAction::Exit => {
             // Contract 184 F4 + REQ-SHADOW-041 exit parity: the key exit runs
             // the same background harvest the /quit route does — a completion

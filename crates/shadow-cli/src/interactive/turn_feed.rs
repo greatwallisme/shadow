@@ -1841,6 +1841,10 @@ pub(crate) async fn drive_loop(
                         return exit_turn!(0);
                     }
                     UiAction::Scroll(delta) => model.scroll_by(delta),
+                    UiAction::ScrollPage(direction) => {
+                        model.scroll_by(direction.saturating_mul(model.page_scroll_step()));
+                    }
+                    UiAction::ScrollToBottom => model.scroll_to_bottom(),
                     UiAction::ToggleLatestTool => {
                         if let Some(call_id) = model.toggle_latest_tool() {
                             hydrate_task_card_streams(model, store, session_id, &call_id);

@@ -63,6 +63,18 @@ const REPORT_FINDINGS_EXPANDED_CAP: usize = 24;
 /// height).
 const MAX_INPUT_ROWS: u16 = 5;
 
+/// How many timeline rows one mouse-wheel notch scrolls
+/// (REQ-SHADOW-055-TUI).
+///
+/// The kernel of the operator's complaint was one row per notch, which makes
+/// a long answer cost dozens of wheel turns to traverse. Three rows is the
+/// upper end of what reference harnesses do on a plain terminal (CC's base is
+/// 1, or 3 on terminals it detects as flooding), and it stays small enough
+/// that a short view can still be nudged precisely. The CLI key router reads
+/// THIS symbol instead of inlining the number, so the step cannot drift
+/// between the two crates.
+pub const WHEEL_SCROLL_ROWS: i16 = 3;
+
 /// The first wrap row of `text` within `budget` display cells (contract
 /// 152): the prefix-aware single-chunk counterpart of the row splitter
 /// `Renderer::input_lines` uses, so renderer and caret projection share one
@@ -5560,6 +5572,38 @@ impl Model {
         self.follow = self.scroll >= max;
     }
 
+    /// Jumps to the newest content and re-arms auto-follow
+    /// (REQ-SHADOW-055-TUI).
+    ///
+    /// This is NOT `scroll_by(+max)`: a plain scroll only re-arms follow when
+    /// it happens to land exactly on the bound, so the same jump would freeze
+    /// the view the moment the next delta arrives. The jump unconditionally
+    /// sets `follow`, which is what makes the new content keep arriving in
+    /// view — the whole point of the key.
+    ///
+    /// An empty timeline is harmless: the bound is zero, so the offset resets
+    /// to zero with follow on.
+    pub fn scroll_to_bottom(&mut self) {
+        self.flush_text();
+        self.scroll = self.max_scroll();
+        self.follow = true;
+    }
+
+    /// One page of timeline scrolling in rows: half the content pane's real
+    /// height, floored at one row (REQ-SHADOW-055-TUI).
+    ///
+    /// A fixed page step (the former `±5`) moves a quarter-screen on a tall
+    /// terminal and a whole page on a short one; half the viewport keeps the
+    /// overlap the operator needs to re-anchor while reading. The height is
+    /// the draw-seeded pane measurement, so this is the same number the
+    /// renderer lays the viewport out with.
+    #[must_use]
+    pub fn page_scroll_step(&self) -> i16 {
+        let rows = usize::from(self.cache.height.height.max(1));
+        let step = rows / 2;
+        i16::try_from(step.max(1)).unwrap_or(i16::MAX)
+    }
+
     /// Seeds the renderer-measured bound (called by the draw path).
     fn set_measured_height(&self, measured: usize) {
         self.cache.height.measured.set(Some(measured));
@@ -6180,10 +6224,11 @@ pub struct Renderer {
 /// The `?` help overlay rows (contract 131; `/clear` added by the contract
 /// 027 revision round): the full binding list, dim. The rows double as the
 /// help pane height source.
-const HELP_ROWS: [&str; 5] = [
-    "↑/↓  history · PageUp/PageDown  page · wheel  scroll",
-    "Ctrl+Enter / Alt+Enter / \\+Enter  newline · Ctrl+A/E/U  line edit",
-    "Ctrl+C  interrupt · double to exit",
+const HELP_ROWS: [&str; 6] = [
+    "↑/↓  history · PageUp/PageDown  half page · wheel  scroll",
+    "Ctrl+G  jump to newest (resumes follow)",
+    "Ctrl+Enter / Shift+Enter / Alt+Enter / \\+Enter  newline",
+    "Ctrl+A/E/U  line edit · Ctrl+C  interrupt · double to exit",
     "/quit · /exit  quit · /compact  compact · /clear  new session",
     "?  close this help",
 ];
@@ -12068,6 +12113,76 @@ mod tests {
             model.max_scroll() >= before,
             "the scrollable bottom grows with the new content"
         );
+    }
+
+    #[test]
+    fn test_wheel_scroll_step_is_three_rows() {
+        // REQ-SHADOW-055-TUI: the wheel step is a named constant of 3 rows.
+        // The CLI router imports THIS symbol (checked there by a source
+        // guard), so the two crates cannot drift.
+        assert_eq!(super::WHEEL_SCROLL_ROWS, 3);
+    }
+
+    #[test]
+    fn test_page_scroll_step_halves_viewport() {
+        // REQ-SHADOW-055-TUI: one page is half the content pane, floored at
+        // one row — never a fixed row count, never zero.
+        let mut model = Model::new();
+        for (viewport, expected) in [(40u16, 20i16), (5, 2), (1, 1)] {
+            model.cache.height.height = viewport;
+            assert_eq!(
+                model.page_scroll_step(),
+                expected,
+                "viewport {viewport} pages at {expected} rows"
+            );
+        }
+        // A zero-height measurement (before the first draw) still yields a
+        // usable non-zero step instead of a no-op key.
+        model.cache.height.height = 0;
+        assert_eq!(model.page_scroll_step(), 1);
+    }
+
+    #[test]
+    fn test_scroll_to_bottom_restores_follow() {
+        // REQ-SHADOW-055-TUI: the jump is not a large scroll_by — it re-arms
+        // auto-follow unconditionally, so the NEXT streamed delta stays in
+        // view. That difference is the whole point of the key: a scroll that
+        // merely lands on the bound would freeze again on the next delta.
+        let mut model = Model::new();
+        model.cache.height.width = 80;
+        model.cache.height.height = 5;
+        for i in 0..30 {
+            model.apply(text_delta(i, &format!("line {i}\n")));
+        }
+        model.flush_text();
+        model.scroll_by(-12);
+        assert!(!model.follow, "the manual up-scroll paused follow");
+        let max = model.max_scroll();
+        assert!(max > 0, "content overflows the viewport");
+
+        model.scroll_to_bottom();
+        assert!(model.follow, "the jump re-arms auto-follow");
+        assert_eq!(model.scroll, max, "the offset lands on the content bound");
+
+        // New content keeps arriving in view (follow is on, not merely the
+        // offset being at the old bound).
+        model.apply(text_delta(30, "newest line\n"));
+        model.flush_text();
+        assert!(model.follow, "follow survives the next streamed delta");
+        assert!(model.scroll >= max, "the view tracks the growing bottom");
+    }
+
+    #[test]
+    fn test_scroll_to_bottom_empty_timeline_noop() {
+        // REQ-SHADOW-055-TUI: an empty timeline has a zero bound, so the jump
+        // resets to zero with follow on and never exceeds the content.
+        let mut model = Model::new();
+        model.cache.height.width = 80;
+        model.cache.height.height = 5;
+        model.scroll_to_bottom();
+        assert_eq!(model.scroll, 0, "no content, no scroll");
+        assert!(model.follow, "follow is armed even on an empty timeline");
+        assert_eq!(model.max_scroll(), 0);
     }
 
     #[test]
@@ -18069,14 +18184,26 @@ mod tests {
     fn test_render_help_overlay_lists_exit_scroll_slash() {
         // Contract 131: `?` opens the full binding list — scroll keys, the
         // double-Ctrl-C exit, and the slash commands are all listed.
+        // REQ-SHADOW-055-TUI added the jump key, the half-page wording and
+        // the Shift+Enter newline alias, which grew the overlay by one row.
         let mut model = Model::new();
         model.help = true;
-        // One row taller than the pre-2026-09-23 shape: the permanent
-        // activity band takes one chrome row, and the overlay's last line
-        // (`?  close`) must stay on screen for the assertion.
-        let lines = render_lines(&mut model, 60, 13);
+        // One row per binding line plus the permanent activity band and the
+        // surrounding chrome: the overlay's last line (`?  close`) must stay
+        // on screen for the assertion.
+        let lines = render_lines(&mut model, 60, 14);
         let joined = lines.join("\n");
-        for needle in ["↑/↓", "Ctrl+C", "/quit", "/exit", "?  close"] {
+        for needle in [
+            "↑/↓",
+            "half page",
+            "Ctrl+G",
+            "resumes follow",
+            "Shift+Enter",
+            "Ctrl+C",
+            "/quit",
+            "/exit",
+            "?  close",
+        ] {
             assert!(joined.contains(needle), "help lists {needle}: {joined}");
         }
     }

@@ -1,7 +1,7 @@
 spec: capability
 name: "shadow-cli"
 tags: [capability]
-satisfies: [REQ-SHADOW-002-CLI, REQ-SHADOW-003, REQ-SHADOW-005, REQ-SHADOW-030, REQ-SHADOW-040-CLI, REQ-SHADOW-041-CLI, REQ-SHADOW-043-CLI, REQ-SHADOW-047-CLI, REQ-SHADOW-049-IDE-CMD, REQ-SHADOW-049-PILL-SCAN, REQ-SHADOW-049-PILL-DISMISS, REQ-SHADOW-049-PILL-CONSUME, REQ-SHADOW-050-CLI, REQ-SHADOW-051, REQ-SHADOW-052-CLI, REQ-SHADOW-053-CLI, REQ-SHADOW-054-CLI]
+satisfies: [REQ-SHADOW-002-CLI, REQ-SHADOW-003, REQ-SHADOW-005, REQ-SHADOW-030, REQ-SHADOW-040-CLI, REQ-SHADOW-041-CLI, REQ-SHADOW-043-CLI, REQ-SHADOW-047-CLI, REQ-SHADOW-049-IDE-CMD, REQ-SHADOW-049-PILL-SCAN, REQ-SHADOW-049-PILL-DISMISS, REQ-SHADOW-049-PILL-CONSUME, REQ-SHADOW-050-CLI, REQ-SHADOW-051, REQ-SHADOW-052-CLI, REQ-SHADOW-053-CLI, REQ-SHADOW-054-CLI, REQ-SHADOW-055-CLI]
 ---
 
 ## 意图
@@ -2166,6 +2166,7 @@ satisfies: [REQ-SHADOW-002-CLI, REQ-SHADOW-003, REQ-SHADOW-005, REQ-SHADOW-030, 
   测试:
     过滤: test_key_router_ctrl_enter_inserts_newline
     过滤: test_key_router_alt_enter_inserts_newline
+    过滤: test_key_router_shift_enter_inserts_newline
     过滤: test_key_router_ctrl_j_inserts_newline
     过滤: test_enter_after_backslash_eats_backslash_inserts_newline
     过滤: test_enter_midbuffer_backslash_still_submits
@@ -2173,9 +2174,10 @@ satisfies: [REQ-SHADOW-002-CLI, REQ-SHADOW-003, REQ-SHADOW-005, REQ-SHADOW-030, 
     过滤: test_key_router_top_line_up_yields_history_previous
     过滤: test_key_router_bottom_line_down_yields_history_next
     过滤: test_key_router_ctrl_a_ctrl_e_ctrl_u_actions
-    过滤: test_key_router_page_keys_still_scroll
-    过滤: test_key_router_page_keys_still_scroll_195
+    过滤: test_key_router_page_keys_scroll_by_page
     过滤: test_wheel_scroll_scrolls_timeline
+    过滤: test_key_router_ctrl_g_jumps_to_newest
+    过滤: test_ctrl_g_wired_at_every_key_execution_site
     过滤: test_key_router_ctrl_r_opens_subagent_view
     过滤: test_key_router_question_help_toggle
     过滤: test_key_router_paste_inserts_whole_text
@@ -2183,9 +2185,10 @@ satisfies: [REQ-SHADOW-002-CLI, REQ-SHADOW-003, REQ-SHADOW-005, REQ-SHADOW-030, 
   层级: 单元
   假设 各类编辑与滚动键
   当 路由
-  那么 Ctrl-Enter / Alt-Enter / Ctrl-J 插换行；行尾反斜杠后 Enter 吃反斜杠插换行、行中反斜杠仍
-    提交；多行输入 Enter 提交；顶行上翻取历史、底行下翻；Ctrl-A/E/U 动作正确；PageUp/Down 与
-    滚轮滚动时间线；Ctrl-R 打开子代理视图；提问的帮助切换；粘贴整段插入
+  那么 Ctrl-Enter / Alt-Enter / Shift-Enter / Ctrl-J 插换行；行尾反斜杠后 Enter 吃反斜杠插换行、
+    行中反斜杠仍提交；多行输入 Enter 提交；顶行上翻取历史、底行下翻；Ctrl-A/E/U 动作正确
+    （Ctrl-U 删到光标所在硬行行首）；PageUp/Down 给出翻页动作、滚轮给出每格 3 行的滚动；
+    Ctrl-G 跳最新且四个执行点都接线；Ctrl-R 打开子代理视图；提问的帮助切换；粘贴整段插入
 
 场景: 去抖与持久化
   测试:

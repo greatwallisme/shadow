@@ -3519,22 +3519,23 @@ mod tests {
 
     #[test]
     fn test_key_router_page_keys_still_scroll_195() {
-        test_key_router_page_keys_still_scroll();
+        test_key_router_page_keys_scroll_by_page();
     }
 
     #[test]
-    fn test_key_router_page_keys_still_scroll() {
-        // Contract 195 revision of the 131 arrow scenario: the page keys
-        // (and only they, on the keyboard side) scroll the timeline; j/k
+    fn test_key_router_page_keys_scroll_by_page() {
+        // REQ-SHADOW-055-CLI: the page keys yield a PAGE action whose row
+        // count the executing site resolves from the real viewport height —
+        // no fixed `±5` (a quarter-screen page on a normal terminal). j/k
         // stay ordinary characters.
         let mut state = RouterState::default();
         assert_eq!(
             key_router(&press(KeyCode::PageUp), &mut state, false, "", 0),
-            UiAction::Scroll(-5)
+            UiAction::ScrollPage(-1)
         );
         assert_eq!(
             key_router(&press(KeyCode::PageDown), &mut state, false, "", 0),
-            UiAction::Scroll(5)
+            UiAction::ScrollPage(1)
         );
         assert_eq!(
             key_router(&press(KeyCode::Char('j')), &mut state, false, "", 0),
@@ -3575,6 +3576,33 @@ mod tests {
             UiAction::Newline {
                 eat_backslash: false
             }
+        );
+    }
+
+    #[test]
+    fn test_key_router_shift_enter_inserts_newline() {
+        // REQ-SHADOW-055-CLI: Shift+Enter is the third modified-Enter
+        // newline key — CC's universal binding, which the operator typed
+        // expecting a newline and got a submission instead (the router only
+        // checked CONTROL and ALT). A legacy terminal cannot report the
+        // distinction at all, so this arm costs it nothing: a bare `\r`
+        // carries no modifiers and still reaches the submission branch.
+        let mut state = RouterState::default();
+        let shift_enter = key(
+            crossterm::event::KeyEventKind::Press,
+            KeyCode::Enter,
+            KeyModifiers::SHIFT,
+        );
+        assert_eq!(
+            key_router(&shift_enter, &mut state, false, "text", 4),
+            UiAction::Newline {
+                eat_backslash: false
+            }
+        );
+        // The bare Enter still submits — the SHIFT arm must not swallow it.
+        assert_eq!(
+            key_router(&press(KeyCode::Enter), &mut state, false, "text", 4),
+            UiAction::Submit("text".to_owned())
         );
     }
 
@@ -3694,9 +3722,10 @@ mod tests {
 
     #[test]
     fn test_wheel_scroll_scrolls_timeline() {
-        // Contract 195: the wheel scrolls the timeline one row per notch;
-        // other mouse events are inert. The wheel never touches the input
-        // bar or history.
+        // REQ-SHADOW-055-CLI: the wheel scrolls the timeline by the
+        // renderer-exported step (3 rows per notch, not 1 — the operator's
+        // complaint), and other mouse events are inert. The wheel never
+        // touches the input bar or history.
         let mut state = RouterState::default();
         let up = Event::Mouse(crossterm::event::MouseEvent {
             kind: crossterm::event::MouseEventKind::ScrollUp,
@@ -3718,13 +3747,71 @@ mod tests {
         });
         assert_eq!(
             key_router(&up, &mut state, false, "", 0),
-            UiAction::Scroll(-1)
+            UiAction::Scroll(-shadow_tui::render::WHEEL_SCROLL_ROWS)
         );
         assert_eq!(
             key_router(&down, &mut state, false, "", 0),
-            UiAction::Scroll(1)
+            UiAction::Scroll(shadow_tui::render::WHEEL_SCROLL_ROWS)
         );
         assert_eq!(key_router(&drag, &mut state, false, "", 0), UiAction::None);
+    }
+
+    #[test]
+    fn test_key_router_ctrl_g_jumps_to_newest() {
+        // REQ-SHADOW-055-CLI: Ctrl+G re-arms auto-follow on the newest
+        // content. It is idle-only in effect (a running turn scrolls too),
+        // so the router emits it in both states; a plain `g` stays an
+        // ordinary character.
+        let mut state = RouterState::default();
+        let ctrl_g = key(
+            crossterm::event::KeyEventKind::Press,
+            KeyCode::Char('g'),
+            KeyModifiers::CONTROL,
+        );
+        assert_eq!(
+            key_router(&ctrl_g, &mut state, false, "", 0),
+            UiAction::ScrollToBottom
+        );
+        assert_eq!(
+            key_router(&press(KeyCode::Char('g')), &mut state, false, "", 0),
+            UiAction::Char('g')
+        );
+    }
+
+    #[test]
+    fn test_ctrl_g_wired_at_every_key_execution_site() {
+        // REQ-SHADOW-055-CLI: the jump must be reachable from all four key
+        // execution sites — the idle editor, the compaction spinner, the
+        // mid-turn loop and the `!` exec loop. A missing arm there is a
+        // silently dead key, which is exactly the defect class this scan
+        // exists to catch.
+        let production = interactive_production();
+        let prod = production.as_str();
+        assert_eq!(
+            prod.matches("UiAction::ScrollToBottom => model.scroll_to_bottom()")
+                .count(),
+            4,
+            "Ctrl+G resolves to scroll_to_bottom in all four key loops: {}",
+            prod.matches("UiAction::ScrollToBottom => model.scroll_to_bottom()")
+                .count()
+        );
+        // The page action is likewise resolved from the real viewport at
+        // every site, never a fixed row count.
+        assert_eq!(
+            prod.matches("UiAction::ScrollPage(direction)").count(),
+            4,
+            "the page action resolves at all four key loops"
+        );
+        // The wheel step comes from the renderer constant, not a literal:
+        // the number lives in shadow-tui and the router must not restate it.
+        assert!(
+            !prod.contains("UiAction::Scroll(-3)") && !prod.contains("UiAction::Scroll(3)"),
+            "the wheel step must be the exported constant, never a literal"
+        );
+        assert!(
+            prod.contains("shadow_tui::render::WHEEL_SCROLL_ROWS"),
+            "the router imports the wheel step from shadow-tui"
+        );
     }
 
     #[test]

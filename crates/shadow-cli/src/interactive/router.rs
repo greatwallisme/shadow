@@ -21,6 +21,16 @@ use super::is_ctrl_c;
 pub enum UiAction {
     /// Scroll the timeline by `delta` rows (positive = down).
     Scroll(i16),
+    /// Scroll the timeline by one page in `direction` (positive = down):
+    /// the executing site resolves the row count from the real viewport
+    /// height (`Model::page_scroll_step`, REQ-SHADOW-055-CLI). A fixed `±5`
+    /// step is what the operator reported as a quarter-screen page.
+    ScrollPage(i16),
+    /// Jump to the newest content and re-arm auto-follow
+    /// (`Ctrl+G`, REQ-SHADOW-055-CLI). Distinct from `Scroll(+max)`: only
+    /// this arm re-arms follow unconditionally, so streaming content keeps
+    /// arriving in view.
+    ScrollToBottom,
     /// Exit the interactive session (double Ctrl-C or a quit command).
     Exit,
     /// Interrupt the in-flight turn.
@@ -159,10 +169,16 @@ pub(crate) fn key_router(
         }
         // The mouse wheel scrolls the timeline (contract 195): scroll
         // deltas only, every other mouse event ignored — the wheel never
-        // touches the input bar or history.
+        // touches the input bar or history. The per-notch row count is the
+        // renderer-exported constant (REQ-SHADOW-055-CLI): one symbol, so the
+        // step cannot drift from shadow-tui's notion of it.
         Event::Mouse(mouse) => match mouse.kind {
-            crossterm::event::MouseEventKind::ScrollUp => UiAction::Scroll(-1),
-            crossterm::event::MouseEventKind::ScrollDown => UiAction::Scroll(1),
+            crossterm::event::MouseEventKind::ScrollUp => {
+                UiAction::Scroll(-shadow_tui::render::WHEEL_SCROLL_ROWS)
+            }
+            crossterm::event::MouseEventKind::ScrollDown => {
+                UiAction::Scroll(shadow_tui::render::WHEEL_SCROLL_ROWS)
+            }
             _ => UiAction::None,
         },
         // ↑/↓ move the caret between hard lines; at the first/last line
@@ -181,8 +197,13 @@ pub(crate) fn key_router(
                 UiAction::HistoryNext
             }
         }
-        Event::Key(key) if key.code == KeyCode::PageUp => UiAction::Scroll(-5),
-        Event::Key(key) if key.code == KeyCode::PageDown => UiAction::Scroll(5),
+        // PageUp/PageDown scroll by one page (REQ-SHADOW-055-CLI): the row
+        // count comes from the executing site's real viewport height, so a
+        // tall terminal moves proportionally more than a short one. The
+        // former fixed `±5` read as a quarter-screen page on a normal
+        // terminal — the same complaint as the wheel step.
+        Event::Key(key) if key.code == KeyCode::PageUp => UiAction::ScrollPage(-1),
+        Event::Key(key) if key.code == KeyCode::PageDown => UiAction::ScrollPage(1),
         // Readline line-editing keys (contract 195): Ctrl+A / Ctrl+E jump
         // to the caret's hard line start / end (Home/End aliases), Ctrl+U
         // kills back to the line start (unixLineDiscard).
@@ -226,6 +247,19 @@ pub(crate) fn key_router(
             state.exit_pending = false;
             UiAction::ToggleLatestTool
         }
+        // Ctrl+G jumps the timeline to the newest content and re-arms
+        // auto-follow (REQ-SHADOW-055-CLI). The operator-facing problem was
+        // scrolling back through a long stream by hand; laptop keyboards
+        // often lack PageUp/PageDown and MacBook's End needs Fn+Right, so the
+        // jump needs a key that exists on every layout. CC binds Ctrl+G to
+        // the external editor; shadow has no such surface, so the key is
+        // free.
+        Event::Key(key)
+            if key.code == KeyCode::Char('g') && key.modifiers.contains(KeyModifiers::CONTROL) =>
+        {
+            state.exit_pending = false;
+            UiAction::ScrollToBottom
+        }
         // Ctrl+X discards the IDE selection pill (REQ-SHADOW-049-PILL).
         // shadow has no footer-selection mechanism like the reference
         // implementation's (`footer:next` + `x`), so the dismissal needs a
@@ -265,10 +299,18 @@ pub(crate) fn key_router(
             state.exit_pending = false;
             if key.modifiers.contains(KeyModifiers::CONTROL)
                 || key.modifiers.contains(KeyModifiers::ALT)
+                || key.modifiers.contains(KeyModifiers::SHIFT)
             {
                 // A modified Enter inserts a newline (contract 195); only a
                 // kitty-protocol terminal (contract 130) can deliver the
                 // distinction — elsewhere the backslash fallback covers it.
+                //
+                // SHIFT is the third modifier (REQ-SHADOW-055-CLI): CC's
+                // universal newline key, which the operator typed expecting a
+                // newline and got a submission instead. A legacy terminal
+                // cannot report Shift+Enter at all — it sends a bare `\r`
+                // with no modifiers — so that path still reaches the
+                // submission arm below and no behavior changes there.
                 UiAction::Newline {
                     eat_backslash: false,
                 }

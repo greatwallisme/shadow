@@ -1,7 +1,7 @@
 spec: capability
 name: "shadow-tui"
 tags: [capability]
-satisfies: [REQ-SHADOW-004, REQ-SHADOW-009, REQ-SHADOW-033-TUI, REQ-SHADOW-036-TUI, REQ-SHADOW-038-TUI, REQ-SHADOW-039-TUI, REQ-SHADOW-040-TUI, REQ-SHADOW-041-TUI, REQ-SHADOW-047-TUI, REQ-SHADOW-049-PILL, REQ-SHADOW-049-STATUS, REQ-SHADOW-054-TUI]
+satisfies: [REQ-SHADOW-004, REQ-SHADOW-009, REQ-SHADOW-033-TUI, REQ-SHADOW-036-TUI, REQ-SHADOW-038-TUI, REQ-SHADOW-039-TUI, REQ-SHADOW-040-TUI, REQ-SHADOW-041-TUI, REQ-SHADOW-047-TUI, REQ-SHADOW-049-PILL, REQ-SHADOW-049-STATUS, REQ-SHADOW-054-TUI, REQ-SHADOW-055-TUI]
 ---
 
 ## 意图
@@ -213,6 +213,43 @@ satisfies: [REQ-SHADOW-004, REQ-SHADOW-009, REQ-SHADOW-033-TUI, REQ-SHADOW-036-T
   那么 以下各条同时成立：
     - 未手动滚动时新内容可见：视口显示最新追加行（自动跟随到底部）
     - 用户手动滚动后不强制跟随：视口保持用户位置（不抢回底部）
+
+### Rule: scroll-navigation — 输出区滚动步长与跳最新（REQ-SHADOW-055-TUI）
+
+场景: 滚轮步长是导出常量
+  标签: critical
+  测试:
+    过滤: test_wheel_scroll_step_is_three_rows
+    层级: 单元
+  假设 渲染层导出的滚轮步长常量
+  当 读取该常量的值
+  那么 它等于 3，且 CLI 键路由引用的就是这个符号（源码守卫：router 不出现 `Scroll(-3)` 字面量）
+
+场景: 翻页步长随视口折半
+  标签: critical
+  测试:
+    过滤: test_page_scroll_step_halves_viewport
+    层级: 单元
+  假设 内容窗 40 行 / 5 行 / 1 行 / 尚未测量
+  当 取翻页步长
+  那么 依次是 20 / 2 / 1（下限 1，永不为 0）；未测量时退化为非零保守值
+
+场景: 跳最新恢复自动跟随
+  标签: critical
+  测试:
+    过滤: test_scroll_to_bottom_restores_follow
+    层级: 单元
+  假设 已手动上滚、follow 为假的长内容（缓冲已超视口）
+  当 跳最新
+  那么 follow 为真、偏移等于内容上界；随后追加流式内容，视图仍在底部
+
+场景: 无内容时跳最新无害
+  测试:
+    过滤: test_scroll_to_bottom_empty_timeline_noop
+    层级: 单元
+  假设 空时间线
+  当 跳最新
+  那么 偏移为 0、follow 为真、不越界
 
 ### Rule: line-bounded — 单行长度有界
 
