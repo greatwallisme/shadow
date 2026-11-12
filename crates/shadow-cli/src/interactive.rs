@@ -480,6 +480,8 @@ pub async fn run(
     debug: bool,
     startup_profile: shadow_protocol::StartupProfile,
     add_dirs: Vec<String>,
+    system_prompt: Option<String>,
+    system_prompt_file: Option<std::path::PathBuf>,
 ) -> ExitCode {
     let mut session_id: Option<String> = None;
     // The shared precheck runs FIRST — before any selection verdict (the
@@ -592,6 +594,8 @@ pub async fn run(
         Some(Arc::clone(&question_gate)),
         (debug || diag_inputs.settings.level.emits_traces())
             .then(|| std::sync::Arc::clone(&debug_sink)),
+        system_prompt,
+        system_prompt_file,
     )
     .await
     {
@@ -777,6 +781,7 @@ async fn run_tui(
         project_trusted,
         lua_commands,
         lua_hooks,
+        baseline_warnings,
     } = assembled;
     // The fresh-session face (contract 192): the flag arms the loop's
     // post-first-turn title generation; session_id.is_some() guards the
@@ -854,6 +859,12 @@ async fn run_tui(
     // no-op (contract 042 operator report).
     for warning in stripped_warnings {
         model.warn_notice(warning);
+    }
+    // REQ-SHADOW-056: the baseline repairs land on the timeline for the same
+    // reason the stripped keys do — inside the alternate screen a stderr line
+    // is never seen, which would make a repaired baseline look clean.
+    for warning in baseline_warnings {
+        model.warn_notice(format!("baseline: {warning}"));
     }
     // The contract-192 startup faces land on the timeline / as the picker:
     // the unclean-exit notice is one shot, and a `--resume` with no value

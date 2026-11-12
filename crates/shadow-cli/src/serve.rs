@@ -202,6 +202,8 @@ pub async fn run(
     startup_profile: shadow_protocol::StartupProfile,
     add_dirs: Vec<String>,
     detach: bool,
+    system_prompt: Option<String>,
+    system_prompt_file: Option<std::path::PathBuf>,
 ) -> ExitCode {
     // REQ-SHADOW-051: the PARENT half. The child inherits `--detach` but
     // carries the marker, so it falls through to the real server below.
@@ -226,7 +228,14 @@ pub async fn run(
     // single-source helpers the other entries use. A provider-resolution or
     // limits error fails the startup with the same diagnostics shape — a
     // serve process that cannot drive turns must not start.
-    let assembled = match assemble_driver(startup_profile, add_dirs).await {
+    let assembled = match assemble_driver(
+        startup_profile,
+        add_dirs,
+        system_prompt.as_deref(),
+        system_prompt_file.as_deref(),
+    )
+    .await
+    {
         Ok(assembled) => assembled,
         Err(e) => {
             err_out(format!("shadow: {e}"));
@@ -751,6 +760,8 @@ async fn fire_serve_session_end(
 async fn assemble_driver(
     startup_profile: shadow_protocol::StartupProfile,
     add_dirs: Vec<String>,
+    system_prompt: Option<&str>,
+    system_prompt_file: Option<&std::path::Path>,
 ) -> Result<AssembledServe, String> {
     // Contract 184 F5 (revision): the single shared precheck — config load
     // and hook section both validated before any provider construction.
@@ -1061,6 +1072,19 @@ async fn assemble_driver(
     // Contract 207: under Minimal the whole pipeline is the `(None, _)`
     // disabled semantics — no store, no resolver, no recaller, zero
     // extraction / dream / recall events.
+    // REQ-SHADOW-056: resolve and freeze the operator baseline before the
+    // first composition — remote sessions run the SAME identity the operator
+    // named at launch. Resolution failure is a classified startup error (a
+    // server that cannot honour the requested baseline must not start), and
+    // the repairs ride stderr as diagnostics.
+    let custom_baseline =
+        crate::run::resolve_custom_baseline(system_prompt, system_prompt_file, config.as_ref())?;
+    if let Some(text) = &custom_baseline.text {
+        let _frozen_first = agent.tool_context().set_custom_baseline(text.clone());
+    }
+    for warning in &custom_baseline.warnings {
+        err_out(format!("shadow: warning: baseline: {warning}"));
+    }
     let (memory_store, memory_settings, prompt_layers) =
         crate::run::apply_memory_instructions_for_profile(
             &mut agent,

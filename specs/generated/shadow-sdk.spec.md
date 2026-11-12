@@ -1,7 +1,7 @@
 spec: capability
 name: "shadow-sdk"
 tags: [capability]
-satisfies: [REQ-SHADOW-017-SDK]
+satisfies: [REQ-SHADOW-017-SDK, REQ-SHADOW-056-SDK]
 ---
 
 ## 意图
@@ -57,6 +57,8 @@ drop（select / timeout / abort）时必须释放它占住的 pending 槽，否�
 - 禁在 harness 装配里替宿主决定权限模型或沙箱策略（`gated_context` 不自动附沙箱，由嵌入者经 `with_sandbox` 显式接）
 - 禁让 `new_with_limits` 丢失 collapse 配置或覆盖宿主的会话限额
 - 禁让空 registry 的失败变成不可读的 marker 断言——panic 消息必须点名空工具列表
+- 禁让嵌入者的自定义基线绕开 `normalize_custom_baseline`（缺陷告警必须与 CLI 面同源）
+- 禁让自定义基线以空文本被接受（158 明令禁止空系统提示）
 
 ## 完成条件
 
@@ -236,3 +238,30 @@ SDK 是外部嵌入者写代码时直接对着写的那一层，任何重命名�
   那么 以下各条同时成立：
     - pub 类型面与本版本冻结清单逐一相符（增删改都会让守卫红）（034 六冻结面之一：增删改任一 pub 项即红）
     - serve 面保持可调用（签名与可见性不变）
+
+<!-- 来源: REQ-SHADOW-056 自定义系统基线 prompt -->
+
+### Rule: sdk-custom-baseline — 嵌入者的自定义基线
+
+SDK 是第四个装配点（158 已经把它纳入），因此自定义基线也必须在这里可达：一个嵌入者
+如果不能用同一份基线组合自己的前缀，他与 CLI 跑出来的行为差异就无从归因。
+
+入口是一个 builder 方法而不是构造函数重载：`new` / `new_with_limits` 的签名属于冻结表面，
+加参数是破坏性变更；builder 是纯加法。基线文本在组合期被规范化（与 CLI 同一条
+`normalize_custom_baseline`），因此缺陷告警走同一个诊断面。
+
+空文本被拒绝：空系统提示是 158 明令禁止的形态，静默接受它等于把一个没有身份的会话交给嵌入者。
+
+场景: 自定义基线进入 SDK 前缀 等 3 项见证
+  标签: critical
+  测试:
+    过滤: test_sdk_custom_baseline_replaces_default
+    过滤: test_sdk_custom_baseline_rejects_empty_text
+    过滤: test_sdk_custom_baseline_normalizes_placeholders
+  层级: 集成
+  假设 一个带自定义基线的 harness；一次传入空文本；一次传入缺 `{{TOOLS}}` 的基线
+  当 装配
+  那么 以下各条同时成立：
+    - 自定义基线：首个请求的 system 字段以该文本开头，工具清单按 harness 的注册表展开
+    - 空文本：返回分类错误，不落一个空系统提示
+    - 缺占位符：规范化补上工具段，告警与 CLI 面同源

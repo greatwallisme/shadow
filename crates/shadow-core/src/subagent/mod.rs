@@ -830,6 +830,12 @@ impl SubagentRuntime {
         // slot means a grandchild prefix renders the same session string
         // the parent composed once at assembly (never a per-spawn re-read).
         child_context.set_project_context_cell(Arc::clone(self.context.project_context_cell()));
+        // REQ-SHADOW-056: the operator baseline rides the same shared slot —
+        // a child composes its prefix over the SAME text the parent does,
+        // expanding `{{TOOLS}}` against its own (narrowed) registry. Without
+        // this a session whose operator wrote "never do X" would have
+        // children that never saw the rule.
+        child_context.set_custom_baseline_cell(Arc::clone(self.context.custom_baseline_cell()));
         // Contract 181: the image gate is a session capability, not a
         // parent-only flag — a child whose provider accepts images reads
         // images under the same gate as the parent loop.
@@ -1598,8 +1604,16 @@ impl SubagentRuntime {
         // child whose composition failed now FAILS the spawn with the
         // composition error instead, the same typed shape the empty-registry
         // arm above already uses.
-        let composed = crate::prompt::compose_system_prompt_with_capabilities(
+        // REQ-SHADOW-056: the child composes over the SAME baseline source the
+        // parent froze into the shared slot — an operator-written identity and
+        // its rules reach every generation. The listing still expands against
+        // THIS child's registry, so a narrowed tool table stays truthful.
+        let baseline = self.context.custom_baseline().map_or(
             crate::prompt::BaselineSource::Bundled,
+            crate::prompt::BaselineSource::Custom,
+        );
+        let composed = crate::prompt::compose_system_prompt_with_capabilities(
+            baseline,
             &layers,
             &refs,
             crate::prompt::CapabilityFacts::from_registry(&child_registry),

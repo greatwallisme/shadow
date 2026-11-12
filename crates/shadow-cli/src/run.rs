@@ -3447,6 +3447,88 @@ pub(crate) fn precheck_hooks() -> Result<shadow_config::Config, String> {
     Ok(config)
 }
 
+/// The operator's baseline source as resolved at startup
+/// (REQ-SHADOW-056). Resolution happens ONCE per session so the four CLI
+/// modes and the SDK cannot disagree about which text is in force.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct CustomBaseline {
+    /// The already-NORMALIZED text, or `None` when the bundled asset applies.
+    pub(crate) text: Option<String>,
+    /// Startup warnings to surface (placeholder repairs). Empty when the
+    /// baseline was clean or no baseline was supplied.
+    pub(crate) warnings: Vec<String>,
+}
+
+/// Resolves the operator baseline from the CLI flags and the `[prompt]`
+/// config section (REQ-SHADOW-056).
+///
+/// Precedence is CLI flag, then `[prompt]`, then the bundled asset — the
+/// first source that supplies text wins and no two texts are ever mixed.
+/// Two CLI sources at once is a usage error: `--system-prompt` carries the
+/// whole baseline inline and `--system-prompt-file` names the whole
+/// baseline on disk, so "both" has no meaning the harness could pick for the
+/// operator.
+///
+/// # Errors
+///
+/// Returns the message for a usage error (the caller maps it to exit code 2):
+/// both CLI sources given, a file that cannot be read, or a `[prompt]`
+/// resolution failure (absolute path, escape, no anchor).
+pub(crate) fn resolve_custom_baseline(
+    inline: Option<&str>,
+    file: Option<&std::path::Path>,
+    config: Option<&shadow_config::Config>,
+) -> Result<CustomBaseline, String> {
+    if inline.is_some() && file.is_some() {
+        return Err(
+            "--system-prompt and --system-prompt-file are mutually exclusive (choose one)"
+                .to_owned(),
+        );
+    }
+    let raw: Option<String> = if let Some(text) = inline {
+        Some(text.to_owned())
+    } else if let Some(path) = file {
+        Some(read_baseline_file(path)?)
+    } else if let Some(text) = config.and_then(shadow_config::Config::prompt_baseline) {
+        Some(text.to_owned())
+    } else if let Some(path) = shadow_config::resolve_prompt_baseline_file(config)? {
+        Some(read_baseline_file(&path)?)
+    } else {
+        None
+    };
+    let Some(raw) = raw else {
+        return Ok(CustomBaseline::default());
+    };
+    let normalized = shadow_core::prompt::normalize_custom_baseline(&raw);
+    Ok(CustomBaseline {
+        text: Some(normalized.text),
+        warnings: normalized.warnings,
+    })
+}
+
+/// Reads a baseline file as UTF-8, with a bounded size.
+///
+/// The cap exists because the file becomes the session's stable prefix: a
+/// multi-megabyte baseline would be re-sent on every request. 256 KiB is far
+/// above any human-written baseline and far below anything that could wedge a
+/// request.
+fn read_baseline_file(path: &std::path::Path) -> Result<String, String> {
+    /// The largest baseline the harness accepts.
+    const MAX_BASELINE_BYTES: u64 = 256 * 1024;
+    let metadata = std::fs::metadata(path)
+        .map_err(|error| format!("cannot read {}: {error}", path.display()))?;
+    if metadata.len() > MAX_BASELINE_BYTES {
+        return Err(format!(
+            "{} is {} bytes; a baseline prompt must stay under {} bytes",
+            path.display(),
+            metadata.len(),
+            MAX_BASELINE_BYTES
+        ));
+    }
+    std::fs::read_to_string(path)
+        .map_err(|error| format!("cannot read {} as UTF-8: {error}", path.display()))
+}
+
 /// The config-shaped startup gates every entry face resolves BEFORE the
 /// assembly (contract 139 discipline: the entry parses, the factory
 /// re-arms through `gated_context`): `[tools]` limits and the `[features]`
@@ -4114,10 +4196,28 @@ fn compose_session_prompt(
             Some(&full_snapshot.environment),
         )
     };
+    // REQ-SHADOW-056: Minimal resolves to its own reduced asset before the
+    // custom-baseline slot is consulted (the flag combination is rejected at
+    // dispatch, so a Minimal session never carries one). A Full session with
+    // a frozen operator baseline composes over IT; otherwise the bundled
+    // asset applies and the bytes are unchanged.
+    //
+    // The baseline rides the tool context's shared slot rather than a
+    // parameter: every rebuild path (`/cd`, `/add-dir`, the late-toolset
+    // recomposition after background MCP wiring, `/reload`) reaches this one
+    // function, and a parameter would have to be threaded through all of
+    // them — the exact drift the single-composition rule exists to prevent.
+    let custom_baseline = if minimal {
+        None
+    } else {
+        agent.tool_context().custom_baseline()
+    };
     let baseline = if minimal {
         shadow_core::prompt::BaselineSource::BundledMinimal
     } else {
-        shadow_core::prompt::BaselineSource::Bundled
+        custom_baseline.map_or(shadow_core::prompt::BaselineSource::Bundled, |text| {
+            shadow_core::prompt::BaselineSource::Custom(text)
+        })
     };
     let tools = shadow_core::prompt::registry_tool_pairs(agent.registry());
     let tool_refs: Vec<(&str, &str)> = tools
@@ -4609,6 +4709,8 @@ pub async fn run(
     debug: bool,
     startup_profile: shadow_protocol::StartupProfile,
     add_dirs: Vec<String>,
+    system_prompt: Option<String>,
+    system_prompt_file: Option<std::path::PathBuf>,
 ) -> ExitCode {
     // Contract 184 F5 (revision): the single precheck runs FIRST — config
     // load errors (broken TOML included) and hook-section errors both
@@ -4624,6 +4726,18 @@ pub async fn run(
     // config — a bad [diagnostics] key fails loudly before any assembly.
     let diag_inputs = match crate::diag::DiagInputs::resolve(config.as_ref()) {
         Ok(settings) => settings,
+        Err(e) => return fail(json, &e, 2),
+    };
+    // REQ-SHADOW-056: the baseline resolves before any assembly face, so a
+    // usage error (two CLI sources, an unreadable file, a `[prompt]` escape)
+    // fails the run as the classified startup error it is rather than after
+    // a session file was created.
+    let custom_baseline = match resolve_custom_baseline(
+        system_prompt.as_deref(),
+        system_prompt_file.as_deref(),
+        config.as_ref(),
+    ) {
+        Ok(resolved) => resolved,
         Err(e) => return fail(json, &e, 2),
     };
     // The resume TARGET resolves at the top (the 184 F5 fail-fast
@@ -4903,6 +5017,17 @@ pub async fn run(
         &lua_hook_specs,
     ) {
         return fail(json, &e, 2);
+    }
+    // REQ-SHADOW-056: freeze the operator baseline into the session's
+    // shared slot BEFORE the first composition — the same slot every rebuild
+    // path and every task child reads, so the whole session runs one
+    // identity. The repairs the normalizer made are announced here, where the
+    // run face's stderr reporter lives.
+    if let Some(text) = &custom_baseline.text {
+        let _frozen_first = agent.tool_context().set_custom_baseline(text.clone());
+    }
+    for warning in &custom_baseline.warnings {
+        crate::err_out(format!("shadow: warning: baseline: {warning}"));
     }
     // Contract 160: resolve the memory store once (invalid `[memory]` keys
     // fail the run here — a zero cadence is a classified startup error, never
@@ -10092,6 +10217,132 @@ mod tests {
         let prompt = prompt.as_deref().expect("prompt set with empty config");
         assert!(prompt.contains("# Shadow"));
         assert!(prompt.contains("## Working principles"));
+    }
+
+    #[test]
+    fn test_custom_baseline_wired_in_all_session_modes() {
+        // REQ-SHADOW-056: the four CLI entries resolve and freeze the
+        // baseline through the SAME helper, and `compose_session_prompt`
+        // reads it off the context slot. This arm proves the two halves the
+        // shared path guarantees — the resolver normalizes the operator text
+        // once, and a frozen slot leads the composed prompt — plus a
+        // STRUCTURAL arm that each of the four entry files actually calls
+        // the resolver (an entry that forgot it would silently run the
+        // bundled asset while the flag said otherwise).
+        let resolved =
+            super::resolve_custom_baseline(Some("# Operator baseline\n\n{{TOOLS}}\n"), None, None)
+                .expect("resolves");
+        let text = resolved.text.expect("a baseline resolved");
+        let (dir, _guard) = temp_dir();
+        let mut agent = wired_agent(&dir);
+        assert!(
+            agent.tool_context().set_custom_baseline(text),
+            "the session freezes the operator baseline"
+        );
+        apply_project_instructions(&mut agent, None);
+        let prompt = agent
+            .context_manager()
+            .system_prompt()
+            .expect("prompt composed");
+        assert!(
+            prompt.starts_with("# Operator baseline"),
+            "the frozen baseline leads the composed prefix: {prompt}"
+        );
+        assert!(
+            prompt.contains("- read:"),
+            "the listing expands over the session registry: {prompt}"
+        );
+
+        // Structural arm: every entry resolves the baseline through the one
+        // helper. `interactive.rs` reaches it through `assembly/mod.rs`.
+        let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let src = manifest_dir.join("src");
+        for (file, anchor) in [
+            ("run.rs", "pub async fn run("),
+            ("rpc.rs", "pub async fn run("),
+            ("serve.rs", "async fn assemble_driver("),
+            ("assembly/mod.rs", "pub(crate) async fn build_agent("),
+        ] {
+            let body = read_entry_body(&src.join(file), anchor);
+            assert!(
+                body.contains("resolve_custom_baseline("),
+                "{file} resolves the operator baseline through the shared helper"
+            );
+            assert!(
+                body.contains("set_custom_baseline("),
+                "{file} freezes the resolved baseline into the session slot"
+            );
+        }
+    }
+
+    #[test]
+    fn test_interactive_custom_baseline_warnings_reach_timeline() {
+        // REQ-SHADOW-056: inside the alternate screen a stderr line is never
+        // seen, so a repaired baseline would look clean. The warnings ride
+        // `TuiAssembly.baseline_warnings` and the interactive face turns each
+        // into a timeline warning — the same face `stripped_warnings` uses.
+        let (dir, _guard) = temp_dir();
+        std::fs::write(dir.join("base.md"), "# Terse\n\nNo markers here.\n")
+            .expect("writes baseline");
+        let resolved = super::resolve_custom_baseline(None, Some(&dir.join("base.md")), None)
+            .expect("resolves");
+        assert_eq!(
+            resolved.warnings.len(),
+            1,
+            "the missing marker is reported: {:?}",
+            resolved.warnings
+        );
+
+        let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let src = manifest_dir.join("src");
+        let assembly = read_entry_body(
+            &src.join("assembly/mod.rs"),
+            "pub(crate) async fn build_agent(",
+        );
+        assert!(
+            assembly.contains("baseline_warnings"),
+            "the assembly carries the warnings out to the TUI"
+        );
+        // The notices live on the TUI driver (`run_tui`), which is where the
+        // assembled state is destructured — `run` is the setup half.
+        let interactive = read_entry_body(&src.join("interactive.rs"), "async fn run_tui(");
+        assert!(
+            interactive.contains("baseline_warnings"),
+            "the TUI driver takes the assembled baseline warnings"
+        );
+        assert!(
+            interactive.contains("model.warn_notice(format!(\"baseline: {warning}\"))"),
+            "each repair becomes a timeline warning, not a stderr line"
+        );
+    }
+
+    /// Extracts an entry function's body by brace depth, starting at its
+    /// opening `{`. Scanning braces is the only reliable end marker here:
+    /// the four entry bodies are long and contain nested `fn`s (closures,
+    /// local helpers), so a "next top-level fn" cut truncated mid-body.
+    fn read_entry_body(path: &Path, anchor: &str) -> String {
+        let source = std::fs::read_to_string(path).expect("entry source readable");
+        let start = source
+            .find(anchor)
+            .unwrap_or_else(|| panic!("{anchor} present in {}", path.display()));
+        let tail = &source[start..];
+        let open = tail.find('{').expect("entry opens a body");
+        let mut depth = 0usize;
+        let mut end = tail.len();
+        for (offset, ch) in tail[open..].char_indices() {
+            match ch {
+                '{' => depth += 1,
+                '}' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        end = open + offset + 1;
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        tail[..end].to_owned()
     }
 
     #[test]

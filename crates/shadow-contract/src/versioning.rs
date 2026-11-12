@@ -371,6 +371,19 @@ pub fn shipped_changelog() -> ChangeLog {
         "sdk: additive accessor only — no data migration",
     )
     .expect("shipped sdk v6 migration registers");
+    // The v6→v7 SDK surface extension (REQ-SHADOW-056): the harness gains
+    // `with_custom_baseline`, the embedder's entry into the same operator
+    // baseline the CLI four modes accept. Additive method only — it runs the
+    // shared normalizer and re-freezes the prefix; no data migration.
+    log.register(
+        BreakingChange {
+            version: 7,
+            surface: Surface::Sdk,
+            description: "AgentHarness::with_custom_baseline lets an embedder compose its prefix over an operator-supplied baseline (normalized through the shared placeholder repairs)".to_owned(),
+        },
+        "sdk: additive method only — no data migration",
+    )
+    .expect("shipped sdk v7 migration registers");
     // The v1→v2 session extension really shipped (contract 137): the event
     // vocabulary gains `reasoning_delta`. Additive events only — the header
     // shape is untouched, so the migration is an identity on the header.

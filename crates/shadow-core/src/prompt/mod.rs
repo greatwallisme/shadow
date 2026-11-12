@@ -63,6 +63,17 @@ const BASELINE_MD: &str = include_str!("assets/baseline.md");
 /// module may `include_str!` the asset.
 const BASELINE_MINIMAL_MD: &str = include_str!("assets/baseline-minimal.md");
 
+/// The compiled-in starting template for an operator-supplied baseline
+/// (REQ-SHADOW-056): a marker-complete skeleton that
+/// [`normalize_custom_baseline`] accepts with zero warnings, written out by
+/// `shadow config --init-prompt`.
+///
+/// Single-sourced here like the two baselines above — no other module may
+/// `include_str!` the asset. The asset/copy equality guard
+/// (`test_baseline_template_asset_matches_compiled_copy`) pins this copy to
+/// `specs/assets/shadow-prompt-baseline-template.md`.
+const BASELINE_TEMPLATE_MD: &str = include_str!("assets/baseline-template.md");
+
 /// The standalone `{{TOOLS}}` marker line the baseline's tools section uses.
 const TOOLS_MARKER: &str = "{{TOOLS}}";
 
@@ -140,23 +151,38 @@ use texts::{
 };
 
 /// Which baseline text the composer expands.
+///
+/// The `Custom` arm borrows its text for the lifetime of the composition
+/// call (REQ-SHADOW-056): an operator-supplied baseline is loaded from the
+/// CLI, `shadow.toml` or the SDK at session assembly, never compiled in, so
+/// the arm cannot carry a `'static` bound. The bundled arms are still
+/// `'static` and coerce into every lifetime.
+///
+/// `Custom` text is expected to have passed [`normalize_custom_baseline`]
+/// (REQ-SHADOW-056): the composer keeps its strict marker discipline, and a
+/// whole-prompt section ("Available tools") is appended by the
+/// normalization when `{{TOOLS}}` is absent. A `Custom` fixture that skips
+/// normalization therefore still meets the strict rules the bundled assets
+/// meet.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum BaselineSource {
+pub enum BaselineSource<'a> {
     /// The compiled-in markdown asset (production).
     Bundled,
     /// The compiled-in minimal markdown asset (contract 206, Minimal
     /// startup profile): identity + safety + minimal harness, no discovery
     /// layers and no environment block beyond CWD/Date.
     BundledMinimal,
-    /// A test-injected static baseline; `{{TOOLS}}` expansion and layer
-    /// wrapping run the exact same path as production.
-    Custom(&'static str),
+    /// A caller-supplied baseline (operator file / inline text, or a test
+    /// fixture); `{{TOOLS}}` expansion and layer wrapping run the exact
+    /// same path as production.
+    Custom(&'a str),
 }
 
-impl BaselineSource {
-    /// The baseline text to compose over.
+impl BaselineSource<'_> {
+    /// The baseline text, borrowing from `self` — the arm the composer uses
+    /// so an operator baseline of any lifetime composes.
     #[must_use]
-    fn text(self) -> &'static str {
+    fn text_ref(&self) -> &str {
         match self {
             Self::Bundled => BASELINE_MD,
             Self::BundledMinimal => BASELINE_MINIMAL_MD,
@@ -206,6 +232,235 @@ pub struct PromptLayers<'a> {
     /// layer: their Search tools section renders right after the block,
     /// so `None` gates both faces together.
     pub environment: Option<&'a EnvironmentInfo>,
+}
+
+/// The `## Available tools` heading the normalizer appends when an operator
+/// baseline carries no `{{TOOLS}}` marker (REQ-SHADOW-056). The heading and
+/// the marker travel together: the marker alone would splice the listing in
+/// under whatever heading happened to precede the end of the file.
+const CUSTOM_TOOLS_SECTION: &str = "## Available tools\n\n{{TOOLS}}";
+
+/// What a normalization produced: the text to compose over plus the
+/// operator-facing warnings that describe what was repaired.
+///
+/// The warnings exist because normalization is a REPAIR, not a validation
+/// pass: the operator's asset is authoritative about its own prose, while
+/// the composer's marker contract is not negotiable. Every repair is named
+/// so a baseline that silently loses a section can never look clean.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NormalizedBaseline {
+    /// The repaired text, ready for [`compose_system_prompt`].
+    pub text: String,
+    /// One line per repair, in the order the repairs ran. Empty means the
+    /// operator's text already satisfied the marker contract.
+    pub warnings: Vec<String>,
+}
+
+/// Normalizes an operator-supplied baseline into a shape the composer
+/// accepts (REQ-SHADOW-056).
+///
+/// The composer keeps its strict discipline (the bundled assets are reviewed
+/// and versioned, so a missing marker there is a build defect). An operator
+/// baseline is different: it is written by hand, it cannot be reviewed by
+/// the project, and refusing to run would cost the operator the whole
+/// session over a typo. So the defects are REPAIRED and REPORTED instead of
+/// rejected — with two invariants that must survive every repair:
+///
+/// 1. **The tool listing is always present.** A baseline without
+///    `{{TOOLS}}` gets the section appended. A prompt that never names the
+///    tools leaves the model guessing at a table it cannot see.
+/// 2. **No marker reaches the model as literal text.** Duplicate markers,
+///    an own-line bullet marker buried in prose, and unknown `{{...}}`
+///    forms are all stripped. The composer already rejects the first two on
+///    a `Custom` source; doing it here means the operator gets a session
+///    instead of an assembly error.
+///
+/// The bundled assets never pass through here — see
+/// [`BaselineSource::text_ref`], which returns them directly.
+#[must_use]
+pub fn normalize_custom_baseline(input: &str) -> NormalizedBaseline {
+    let mut warnings = Vec::new();
+    let mut text = input.to_owned();
+
+    // Capability markers: at most one each. The composer rejects a doubled
+    // marker outright, so the extra copies are removed here and the reason
+    // is named. The FIRST copy is kept — the operator's ordering intent
+    // lives in the earliest occurrence.
+    for marker in [DELEGATION_CLAUSE_MARKER, TASK_TOOLS_BULLET_MARKER] {
+        let count = text.matches(marker).count();
+        if count > 1 {
+            text = strip_marker_after_first(&text, marker);
+            warnings.push(format!(
+                "baseline carries the capability marker {marker} {count} times; only the first \
+                 copy is kept (the rest would reach the model as literal text)"
+            ));
+        }
+    }
+
+    // A bullet marker that owned its own row leaves an orphan `- ` row once
+    // the marker is gone; the empty-layer omission discipline forbids that
+    // shape, so the row goes too.
+    text = drop_orphan_bullet_rows(&text);
+
+    // An own-line bullet marker sitting inside other content: the composer
+    // refuses to drop the row (it would delete the operator's surrounding
+    // words). Strip just the marker so the line survives as prose.
+    if text.contains(TASK_TOOLS_BULLET_MARKER) {
+        let mut repaired = String::with_capacity(text.len());
+        let mut repaired_any = false;
+        for line in text.split_inclusive('\n') {
+            if line.contains(TASK_TOOLS_BULLET_MARKER)
+                && line.trim().trim_start_matches("- ").trim() != TASK_TOOLS_BULLET_MARKER
+            {
+                repaired_any = true;
+                repaired.push_str(&line.replace(TASK_TOOLS_BULLET_MARKER, ""));
+            } else {
+                repaired.push_str(line);
+            }
+        }
+        if repaired_any {
+            warnings.push(format!(
+                "baseline places the own-line capability marker {TASK_TOOLS_BULLET_MARKER} inside \
+                 other content; the marker was removed and the surrounding text kept"
+            ));
+            text = repaired;
+        }
+    }
+
+    // Unknown `{{...}}` forms: a typo (`{{TOOL}}`) would travel to the model
+    // as literal braces. Only the known marker family is allowed through.
+    let known = [
+        TOOLS_MARKER,
+        DELEGATION_CLAUSE_MARKER,
+        TASK_TOOLS_BULLET_MARKER,
+    ];
+    let unknown = collect_unknown_placeholders(&text, &known);
+    if !unknown.is_empty() {
+        let mut stripped = text.clone();
+        for form in &unknown {
+            stripped = stripped.replace(form.as_str(), "");
+        }
+        warnings.push(format!(
+            "baseline carries unrecognized placeholder(s) {}; they were removed (known placeholders: \
+             {TOOLS_MARKER}, {DELEGATION_CLAUSE_MARKER}, {TASK_TOOLS_BULLET_MARKER})",
+            unknown
+                .iter()
+                .map(|form| format!("`{form}`"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        ));
+        text = stripped;
+    }
+
+    // The tools section: absent means append, so the model always sees the
+    // table. Present more than once is the composer's rejection face; keep
+    // the first and drop the rest so an operator copy-paste still runs.
+    match text.matches(TOOLS_MARKER).count() {
+        0 => {
+            warnings.push(format!(
+                "baseline does not contain the tools marker {TOOLS_MARKER}; a tools section was \
+                 appended so the model can see its tool table"
+            ));
+            let trimmed = text.trim_end();
+            text = if trimmed.is_empty() {
+                CUSTOM_TOOLS_SECTION.to_owned()
+            } else {
+                format!("{trimmed}\n\n{CUSTOM_TOOLS_SECTION}")
+            };
+        }
+        1 => {}
+        count => {
+            warnings.push(format!(
+                "baseline carries the tools marker {TOOLS_MARKER} {count} times; only the first \
+                 occurrence is expanded"
+            ));
+            let first = text.find(TOOLS_MARKER).unwrap_or(0);
+            let mut rebuilt = String::with_capacity(text.len());
+            rebuilt.push_str(&text[..first + TOOLS_MARKER.len()]);
+            rebuilt.push_str(&text[first + TOOLS_MARKER.len()..].replace(TOOLS_MARKER, ""));
+            text = rebuilt;
+        }
+    }
+
+    NormalizedBaseline { text, warnings }
+}
+
+/// Removes every occurrence of `marker` except the first, preserving the
+/// rest of each line. An own-line row whose whole body is the marker is
+/// dropped entirely (the composer's `drop_own_line` shape), so no orphan
+/// `- ` row survives.
+fn strip_marker_after_first(text: &str, marker: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut kept = false;
+    for line in text.split_inclusive('\n') {
+        let owns_row = line.trim().trim_start_matches("- ").trim() == marker;
+        if !line.contains(marker) {
+            out.push_str(line);
+            continue;
+        }
+        if !kept {
+            kept = true;
+            // Keep exactly the first occurrence on this line.
+            if let Some(pos) = line.find(marker) {
+                out.push_str(&line[..pos + marker.len()]);
+                out.push_str(&line[pos + marker.len()..].replace(marker, ""));
+            } else {
+                out.push_str(line);
+            }
+            continue;
+        }
+        if owns_row {
+            continue;
+        }
+        out.push_str(&line.replace(marker, ""));
+    }
+    out
+}
+
+/// Drops `- ` rows whose body became empty after a marker was stripped —
+/// the orphan-bullet shape the composer's empty-layer omission forbids.
+fn drop_orphan_bullet_rows(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for line in text.split_inclusive('\n') {
+        let body = line.trim().trim_start_matches("- ").trim();
+        let is_bullet = line.trim_start().starts_with("- ");
+        if is_bullet && body.is_empty() {
+            continue;
+        }
+        out.push_str(line);
+    }
+    out
+}
+
+/// Collects the distinct `{{...}}` forms in `text` that are not in `known`,
+/// in first-appearance order.
+///
+/// A form is `{{` … `}}` with at least one character between the braces and
+/// no newline inside (a malformed pair must not swallow a paragraph). The
+/// scan runs on bytes because the forms are ASCII while the surrounding
+/// prose may be any UTF-8.
+fn collect_unknown_placeholders(text: &str, known: &[&str]) -> Vec<String> {
+    let mut found: Vec<String> = Vec::new();
+    let bytes = text.as_bytes();
+    let mut index = 0usize;
+    while index + 3 < bytes.len() {
+        if bytes[index] == b'{' && bytes[index + 1] == b'{' {
+            let rest = &text[index + 2..];
+            if let Some(end) = rest.find("}}") {
+                let body = &rest[..end];
+                if !body.is_empty() && !body.contains('\n') {
+                    let form = format!("{{{{{body}}}}}");
+                    if !known.contains(&form.as_str()) && !found.contains(&form) {
+                        found.push(form);
+                    }
+                    index += 2 + end + 2;
+                    continue;
+                }
+            }
+        }
+        index += 1;
+    }
+    found
 }
 
 /// Renders the tool listing in pi's paired form: one `- {name}: {usage}`
@@ -501,7 +756,7 @@ fn expand_capability_marker(
 /// server's name or description) rides the listing and cannot make
 /// composition fail: it is spliced in after the marker pass.
 pub fn compose_system_prompt(
-    baseline: BaselineSource,
+    baseline: BaselineSource<'_>,
     layers: &PromptLayers<'_>,
     tools: &[(&str, &str)],
 ) -> Result<String, String> {
@@ -527,13 +782,13 @@ pub fn compose_system_prompt(
 ///
 /// Same set as [`compose_system_prompt`].
 pub fn compose_system_prompt_with_capabilities(
-    baseline: BaselineSource,
+    baseline: BaselineSource<'_>,
     layers: &PromptLayers<'_>,
     tools: &[(&str, &str)],
     capabilities: CapabilityFacts,
 ) -> Result<String, String> {
     let listing = render_tool_listing(tools);
-    let mut out = expand_tools(baseline.text(), &listing, capabilities)?;
+    let mut out = expand_tools(baseline.text_ref(), &listing, capabilities)?;
 
     // Content layers in fixed order; each empty layer is omitted together
     // with its markers.
@@ -734,6 +989,17 @@ fn truncate_chars(text: &str, max_chars: usize) -> String {
 #[must_use]
 pub fn baseline_text() -> &'static str {
     BASELINE_MD
+}
+
+/// The compiled-in starting template for an operator baseline
+/// (REQ-SHADOW-056), as written by `shadow config --init-prompt`.
+///
+/// The text carries all three markers exactly once, so it normalizes with
+/// zero warnings and composes unchanged — an operator who copies it and
+/// edits prose keeps a working baseline.
+#[must_use]
+pub fn baseline_template_text() -> &'static str {
+    BASELINE_TEMPLATE_MD
 }
 
 /// The baseline as it renders for a face carrying EVERY gated capability
@@ -1130,7 +1396,9 @@ mod tests {
                 scanned += 1;
             }
         }
-        assert_eq!(scanned, 7, "all seven prompt assets are scanned");
+        // Eight assets: the REQ-SHADOW-056 operator-baseline template joined
+        // the two baselines, the compaction pair and the memory family.
+        assert_eq!(scanned, 8, "all eight prompt assets are scanned");
     }
 
     #[test]
@@ -2043,6 +2311,242 @@ mod tests {
         let result =
             compose_system_prompt(BaselineSource::Custom(bad), &test_layers(), &test_tools());
         result.expect_err("missing marker fails composition");
+    }
+
+    #[test]
+    fn test_custom_baseline_missing_tools_marker_warns_and_appends() {
+        // REQ-SHADOW-056: a baseline that never names the tools leaves the
+        // model guessing at a table it cannot see. The normalizer appends a
+        // tools section and names the repair, so the composed prompt still
+        // carries the listing.
+        let input = "# Shadow\n\nBe precise.\n";
+        let normalized = normalize_custom_baseline(input);
+        assert_eq!(normalized.warnings.len(), 1, "{:?}", normalized.warnings);
+        assert!(
+            normalized.warnings[0].contains(TOOLS_MARKER),
+            "the warning names the missing marker: {}",
+            normalized.warnings[0]
+        );
+        assert!(
+            normalized.text.contains(TOOLS_MARKER),
+            "the tools marker is appended: {}",
+            normalized.text
+        );
+        assert!(
+            normalized.text.starts_with("# Shadow\n\nBe precise."),
+            "the operator text is preserved verbatim ahead of the appended section"
+        );
+        let prompt = compose_system_prompt(
+            BaselineSource::Custom(&normalized.text),
+            &test_layers(),
+            &test_tools(),
+        )
+        .expect("the normalized baseline composes");
+        assert!(prompt.contains("- read:"), "the listing reaches the prompt");
+    }
+
+    #[test]
+    fn test_custom_baseline_duplicate_marker_stripped_with_warning() {
+        // A doubled capability marker is a composer-level error; the
+        // normalizer keeps the first copy so the operator still gets a
+        // session, and says which marker it repaired.
+        let input = format!(
+            "# Shadow\n\nI run commands{DELEGATION_CLAUSE_MARKER}, and track work.\n\nAlso{DELEGATION_CLAUSE_MARKER}.\n\n## Available tools\n\n{TOOLS_MARKER}\n"
+        );
+        let normalized = normalize_custom_baseline(&input);
+        assert_eq!(
+            normalized.text.matches(DELEGATION_CLAUSE_MARKER).count(),
+            1,
+            "only the first copy survives: {}",
+            normalized.text
+        );
+        assert!(
+            normalized
+                .warnings
+                .iter()
+                .any(|warning| warning.contains(DELEGATION_CLAUSE_MARKER)),
+            "the warning names the marker: {:?}",
+            normalized.warnings
+        );
+        compose_system_prompt(
+            BaselineSource::Custom(&normalized.text),
+            &test_layers(),
+            &test_tools(),
+        )
+        .expect("the repaired baseline composes");
+    }
+
+    #[test]
+    fn test_custom_baseline_bullet_marker_in_prose_stripped_with_warning() {
+        // The own-line bullet marker has no business in a sentence. The
+        // composer REPORTS that shape (dropping the row would delete the
+        // operator's words); the normalizer strips just the marker so the
+        // polluted line survives as prose.
+        let input = format!(
+            "# Shadow\n\n- Step A {TASK_TOOLS_BULLET_MARKER} and more prose.\n\n## Available tools\n\n{TOOLS_MARKER}\n"
+        );
+        let normalized = normalize_custom_baseline(&input);
+        assert!(
+            !normalized.text.contains(TASK_TOOLS_BULLET_MARKER),
+            "the marker is gone: {}",
+            normalized.text
+        );
+        assert!(
+            normalized.text.contains("- Step A  and more prose."),
+            "the surrounding prose is kept: {}",
+            normalized.text
+        );
+        assert!(
+            normalized
+                .warnings
+                .iter()
+                .any(|warning| warning.contains(TASK_TOOLS_BULLET_MARKER)),
+            "the warning names the marker: {:?}",
+            normalized.warnings
+        );
+    }
+
+    #[test]
+    fn test_custom_baseline_unknown_placeholder_stripped_with_warning() {
+        // `{{TOOL}}` is a typo that would travel to the model as literal
+        // braces. Only the known marker family is allowed through.
+        // The unknown form is spelled without `format!`: braces in a format
+        // string would be consumed by the macro, and the fixture must carry
+        // the literal `{{TOOL}}` the operator would type.
+        let mut input =
+            String::from("# Shadow\n\nThe {{TOOL}} table is below.\n\n## Available tools\n\n");
+        input.push_str(TOOLS_MARKER);
+        input.push('\n');
+        let normalized = normalize_custom_baseline(&input);
+        assert!(
+            !normalized.text.contains("{{TOOL}}"),
+            "the unknown form is stripped: {}",
+            normalized.text
+        );
+        assert!(
+            normalized.text.contains("The  table is below."),
+            "the surrounding prose is kept: {}",
+            normalized.text
+        );
+        assert!(
+            normalized
+                .warnings
+                .iter()
+                .any(|warning| warning.contains("{{TOOL}}")),
+            "the warning names the form: {:?}",
+            normalized.warnings
+        );
+    }
+
+    #[test]
+    fn test_custom_baseline_clean_text_yields_no_warnings() {
+        // The template asset must normalize to itself with zero repairs —
+        // that is what makes it a usable starting point.
+        let normalized = normalize_custom_baseline(TEST_BASELINE);
+        assert!(
+            normalized.warnings.is_empty(),
+            "a marker-complete baseline needs no repair: {:?}",
+            normalized.warnings
+        );
+        assert_eq!(normalized.text, TEST_BASELINE, "text is untouched");
+    }
+
+    #[test]
+    fn test_bundled_baseline_never_normalized() {
+        // The bundled assets are reviewed and versioned: a missing marker
+        // there is a build defect, never something to repair silently.
+        // `BaselineSource::Bundled` therefore reaches the composer's strict
+        // arm directly — normalizing it would mask a corrupted asset.
+        let source = BaselineSource::Bundled;
+        assert_eq!(source.text_ref(), BASELINE_MD);
+        assert!(BASELINE_MD.contains(TOOLS_MARKER));
+        assert_eq!(
+            BASELINE_MINIMAL_MD.matches(TOOLS_MARKER).count(),
+            1,
+            "the minimal asset keeps its single tools marker"
+        );
+    }
+
+    #[test]
+    fn test_baseline_template_asset_matches_compiled_copy() {
+        // Asset guard (the `baseline_text` precedent): the reviewed asset
+        // and the compiled copy are byte-identical.
+        let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let asset = manifest_dir
+            .parent()
+            .and_then(Path::parent)
+            .expect("workspace root")
+            .join("specs")
+            .join("assets")
+            .join("shadow-prompt-baseline-template.md");
+        let asset_bytes = std::fs::read(&asset)
+            .unwrap_or_else(|error| panic!("asset readable at {}: {error}", asset.display()));
+        assert_eq!(
+            asset_bytes,
+            BASELINE_TEMPLATE_MD.as_bytes(),
+            "the template asset and its compiled copy must stay byte-identical"
+        );
+    }
+
+    #[test]
+    fn test_baseline_template_carries_every_placeholder() {
+        // A template with a missing marker would hand operators a baseline
+        // that immediately warns on first use.
+        for marker in [
+            TOOLS_MARKER,
+            DELEGATION_CLAUSE_MARKER,
+            TASK_TOOLS_BULLET_MARKER,
+        ] {
+            assert_eq!(
+                BASELINE_TEMPLATE_MD.matches(marker).count(),
+                1,
+                "the template carries {marker} exactly once"
+            );
+        }
+        let normalized = normalize_custom_baseline(BASELINE_TEMPLATE_MD);
+        assert!(
+            normalized.warnings.is_empty(),
+            "the template normalizes cleanly: {:?}",
+            normalized.warnings
+        );
+        compose_system_prompt(
+            BaselineSource::Custom(BASELINE_TEMPLATE_MD),
+            &test_layers(),
+            &test_tools(),
+        )
+        .expect("the template composes");
+    }
+
+    #[test]
+    fn test_custom_baseline_survives_prompt_rebuild() {
+        // REQ-SHADOW-056: a rebuild (late toolset landing, /cd, /add-dir)
+        // must keep composing over the SAME operator baseline. The source
+        // carries the text, so a second composition differs only in the
+        // tool listing.
+        let input = "# Operator baseline\n\n{{TOOLS}}\n\nStay terse.\n";
+        let first =
+            compose_system_prompt(BaselineSource::Custom(input), &test_layers(), &test_tools())
+                .expect("composes");
+        let wider = vec![
+            ("read", "Read the full contents of a file."),
+            ("grep", "Search a tree recursively."),
+        ];
+        let rebuilt = compose_system_prompt(BaselineSource::Custom(input), &test_layers(), &wider)
+            .expect("recomposes");
+        assert!(first.starts_with("# Operator baseline"), "{first}");
+        assert!(rebuilt.starts_with("# Operator baseline"), "{rebuilt}");
+        assert!(
+            first.contains("- read:"),
+            "the first run expands its registry: {first}"
+        );
+        assert!(
+            rebuilt.contains("- grep:"),
+            "the rebuild expands the CURRENT registry: {rebuilt}"
+        );
+        assert!(
+            !first.contains("- grep:"),
+            "the first run had no grep: {first}"
+        );
     }
 
     #[test]

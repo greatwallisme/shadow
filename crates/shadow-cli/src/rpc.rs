@@ -224,6 +224,8 @@ pub async fn run(
     no_approve: bool,
     debug: bool,
     startup_profile: shadow_protocol::StartupProfile,
+    system_prompt: Option<String>,
+    system_prompt_file: Option<std::path::PathBuf>,
 ) -> ExitCode {
     // Contract 184 F5 (revision): the single shared precheck — config load
     // and hook section both validated before any provider construction.
@@ -491,6 +493,27 @@ pub async fn run(
     // the cancel handle carries the epoch-faithful cancel protocol past the
     // run task's mutex.
     let cancel = agent.cancel_handle();
+    // REQ-SHADOW-056: resolve and freeze the operator baseline before the
+    // first composition. rpc keeps stdout/stderr protocol-clean, so the
+    // resolution failure goes through this face's single reporter and the
+    // repair warnings ride stderr as diagnostics.
+    let custom_baseline = match crate::run::resolve_custom_baseline(
+        system_prompt.as_deref(),
+        system_prompt_file.as_deref(),
+        config.as_ref(),
+    ) {
+        Ok(resolved) => resolved,
+        Err(e) => {
+            crate::err_out(format!("shadow: {e}"));
+            return ExitCode::from(2);
+        }
+    };
+    if let Some(text) = &custom_baseline.text {
+        let _frozen_first = agent.tool_context().set_custom_baseline(text.clone());
+    }
+    for warning in &custom_baseline.warnings {
+        crate::err_out(format!("shadow: warning: baseline: {warning}"));
+    }
     // Contract 160 (same memory wiring as `run` / interactive): the store and
     // typed settings resolve once, the index layer rides the composed prompt,
     // and the recaller observes every successful `agent.run` turn.

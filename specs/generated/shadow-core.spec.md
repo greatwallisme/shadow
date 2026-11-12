@@ -1,7 +1,7 @@
 spec: capability
 name: "shadow-core"
 tags: [capability]
-satisfies: [REQ-SHADOW-001, REQ-SHADOW-002-CORE, REQ-SHADOW-006, REQ-SHADOW-008, REQ-SHADOW-015-RUN, REQ-SHADOW-019, REQ-SHADOW-033-INJECT, REQ-SHADOW-034, REQ-SHADOW-036-CORE, REQ-SHADOW-038-CORE, REQ-SHADOW-039-CORE, REQ-SHADOW-041-CORE, REQ-SHADOW-042-CORE, REQ-SHADOW-044-CORE, REQ-SHADOW-050-CORE, REQ-SHADOW-054-CORE]
+satisfies: [REQ-SHADOW-001, REQ-SHADOW-002-CORE, REQ-SHADOW-006, REQ-SHADOW-008, REQ-SHADOW-015-RUN, REQ-SHADOW-019, REQ-SHADOW-033-INJECT, REQ-SHADOW-034, REQ-SHADOW-036-CORE, REQ-SHADOW-038-CORE, REQ-SHADOW-039-CORE, REQ-SHADOW-041-CORE, REQ-SHADOW-042-CORE, REQ-SHADOW-044-CORE, REQ-SHADOW-050-CORE, REQ-SHADOW-054-CORE, REQ-SHADOW-056, REQ-SHADOW-056-CORE]
 ---
 
 ## 意图
@@ -42,6 +42,8 @@ remote control、SDK 全是它的**投影**——所以这个 crate 里不能有
 - 禁让稳定前缀发生变异——记忆召回、lazy 指令、LSP 诊断、steer 队列、技能激活只能追加；`/cd` 是唯一重采集入口，整库替换只有 `replace_store` 一处
 - 禁二次派生事件追加点（`events.push` 只能有一处）——多处追加就意味着有人绕过投影、去重与 debug seq
 - 禁旁路 `compose_system_prompt` 自行拼装系统提示（所有入口必经这一处，输出字节稳定）
+- 禁让自定义基线跳过占位符规范化直接进入组合器（工具段缺失或字面标记泄漏都会静默产生能力残缺的会话）
+- 禁对内置基线资产做规范化修补（内置资产按严格口径由组合器拒绝，修补会掩盖资产损坏）
 - 禁让子代理的工具表与父表不同（裁剪在请求 `tools` 段打断前缀缓存，fork 会冷预填全会话）； 受限必须落在执行层
 - 禁让挂起门在回退臂放行——`ParkSlot` / `ParkQuestionGate` / `DialogApprovalGate` / `ParkApprovalGate` 的所有回退都是 Deny（153「绝不静默放行」）
 - 禁让回合有悬空路径：每个退出触发必须走同一 finalizer；取消要真中断工具段
@@ -4858,3 +4860,61 @@ core 读一个提及的文件，**不得**自建第二套策略：`read` 工具�
   当 走提交入口
   那么 消息 store 里是一条 parts 面 user 消息（文本 + 图片），事件的 text/display_text/images 三者齐备；
     只带展开正文时武装展开面；纯文本模型上的图片被拒且 store 里**没有**新增消息；空提交报 InvalidInject
+
+<!-- 来源: REQ-SHADOW-056 自定义系统基线 prompt -->
+
+### Rule: core-prompt-custom-baseline — 自定义基线 prompt 与占位符规范化
+
+基线是操作者资产，但组合器的占位符纪律不能因此放松：内置资产仍按严格口径拒绝，
+自定义基线走一条「先规范化、再组合」的路径——启动时告警把缺陷说清楚，运行期保证
+任何情况下都不把字面标记发给模型、也不发出没有工具清单的提示。
+
+规范化的三条不变量：
+
+1. **工具清单永远在场。** 缺 `{{TOOLS}}` 的基线会被追加工具段，而不是原样发送——
+   看不到工具表的 agent 只会凭猜测调用工具。
+2. **标记不留字面残留。** 重复的能力标记、夹在散文里的整行标记、未知的 `{{...}}` 形态
+   都会被剥掉并告警，绝不作为文本抵达模型。
+3. **内置资产零改动。** 规范化只作用于自定义来源；`Bundled` / `BundledMinimal` 的
+   组合字节逐字节不变，既有资产/副本相等守卫与 wire 守卫继续把守。
+
+模板资产 `specs/assets/shadow-prompt-baseline-template.md` 与 `prompt/assets/baseline-template.md`
+是同一份字节，由结构守卫把守，`shadow config --init-prompt` 写出的正是这份字节。
+
+场景: 缺 {{TOOLS}} 告警并补工具段 等 5 项见证
+  标签: critical
+  测试:
+    过滤: test_custom_baseline_missing_tools_marker_warns_and_appends
+    过滤: test_custom_baseline_duplicate_marker_stripped_with_warning
+    过滤: test_custom_baseline_bullet_marker_in_prose_stripped_with_warning
+    过滤: test_custom_baseline_unknown_placeholder_stripped_with_warning
+    过滤: test_custom_baseline_clean_text_yields_no_warnings
+    过滤: test_bundled_baseline_never_normalized
+  层级: 单元
+  假设 缺 {{TOOLS}} 的基线；含两份 {{DELEGATION_CLAUSE}} 的基线；把 {{TASK_TOOLS_BULLET}} 写在一行散文中间的基线；含 {{TOOL}} 笔误的基线；一份占位符齐全的基线；内置基线与自定义基线的对照
+  当 自定义基线规范化
+  那么 以下各条同时成立：
+    - 缺 {{TOOLS}}：返回一条点名 `{{TOOLS}}` 的告警，规范化结果含工具段标记，组合后输出含完整工具清单
+    - 标记重复：返回一条点名该标记的告警，结果只保留第一份，第二份消失（不得作为字面文本抵达模型）
+    - 整行标记夹在散文中：返回一条点名该行的告警，只剥标记本身而保留同行其余文字
+    - 未知占位符：返回一条点名该形态的告警，规范化结果不含该字面
+    - 占位符齐全：零告警，文本逐字节不变
+    - 内置基线：规范化是恒等变换（内置资产按严格口径由组合器自己拒绝，绝不被静默修补）
+
+场景: 模板资产与编译副本一致
+  测试:
+    过滤: test_baseline_template_asset_matches_compiled_copy
+    过滤: test_baseline_template_carries_every_placeholder
+  层级: 守卫
+  假设 仓库里的模板资产与 crate 内编译副本
+  当 逐字节比对并扫描占位符
+  那么 两者字节相等；模板含 `{{TOOLS}}`、`{{DELEGATION_CLAUSE}}`、`{{TASK_TOOLS_BULLET}}`
+    三种标记各恰好一次
+
+场景: 自定义基线在重建路径上不漂移
+  测试:
+    过滤: test_custom_baseline_survives_prompt_rebuild
+  层级: 集成
+  假设 一次带自定义基线的会话，随后触发一次工具集变化重建
+  当 重建组合
+  那么 重建结果仍以同一份自定义基线开头（不得回落到内置基线），工具清单按当时的注册表展开

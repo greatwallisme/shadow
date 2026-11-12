@@ -208,6 +208,7 @@ fn test_sdk_type_surface_frozen() {
     let _ = AgentHarness::cancel;
     let _ = AgentHarness::reset;
     let _ = AgentHarness::override_system_prompt;
+    let _ = AgentHarness::with_custom_baseline;
     let _ = AgentHarness::inject;
     let _ = AgentHarness::submit_prompt;
     let _ = AgentHarness::submit_prompt_with_images;
@@ -249,9 +250,10 @@ fn test_sdk_type_surface_frozen() {
     );
     assert_eq!(
         ledger.latest_version(shadow_contract::Surface::Sdk),
-        6,
+        7,
         "the ledger carries v2 (handle_rpc/conformance), v3 (client faces), v4 (exit background harvest), \
-         v5 (new_with_limits collapse parameter) and v6 (agent_mut): {sdk_versions:?}"
+         v5 (new_with_limits collapse parameter), v6 (agent_mut) and v7 (with_custom_baseline): \
+         {sdk_versions:?}"
     );
 }
 

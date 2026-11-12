@@ -205,6 +205,14 @@ impl AgentHarness {
     /// rebuild (the builder replaces the context manager, dropping a
     /// prompt seeded earlier).
     fn assemble_default_prompt(agent: &mut AgentLoop) {
+        let prompt = Self::compose_prompt(agent);
+        agent.set_system_prompt(prompt);
+    }
+
+    /// Composes (without installing) the harness prompt: the frozen
+    /// environment snapshot plus the session's baseline source — the
+    /// operator's text when the context carries one, else the bundled asset.
+    fn compose_prompt(agent: &AgentLoop) -> String {
         let tools = shadow_core::prompt::registry_tool_pairs(agent.registry());
         let tool_refs: Vec<(&str, &str)> = tools
             .iter()
@@ -228,8 +236,17 @@ impl AgentHarness {
             date,
             environment: Some(&environment),
         };
-        let prompt = shadow_core::prompt::compose_system_prompt_with_capabilities(
+        // REQ-SHADOW-056: a harness whose context carries an operator
+        // baseline composes over IT — the embedder's layers still ride the
+        // same fixed order, and the listing expands against this harness's
+        // own registry.
+        let custom = agent.tool_context().custom_baseline().map(str::to_owned);
+        let baseline = custom.as_deref().map_or(
             shadow_core::prompt::BaselineSource::Bundled,
+            shadow_core::prompt::BaselineSource::Custom,
+        );
+        shadow_core::prompt::compose_system_prompt_with_capabilities(
+            baseline,
             &layers,
             &tool_refs,
             shadow_core::prompt::CapabilityFacts::from_registry(agent.registry()),
@@ -241,8 +258,7 @@ impl AgentHarness {
         .expect(
             "the SDK harness cannot assemble a baseline without tools (tool listing is empty); \
              the bundled asset's capability markers are likewise rejected on this path",
-        );
-        agent.set_system_prompt(prompt);
+        )
     }
 
     /// Replaces the session system prompt with an embedder-supplied text
@@ -273,6 +289,45 @@ impl AgentHarness {
         }
         self.agent.toolset_changed_rebuild(prompt.to_owned());
         Ok(())
+    }
+
+    /// Replaces the composed baseline with the operator's own text
+    /// (REQ-SHADOW-056), then re-freezes the prefix.
+    ///
+    /// The text runs through the SAME normalizer the CLI applies, so an
+    /// embedder gets the identical repair behaviour (a missing `{{TOOLS}}`
+    /// appends a tools section instead of producing a tool-blind session).
+    /// The repairs are returned rather than printed: an embedder owns its own
+    /// diagnostics surface.
+    ///
+    /// This is the builder half of the SDK baseline face; the CLI threads the
+    /// same text through the shared tool-context slot. Call it BEFORE the
+    /// first turn — a mid-session change is a prefix rebuild, which is what
+    /// [`Self::override_system_prompt`] exists for.
+    ///
+    /// # Errors
+    ///
+    /// Returns an operation error when `text` is empty: an empty system
+    /// prompt is the misassembly contract 158 forbids.
+    pub fn with_custom_baseline(&mut self, text: &str) -> Result<Vec<String>, SdkError> {
+        if text.is_empty() {
+            return Err(SdkError::Operation(
+                "custom baseline must not be empty".to_owned(),
+            ));
+        }
+        let normalized = shadow_core::prompt::normalize_custom_baseline(text);
+        let _frozen_first = self
+            .agent
+            .tool_context()
+            .set_custom_baseline(normalized.text);
+        // The constructor already latched the bundled prefix, so a plain
+        // `set_system_prompt` here would be a silent no-op (the prefix is
+        // deliberately immutable during a session). This is the same
+        // replace channel `override_system_prompt` uses, which also
+        // attributes the change to the fingerprint machinery.
+        let prompt = Self::compose_prompt(&self.agent);
+        self.agent.toolset_changed_rebuild(prompt);
+        Ok(normalized.warnings)
     }
 
     /// The frozen session system prompt, if one is assembled (shadow-158):

@@ -1130,6 +1130,18 @@ pub struct SessionFace {
     /// headless embedders and the Minimal profile (206 — no project walk)
     /// keep the layer absent, byte-identical to the pre-decision prefix.
     pub project_context: std::sync::Arc<std::sync::OnceLock<String>>,
+    /// The session's operator-supplied baseline prompt (REQ-SHADOW-056): the
+    /// already-NORMALIZED text the main loop composes its prefix over, frozen
+    /// once at assembly so the subagent runtime's `compose_child_prefix` can
+    /// render the same identity for every child.
+    ///
+    /// Same shared-cell discipline as [`Self::project_context`], for the same
+    /// reason: the runner's base context is a wire-time clone, so a plain
+    /// field would strand the runner with whatever the host had set before
+    /// wiring. `None` — the absent case — means the session runs on the
+    /// bundled baseline, the byte-identical default for every embedder and
+    /// for the Minimal profile (which rejects a custom baseline outright).
+    pub custom_baseline: std::sync::Arc<std::sync::OnceLock<String>>,
     /// The session harvest-chain root (REQ-SHADOW-042-CORE): a CACHE of the
     /// resolved `~/.shadow/session-env/<session_id>/` directory — never the
     /// authority. `None` = off, not yet resolved, or the cache predates the
@@ -1559,6 +1571,19 @@ impl ToolContext {
     /// Shares the frozen project-instruction cell (contract 023/159).
     pub fn set_project_context_cell(&mut self, cell: Arc<std::sync::OnceLock<String>>) {
         self.session.project_context = cell;
+    }
+
+    /// The frozen operator-baseline cell (REQ-SHADOW-056).
+    #[must_use]
+    pub fn custom_baseline_cell(&self) -> &Arc<std::sync::OnceLock<String>> {
+        &self.session.custom_baseline
+    }
+
+    /// Shares the frozen operator-baseline cell (REQ-SHADOW-056): the child
+    /// context builder hands every generation the same slot the parent
+    /// froze, so no spawn re-reads the operator's file.
+    pub fn set_custom_baseline_cell(&mut self, cell: Arc<std::sync::OnceLock<String>>) {
+        self.session.custom_baseline = cell;
     }
 
     /// Whether the provider accepts image input (contract 181) — the `read`
@@ -2071,6 +2096,26 @@ impl ToolContext {
             .project_context
             .get()
             .map_or("", String::as_str)
+    }
+
+    /// Freezes the session's operator-supplied baseline prompt
+    /// (REQ-SHADOW-056) for the subagent child prefix. Called by the host at
+    /// baseline-resolution time, AFTER
+    /// [`shadow_core::prompt::normalize_custom_baseline`] ran — the stored
+    /// text is already composable, so a child prefix and the parent prompt
+    /// cannot disagree about marker shapes.
+    ///
+    /// First set wins (the same assembly-time freeze as
+    /// [`Self::set_project_context`]). Returns whether THIS call won.
+    pub fn set_custom_baseline(&self, baseline: String) -> bool {
+        self.session.custom_baseline.set(baseline).is_ok()
+    }
+
+    /// The frozen operator baseline, when the session runs on one;
+    /// `None` means the bundled asset applies.
+    #[must_use]
+    pub fn custom_baseline(&self) -> Option<&str> {
+        self.session.custom_baseline.get().map(String::as_str)
     }
 
     /// Attaches a fully resolved SSH endpoint for the `ssh` tool (contract
@@ -3420,11 +3465,11 @@ mod tests {
             ("Gates", 4),
             ("Observers", 8),
             ("Remote", 4),
-            // 9 since REQ-SHADOW-050 added `request_session_id` (the
-            // wire-level conversation identity, kept separate from the
-            // session-store id). The guard still pins every field: a
-            // removal drops the count and fails here.
-            ("SessionFace", 9),
+            // 10 since REQ-SHADOW-056 added `custom_baseline` (the frozen
+            // operator baseline the subagent prefix composes over); 9 before
+            // that came from REQ-SHADOW-050's `request_session_id`. The guard
+            // still pins every field: a removal drops the count and fails.
+            ("SessionFace", 10),
             ("CallMeta", 3),
         ] {
             let marker = format!("pub struct {name} {{");

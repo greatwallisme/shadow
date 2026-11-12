@@ -83,6 +83,64 @@ async fn test_agent_harness_embed() {
     );
 }
 
+// REQ-SHADOW-056: the embedder's baseline face.
+
+#[test]
+fn test_sdk_custom_baseline_replaces_default() {
+    let mut harness = harness();
+    let warnings = harness
+        .with_custom_baseline("# Embedder baseline\n\n{{TOOLS}}\n\nStay terse.\n")
+        .expect("baseline accepted");
+    assert!(
+        warnings.is_empty(),
+        "a marker-complete baseline needs no repair: {warnings:?}"
+    );
+    let prompt = harness.system_prompt().expect("a prompt is frozen");
+    assert!(
+        prompt.starts_with("# Embedder baseline"),
+        "the embedder text leads the prefix: {prompt}"
+    );
+    assert!(
+        prompt.contains("- read:"),
+        "the listing expands against this harness's registry: {prompt}"
+    );
+}
+
+#[test]
+fn test_sdk_custom_baseline_rejects_empty_text() {
+    // Contract 158 forbids an empty system prompt; accepting one silently
+    // would hand the embedder an identity-less session.
+    let mut harness = harness();
+    let error = harness
+        .with_custom_baseline("")
+        .expect_err("empty rejected");
+    assert!(
+        error.to_string().contains("must not be empty"),
+        "the error explains the refusal: {error}"
+    );
+}
+
+#[test]
+fn test_sdk_custom_baseline_normalizes_placeholders() {
+    // The repairs are the SAME normalizer the CLI runs, so an embedder and a
+    // CLI session with the same baseline behave identically.
+    let mut harness = harness();
+    let warnings = harness
+        .with_custom_baseline("# Embedder baseline\n\nNo tools marker here.\n")
+        .expect("baseline accepted");
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    assert!(
+        warnings[0].contains("{{TOOLS}}"),
+        "the repair names the marker: {}",
+        warnings[0]
+    );
+    let prompt = harness.system_prompt().expect("a prompt is frozen");
+    assert!(
+        prompt.contains("- read:"),
+        "the appended tools section carries the listing: {prompt}"
+    );
+}
+
 #[tokio::test]
 async fn test_sdk_control_plane() {
     let mut harness = harness();

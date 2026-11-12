@@ -1,7 +1,7 @@
 spec: capability
 name: "shadow-cli"
 tags: [capability]
-satisfies: [REQ-SHADOW-002-CLI, REQ-SHADOW-003, REQ-SHADOW-005, REQ-SHADOW-030, REQ-SHADOW-040-CLI, REQ-SHADOW-041-CLI, REQ-SHADOW-043-CLI, REQ-SHADOW-047-CLI, REQ-SHADOW-049-IDE-CMD, REQ-SHADOW-049-PILL-SCAN, REQ-SHADOW-049-PILL-DISMISS, REQ-SHADOW-049-PILL-CONSUME, REQ-SHADOW-050-CLI, REQ-SHADOW-051, REQ-SHADOW-052-CLI, REQ-SHADOW-053-CLI, REQ-SHADOW-054-CLI, REQ-SHADOW-055-CLI]
+satisfies: [REQ-SHADOW-002-CLI, REQ-SHADOW-003, REQ-SHADOW-005, REQ-SHADOW-030, REQ-SHADOW-040-CLI, REQ-SHADOW-041-CLI, REQ-SHADOW-043-CLI, REQ-SHADOW-047-CLI, REQ-SHADOW-049-IDE-CMD, REQ-SHADOW-049-PILL-SCAN, REQ-SHADOW-049-PILL-DISMISS, REQ-SHADOW-049-PILL-CONSUME, REQ-SHADOW-050-CLI, REQ-SHADOW-051, REQ-SHADOW-052-CLI, REQ-SHADOW-053-CLI, REQ-SHADOW-054-CLI, REQ-SHADOW-055-CLI, REQ-SHADOW-056-CLI]
 ---
 
 ## 意图
@@ -51,6 +51,8 @@ satisfies: [REQ-SHADOW-002-CLI, REQ-SHADOW-003, REQ-SHADOW-005, REQ-SHADOW-030, 
 - 禁在非交互面要求交互输入（口令走 `SHADOW_VAULT_PASSPHRASE`、`set` 值走管道 stdin， 缺口令是分类错误而不是挂起）
 - 禁让项目库的 `.gitignore` 守卫缺位（`set` 自动增补覆盖行；启动装配检测未 ignore 即 stderr 告警）
 - 禁在 CLI 层自建事件词汇、wire schema 或脱敏清单（单源在 `shadow-protocol`）
+- 禁在入口各自解析自定义基线来源（解析只在一处，装配点只接收已解析文本）
+- 禁让 `--minimal` 与自定义基线同时生效（Minimal 档只有一份精简资产，静默忽略会让操作者以为基线生效）
 - 禁改 CLI flags / 子命令语义而不更新 `shadow-contract/src/cli.rs` 的冻结快照
 - 禁让 `main.rs` 自行分派（必须走 `shadow_cli::dispatch`，集成测试与生产同路径）
 - 禁把 `--debug` 的 trace 面写进会话持久化（只做实时订阅）
@@ -3290,3 +3292,66 @@ IDE pill 是渲染期的虚拟前缀，但「虚拟」这件事必须由 CLI 侧
   那么 第一条携带 `<ide-context>` 块并将其消耗；第二条不携带任何块（同一份上下文不得连续
     挂两条消息）；此后一条新选区重新被下一条提交携带。被 host 接管的命令（`/clear`）不驱动
     回合，因此不消耗选集
+
+<!-- 来源: REQ-SHADOW-056 自定义系统基线 prompt -->
+
+### Rule: cli-prompt-custom-baseline — 启动期自定义基线
+
+四个会话模式共用一条解析链：CLI 旗标优先，其次 `[prompt]` 配置段，最后内置基线。
+解析只在一处发生，装配点只接收已解析的文本——两个入口各读一次配置，就会出现
+「同一个会话两个真相」。
+
+两条拒绝是用法错误而不是降级：两个 CLI 旗标同时给出（语义互斥，选一个不是我们能替他做的
+决定），以及 `--minimal` 与自定义基线同时给出（Minimal 档按定义只有一份精简资产，
+静默忽略会让操作者以为基线生效了）。两者都以退出码 2 结束且不创建会话文件。
+
+交互面的告警必须进时间线：alternate screen 一旦进入，stderr 就再也看不见了。
+
+场景: 旗标解析与优先级 等 3 项见证
+  标签: critical
+  测试:
+    过滤: test_system_prompt_flag_and_file_are_mutually_exclusive
+    过滤: test_system_prompt_file_missing_path_is_usage_error
+    过滤: test_system_prompt_precedence_flag_over_config
+    过滤: test_system_prompt_cross_placement_conflict_is_usage_error
+  层级: 集成
+  假设 两个旗标同时给出；文件旗标指向不存在的路径；旗标与 `[prompt]` 配置同时给出；顶层与子命令两处各给一个旗标
+  当 解析启动输入
+  那么 以下各条同时成立：
+    - 两个旗标同时给出：用法错误退出码 2，报错点名两个旗标
+    - 文件不存在：用法错误退出码 2，报错点名路径，不静默退回内置基线
+    - 旗标与配置同时给出：取旗标，且不混用两份文本
+    - 跨位置冲突：用法错误退出码 2
+
+场景: Minimal 与自定义基线互斥
+  测试:
+    过滤: test_minimal_rejects_custom_baseline
+  层级: 集成
+  假设 `--minimal` 与自定义基线同时给出
+  当 启动
+  那么 用法错误退出码 2，报错说明 Minimal 档不接受自定义基线，且不运行任何会话
+
+场景: 四模式与 SDK 都裁定基线
+  测试:
+    过滤: test_custom_baseline_wired_in_all_session_modes
+  层级: 集成
+  假设 interactive / run / rpc / serve 四个入口各带同一份自定义基线
+  当 装配
+  那么 四个入口的首个请求 system 字段都以该自定义基线开头（任一入口漏接即为该模式未生效）
+
+场景: 交互面告警进时间线
+  测试:
+    过滤: test_interactive_custom_baseline_warnings_reach_timeline
+  层级: 集成
+  假设 一份缺 `{{TOOLS}}` 的自定义基线在交互面启动
+  当 装配
+  那么 告警进入 TUI 时间线的警告行，而不是依赖 stderr（alternate screen 会吞掉它）
+
+场景: config --init-prompt 写出模板
+  测试:
+    过滤: test_config_init_prompt_writes_template
+    过滤: test_config_init_prompt_refuses_overwrite
+  层级: 集成
+  假设 目标路径不存在 / 已存在一个文件
+  当 执行 `shadow config --init-prompt`
+  那么 前者写出与模板资产逐字节相同的文件；后者不覆盖并报错点名已有文件

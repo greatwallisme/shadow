@@ -1,7 +1,7 @@
 spec: capability
 name: "shadow-config"
 tags: [capability]
-satisfies: [REQ-SHADOW-010-CONFIG, REQ-SHADOW-012-RELOAD, REQ-SHADOW-018, REQ-SHADOW-040-CONFIG, REQ-SHADOW-041-CONFIG, REQ-SHADOW-042-CONFIG, REQ-SHADOW-043-CONFIG, REQ-SHADOW-044-CONFIG, REQ-SHADOW-047-CONFIG, REQ-SHADOW-050-CONFIG, REQ-SHADOW-DEBUG]
+satisfies: [REQ-SHADOW-010-CONFIG, REQ-SHADOW-012-RELOAD, REQ-SHADOW-018, REQ-SHADOW-040-CONFIG, REQ-SHADOW-041-CONFIG, REQ-SHADOW-042-CONFIG, REQ-SHADOW-043-CONFIG, REQ-SHADOW-044-CONFIG, REQ-SHADOW-047-CONFIG, REQ-SHADOW-050-CONFIG, REQ-SHADOW-056-CONFIG, REQ-SHADOW-DEBUG]
 ---
 ## 意图
 
@@ -54,6 +54,9 @@ notify 回调执行时已持内部锁，在回调里取 watcher mutex 会锁序�
 - 禁观察器在写入未静默时刷出（会读到撕裂文件）；禁队列无界；禁数据写事件触发重挂牌
 - 禁 `wait_change` 把安静与观察器已死混为一谈
 - 禁静默丢掉被结构冲突或被安全剥离清空的子树（必须在 warnings / violations 面点名）
+- 禁让未受信项目暴露 `[prompt]` 段（基线决定 agent 身份，等同 instructions 的信任门）
+- 禁让 `[prompt] baseline_file` 接受绝对路径或跳出项目目录的路径（基线来源不由仓库指向树外）
+- 禁把 `[prompt]` 登记为安全键（安全键在项目层无条件剥离，会让项目层配置点形同虚设）
 - 禁在 home 变量缺失或为空时回落到 CWD 相对的全局配置路径
 
 ## 完成条件
@@ -623,3 +626,59 @@ notify 回调执行时已持内部锁，在回调里取 watcher mutex 会锁序�
     - 非字符串值返回点名键与合法类型的分类错误
     - 保留头名（HTTP 栈或适配器自己会设置的头）在启动期被拒，不等到请求期才由上游报协议错误
     - 写在厂商子表里的身份键在启动期报错并指出正确的顶层位置，不静默失效
+
+<!-- 来源: REQ-SHADOW-056 自定义系统基线 prompt -->
+
+### Rule: config-prompt-section — `[prompt]` 基线段
+
+`[prompt]` 两个键：`baseline`（内联全文）与 `baseline_file`（路径）。两者都是字符串，
+同给即分类错误——两份基线文本无法合并，静默取一个会让另一份消失。
+
+这两个键不是安全键，而是受项目信任门约束。取证结论：安全键在项目层是无条件剥离的
+（`merge_layer` 对 `Layer::Project` 一律剥），若把它们登记为安全键，在项目 shadow.toml
+里指定模板位置这个诉求当场落空。改用 `project.instructions` 的口径：未受信时整段移除，
+受信后生效——恶意 checkout 在未受信状态下无法改写 agent 身份。
+
+`baseline_file` 的相对路径以 `shadow.toml` 所在目录为锚（与 `[include]` 的 `files` 同源），
+因此从任何工作目录启动都解析到同一份文件。绝对路径与跳出项目目录的路径一律拒绝：
+基线决定 agent 的身份与行为，一个仓库不该能把这份内容指向树外。
+
+场景: 两个键互斥与类型校验 等 4 项见证
+  标签: critical
+  测试:
+    过滤: test_prompt_section_absent_yields_none
+    过滤: test_prompt_section_reads_inline_baseline
+    过滤: test_prompt_section_reads_baseline_file
+    过滤: test_prompt_section_rejects_both_keys
+    过滤: test_prompt_section_rejects_non_string_values
+  层级: 单元
+  假设 `[prompt]` 缺席；只写 `baseline`；只写 `baseline_file`；两个键同时给出；某个键写成整数
+  当 解析配置
+  那么 以下各条同时成立：
+    - 缺席：两个访问器都返回 None，不发明默认值
+    - 只写 baseline：内联文本原样返回
+    - 只写 baseline_file：路径原样返回（解析是消费方的事）
+    - 两个键同时给出：分类错误并点名两个键
+    - 非字符串值：分类错误并点名键与合法类型
+
+场景: 未受信项目剥离 [prompt]
+  测试:
+    过滤: test_untrusted_project_prompt_section_stripped
+    过滤: test_trusted_project_prompt_section_exposed
+  层级: 单元
+  假设 项目 shadow.toml 写了 `[prompt] baseline_file`，分别在未受信与受信两种状态下加载
+  当 加载合并配置
+  那么 未受信时该段被移除且访问器返回 None；受信后返回操作者写的值
+
+场景: baseline_file 的路径锚与越界拒绝
+  测试:
+    过滤: test_prompt_baseline_file_resolves_against_config_dir
+    过滤: test_prompt_baseline_file_rejects_absolute_path
+    过滤: test_prompt_baseline_file_rejects_parent_escape
+  层级: 单元
+  假设 项目配置声明相对路径 `prompts/base.md`；声明绝对路径；声明 `../outside.md`
+  当 解析 baseline_file
+  那么 以下各条同时成立：
+    - 相对路径：解析成配置目录下的 prompts/base.md，与进程 cwd 无关
+    - 绝对路径：分类错误点名该路径（基线的来源不该由仓库决定指向树外）
+    - 跳出项目目录：分类错误点名该路径

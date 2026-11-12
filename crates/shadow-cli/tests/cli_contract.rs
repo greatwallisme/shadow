@@ -39,9 +39,11 @@ fn live_surface() -> shadow_contract::CliContract {
         .map(|long| format!("--{long}"))
         .collect();
     shadow_contract::CliContract {
-        // v16 (REQ-SHADOW-051): `serve --detach` joins; kept in lockstep
+        // v17 (REQ-SHADOW-056): the operator baseline sources
+        // (`--system-prompt` / `--system-prompt-file`) join run / rpc /
+        // serve, and `config --init-prompt` joins config; kept in lockstep
         // with `shadow_contract::cli_surface`.
-        snapshot_version: 16,
+        snapshot_version: 17,
         global_flags,
         commands,
     }
@@ -80,7 +82,7 @@ fn test_cli_contract_snapshot_places_session_flags() {
     // the LIVE clap surface against this snapshot, so the placement cannot
     // drift back unnoticed.
     let snapshot = shadow_contract::cli_surface();
-    assert_eq!(snapshot.snapshot_version, 16);
+    assert_eq!(snapshot.snapshot_version, 17);
     assert!(
         snapshot.global_flags.is_empty(),
         "no clap globals remain: {:?}",
@@ -91,7 +93,14 @@ fn test_cli_contract_snapshot_places_session_flags() {
         .iter()
         .find(|command| command.name == "run")
         .expect("run frozen");
-    for flag in ["--add-dir", "--resume", "--minimal", "--debug"] {
+    for flag in [
+        "--add-dir",
+        "--resume",
+        "--minimal",
+        "--debug",
+        "--system-prompt",
+        "--system-prompt-file",
+    ] {
         assert!(
             run.flags.contains(&flag.to_owned()),
             "run carries {flag}: {:?}",

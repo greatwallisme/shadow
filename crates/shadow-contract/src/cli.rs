@@ -65,7 +65,7 @@ pub struct CliContract {
 #[must_use]
 pub fn cli_surface() -> CliContract {
     CliContract {
-        snapshot_version: 16,
+        snapshot_version: 17,
         // No clap globals remain: the six session-mode flags are
         // per-placement (the bare interactive top level plus the flattened
         // run/rpc/serve sets), so a subcommand's help lists exactly what
@@ -83,6 +83,9 @@ pub fn cli_surface() -> CliContract {
                     "--minimal".to_owned(),
                     "--no-approve".to_owned(),
                     "--resume".to_owned(),
+                    // REQ-SHADOW-056: the operator baseline sources.
+                    "--system-prompt".to_owned(),
+                    "--system-prompt-file".to_owned(),
                 ],
             },
             CliCommand {
@@ -91,6 +94,9 @@ pub fn cli_surface() -> CliContract {
                     "--debug".to_owned(),
                     "--minimal".to_owned(),
                     "--no-approve".to_owned(),
+                    // REQ-SHADOW-056: the operator baseline sources.
+                    "--system-prompt".to_owned(),
+                    "--system-prompt-file".to_owned(),
                 ],
             },
             CliCommand {
@@ -109,11 +115,18 @@ pub fn cli_surface() -> CliContract {
                     // and returns after the child reports its URL.
                     "--detach".to_owned(),
                     "--minimal".to_owned(),
+                    // REQ-SHADOW-056: the operator baseline sources.
+                    "--system-prompt".to_owned(),
+                    "--system-prompt-file".to_owned(),
                 ],
             },
             CliCommand {
                 name: "config".to_owned(),
-                flags: vec!["--init".to_owned()],
+                flags: vec![
+                    "--init".to_owned(),
+                    // REQ-SHADOW-056: writes the baseline-prompt template.
+                    "--init-prompt".to_owned(),
+                ],
             },
             CliCommand {
                 name: "doctor".to_owned(),

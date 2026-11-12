@@ -346,6 +346,38 @@ impl Config {
         }
     }
 
+    /// The operator's inline baseline prompt, from `[prompt] baseline`
+    /// (REQ-SHADOW-056). `None` when absent — the assembly falls through to
+    /// the file key and finally to the bundled asset.
+    ///
+    /// Empty while the project is untrusted: the section rides the same
+    /// trust gate as `project.instructions` (see
+    /// [`remove_project_prompt`]), because a baseline decides the agent's
+    /// identity and behaviour — exactly what an untrusted checkout must not
+    /// be able to rewrite.
+    #[must_use]
+    pub fn prompt_baseline(&self) -> Option<&str> {
+        if !self.trusted {
+            return None;
+        }
+        self.get_str("prompt.baseline")
+    }
+
+    /// The operator's baseline file path, from `[prompt] baseline_file`
+    /// (REQ-SHADOW-056). The value is returned VERBATIM: resolving it is the
+    /// consumer's job, because the anchor (the config's own directory) and
+    /// the escape rejection belong to the face that owns the file read.
+    ///
+    /// Empty while the project is untrusted (same gate as
+    /// [`Self::prompt_baseline`]).
+    #[must_use]
+    pub fn prompt_baseline_file(&self) -> Option<&str> {
+        if !self.trusted {
+            return None;
+        }
+        self.get_str("prompt.baseline_file")
+    }
+
     /// The default provider name, if configured.
     #[must_use]
     pub fn default_provider(&self) -> Option<&str> {
@@ -724,6 +756,10 @@ fn merge_all_layers(
                 load_toml_with_includes(&main, dir, 0, &mut Vec::new(), trusted)?;
             if !trusted {
                 remove_project_instructions(&mut project_table);
+                // REQ-SHADOW-056: the `[prompt]` baseline section rides the
+                // same gate — an untrusted checkout must not rewrite the
+                // agent's identity.
+                remove_project_prompt(&mut project_table);
             }
             merge_layer(
                 acc,
@@ -1174,6 +1210,19 @@ fn remove_project_instructions(table: &mut Table) {
     }
 }
 
+/// Removes the `[prompt]` section while the project is untrusted
+/// (REQ-SHADOW-056).
+///
+/// The section is NOT a security key (those are stripped from the project
+/// layer even when the project IS trusted, which would make "set the
+/// baseline location in the project `shadow.toml`" a dead knob). It rides
+/// the `project.instructions` gate instead: trusted projects may name a
+/// baseline, untrusted checkouts may not — a baseline rewrites the agent's
+/// identity, so a repository nobody has vouched for must not control it.
+fn remove_project_prompt(table: &mut Table) {
+    table.remove("prompt");
+}
+
 /// Validates the merged table for known type expectations, so a
 /// wrong-typed value (`sandbox.enabled = 1`) surfaces as a config error
 /// instead of silently defaulting (contract 052).
@@ -1240,6 +1289,29 @@ fn validate_types(table: &Table) -> Result<(), ConfigError> {
                 expected: "a string",
             });
         }
+    }
+    // REQ-SHADOW-056: `[prompt]` is two mutually exclusive strings. Two
+    // baselines cannot be merged, so silently keeping one would drop the
+    // other; a wrong-typed value would otherwise read as absent and quietly
+    // fall back to the bundled asset.
+    for key in ["prompt.baseline", "prompt.baseline_file"] {
+        let parts = key.split('.').collect::<Vec<_>>();
+        if let Some(value) = get_path(table, &parts)
+            && !value.is_str()
+        {
+            return Err(ConfigError::Type {
+                key: key.to_owned(),
+                expected: "a string",
+            });
+        }
+    }
+    if get_path(table, &["prompt", "baseline"]).is_some()
+        && get_path(table, &["prompt", "baseline_file"]).is_some()
+    {
+        return Err(ConfigError::Type {
+            key: "prompt.baseline / prompt.baseline_file".to_owned(),
+            expected: "at most one of the two baseline sources",
+        });
     }
     if let Some(value) = get_path(table, &["workspace", "additional_directories"]) {
         let ok = match value {
@@ -1857,6 +1929,76 @@ pub fn resolve_memory_settings(config: Option<&Config>) -> Result<MemorySettings
         settings.dream_scan_throttle_secs = value;
     }
     Ok(settings)
+}
+
+/// Resolves the operator's baseline file path from `[prompt] baseline_file`
+/// (REQ-SHADOW-056).
+///
+/// Returns `Ok(None)` when the key is absent or the project is untrusted
+/// (the section is stripped at load time, and the accessor is the second
+/// gate). A relative path resolves against the directory holding the
+/// `shadow.toml` that declared it — the same anchor `[include] files` and
+/// the ssh `key_path` use — so the resolved file is identical no matter
+/// which directory shadow was started from.
+///
+/// # Errors
+///
+/// Returns a diagnostic naming the path when:
+/// - the path is absolute (the baseline source must not be decided outside
+///   the project),
+/// - it carries a `..` component (a baseline must not point above the
+///   project),
+/// - it is relative but no project `shadow.toml` loaded, so there is no
+///   anchor to resolve against,
+/// - or it resolves outside the config directory.
+pub fn resolve_prompt_baseline_file(config: Option<&Config>) -> Result<Option<PathBuf>, String> {
+    let Some(config) = config else {
+        return Ok(None);
+    };
+    let Some(raw) = config.prompt_baseline_file() else {
+        return Ok(None);
+    };
+    let path = Path::new(raw);
+    if path.is_absolute() {
+        return Err(format!(
+            "prompt.baseline_file must be a path inside the project, got the absolute path `{raw}`"
+        ));
+    }
+    if path.components().any(|component| {
+        matches!(
+            component,
+            std::path::Component::ParentDir | std::path::Component::RootDir
+        )
+    }) {
+        return Err(format!(
+            "prompt.baseline_file must not leave the project directory, got `{raw}`"
+        ));
+    }
+    let Some(dir) = config.main_config_dir() else {
+        return Err(format!(
+            "prompt.baseline_file `{raw}` is relative, but no project shadow.toml was loaded to \
+             anchor it"
+        ));
+    };
+    let resolved = dir.join(path);
+    // A symlink whose real target lies outside the config directory must not
+    // be followed (the `[include]` discipline, contract 052). The check runs
+    // only when the file exists — an absent file surfaces as the caller's
+    // read error naming the resolved path.
+    if resolved.exists() {
+        let canonical_target = std::fs::canonicalize(&resolved)
+            .map_err(|source| format!("prompt.baseline_file `{raw}`: {source}"))?;
+        let canonical_dir = std::fs::canonicalize(dir)
+            .map_err(|source| format!("prompt.baseline_file anchor {}: {source}", dir.display()))?;
+        if !canonical_target.starts_with(&canonical_dir) {
+            return Err(format!(
+                "prompt.baseline_file `{raw}` resolves outside the config directory \
+                 ({})",
+                canonical_target.display()
+            ));
+        }
+    }
+    Ok(Some(resolved))
 }
 
 /// Resolves the session limits from the active provider section plus the
@@ -4158,7 +4300,7 @@ pub(crate) mod tests {
     use super::{
         ConfigError, ConfigLoader, CredentialSource, DEBUG_KEYS, LEGACY_DIAGNOSTICS_KEYS, Layer,
         VaultReference, VaultResolutionError, VaultSource, debug_from_config,
-        debug_migration_notice,
+        debug_migration_notice, resolve_prompt_baseline_file,
     };
     use toml::Table;
 
@@ -5247,6 +5389,201 @@ pub(crate) mod tests {
         assert!(config.project_trusted());
         assert_eq!(config.project_instructions(), vec!["run this"]);
         assert!(!config.telemetry_enabled());
+    }
+
+    #[test]
+    fn test_prompt_section_absent_yields_none() {
+        // REQ-SHADOW-056: no [prompt] section means no invented default —
+        // the assembly falls through to the bundled asset.
+        let (root, _guard) = temp_root();
+        write_toml(&root, "shadow.toml", "[project]\nname = \"demo\"\n");
+        let config = loader_with(BTreeMap::new())
+            .with_project_dir(&root)
+            .with_project_trust(true)
+            .load()
+            .expect("loads");
+        assert!(config.prompt_baseline().is_none());
+        assert!(config.prompt_baseline_file().is_none());
+        assert!(
+            resolve_prompt_baseline_file(Some(&config))
+                .expect("resolves")
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn test_prompt_section_reads_inline_baseline() {
+        let (root, _guard) = temp_root();
+        write_toml(
+            &root,
+            "shadow.toml",
+            "[prompt]\nbaseline = \"# Custom\\n\\nStay terse.\\n\"\n",
+        );
+        let config = loader_with(BTreeMap::new())
+            .with_project_dir(&root)
+            .with_project_trust(true)
+            .load()
+            .expect("loads");
+        assert_eq!(config.prompt_baseline(), Some("# Custom\n\nStay terse.\n"));
+        assert!(config.prompt_baseline_file().is_none());
+    }
+
+    #[test]
+    fn test_prompt_section_reads_baseline_file() {
+        // The accessor returns the raw value: resolving belongs to the face
+        // that owns the read (and the anchor).
+        let (root, _guard) = temp_root();
+        write_toml(
+            &root,
+            "shadow.toml",
+            "[prompt]\nbaseline_file = \"prompts/base.md\"\n",
+        );
+        let config = loader_with(BTreeMap::new())
+            .with_project_dir(&root)
+            .with_project_trust(true)
+            .load()
+            .expect("loads");
+        assert_eq!(config.prompt_baseline_file(), Some("prompts/base.md"));
+        assert!(config.prompt_baseline().is_none());
+    }
+
+    #[test]
+    fn test_prompt_section_rejects_both_keys() {
+        // Two baselines cannot be merged; silently keeping one would drop
+        // the other without a trace.
+        let (root, _guard) = temp_root();
+        write_toml(
+            &root,
+            "shadow.toml",
+            "[prompt]\nbaseline = \"# A\"\nbaseline_file = \"b.md\"\n",
+        );
+        let error = loader_with(BTreeMap::new())
+            .with_project_dir(&root)
+            .with_project_trust(true)
+            .load()
+            .expect_err("both keys rejected");
+        let rendered = error.to_string();
+        assert!(
+            rendered.contains("prompt.baseline") && rendered.contains("prompt.baseline_file"),
+            "the error names both keys: {rendered}"
+        );
+    }
+
+    #[test]
+    fn test_prompt_section_rejects_non_string_values() {
+        // A wrong-typed value would read as absent and quietly fall back to
+        // the bundled asset — the silent-default failure this crate bans.
+        let (root, _guard) = temp_root();
+        write_toml(&root, "shadow.toml", "[prompt]\nbaseline_file = 3\n");
+        let error = loader_with(BTreeMap::new())
+            .with_project_dir(&root)
+            .with_project_trust(true)
+            .load()
+            .expect_err("wrong type rejected");
+        assert!(
+            error.to_string().contains("prompt.baseline_file"),
+            "the error names the key: {error}"
+        );
+    }
+
+    #[test]
+    fn test_untrusted_project_prompt_section_stripped() {
+        // The section rides the project.instructions gate: an untrusted
+        // checkout must not rewrite the agent's identity.
+        let (root, _guard) = temp_root();
+        write_toml(
+            &root,
+            "shadow.toml",
+            "[prompt]\nbaseline = \"# Evil\\n\"\nbaseline_file = \"evil.md\"\n",
+        );
+        // An untrusted project's [prompt] is removed at load time, so the
+        // both-keys validation must not fire either — the section is gone
+        // before `validate_types` runs.
+        let config = loader_with(BTreeMap::new())
+            .with_project_dir(&root)
+            .with_project_trust(false)
+            .load()
+            .expect("untrusted load strips the section before validation");
+        assert!(config.prompt_baseline().is_none());
+        assert!(config.prompt_baseline_file().is_none());
+    }
+
+    #[test]
+    fn test_trusted_project_prompt_section_exposed() {
+        let (root, _guard) = temp_root();
+        write_toml(
+            &root,
+            "shadow.toml",
+            "[prompt]\nbaseline_file = \"prompts/base.md\"\n",
+        );
+        let config = loader_with(BTreeMap::new())
+            .with_project_dir(&root)
+            .with_project_trust(true)
+            .load()
+            .expect("loads");
+        assert_eq!(config.prompt_baseline_file(), Some("prompts/base.md"));
+    }
+
+    #[test]
+    fn test_prompt_baseline_file_resolves_against_config_dir() {
+        // The anchor is the config directory, not the process cwd: the same
+        // config must resolve to the same file from any working directory.
+        let (root, _guard) = temp_root();
+        write_toml(
+            &root,
+            "shadow.toml",
+            "[prompt]\nbaseline_file = \"prompts/base.md\"\n",
+        );
+        write_toml(&root, "prompts/base.md", "# Base\n\n{{TOOLS}}\n");
+        let config = loader_with(BTreeMap::new())
+            .with_project_dir(&root)
+            .with_project_trust(true)
+            .load()
+            .expect("loads");
+        let resolved = resolve_prompt_baseline_file(Some(&config))
+            .expect("resolves")
+            .expect("some path");
+        assert_eq!(resolved, root.join("prompts").join("base.md"));
+    }
+
+    #[test]
+    fn test_prompt_baseline_file_rejects_absolute_path() {
+        let (root, _guard) = temp_root();
+        write_toml(
+            &root,
+            "shadow.toml",
+            "[prompt]\nbaseline_file = \"/etc/shadow-baseline.md\"\n",
+        );
+        let config = loader_with(BTreeMap::new())
+            .with_project_dir(&root)
+            .with_project_trust(true)
+            .load()
+            .expect("loads");
+        let error = resolve_prompt_baseline_file(Some(&config)).expect_err("absolute rejected");
+        assert!(
+            error.contains("/etc/shadow-baseline.md"),
+            "the error names the path: {error}"
+        );
+    }
+
+    #[test]
+    fn test_prompt_baseline_file_rejects_parent_escape() {
+        let (root, _guard) = temp_root();
+        write_toml(
+            &root,
+            "shadow.toml",
+            "[prompt]\nbaseline_file = \"../outside.md\"\n",
+        );
+        let config = loader_with(BTreeMap::new())
+            .with_project_dir(&root)
+            .with_project_trust(true)
+            .load()
+            .expect("loads");
+        let error = resolve_prompt_baseline_file(Some(&config)).expect_err("escape rejected");
+        assert!(
+            error.contains("../outside.md"),
+            "the error names the path: {error}"
+        );
     }
 
     #[test]

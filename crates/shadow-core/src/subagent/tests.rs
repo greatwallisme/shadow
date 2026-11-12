@@ -1130,6 +1130,46 @@ async fn test_agent_body_undefined_form_kept_verbatim() {
     assert!(prefix.contains("${OTHER_VAR}"), "{prefix}");
 }
 
+#[tokio::test]
+async fn test_child_prefix_inherits_session_custom_baseline() {
+    // REQ-SHADOW-056: a session whose operator named a baseline must hand
+    // the SAME identity to every child. Without this the operator's rules
+    // ("never do X") would silently not bind the delegated agent.
+    let context = temp_context();
+    assert!(
+        context.set_custom_baseline("# Operator baseline\n\n{{TOOLS}}\n".to_owned()),
+        "the session freezes the baseline"
+    );
+    let provider: Arc<dyn Provider> = Arc::new(PromptEchoProvider);
+    let runtime = Arc::new(
+        SubagentRuntime::new(provider, stub_child_registry(), context).with_specs(Vec::new()),
+    );
+    let spec = SubagentSpec::new("probe");
+    let prefix = runtime.compose_child_prefix(&spec, 1).expect("composes");
+    assert!(
+        prefix.starts_with("# Operator baseline"),
+        "the child composes over the operator's text, not the bundled asset: {prefix}"
+    );
+    assert!(
+        prefix.contains("- echo"),
+        "the listing expands against the CHILD registry: {prefix}"
+    );
+}
+
+#[tokio::test]
+async fn test_child_prefix_falls_back_to_bundled_baseline() {
+    // The absence case is the byte-identical default every embedder and the
+    // Minimal profile rely on.
+    let runtime = echo_runtime(vec![SubagentSpec::new("probe")]);
+    let prefix = runtime
+        .compose_child_prefix(&SubagentSpec::new("probe"), 1)
+        .expect("composes");
+    assert!(
+        prefix.starts_with("# Shadow"),
+        "no operator baseline means the bundled asset: {prefix}"
+    );
+}
+
 fn runtime_with_provider(
     provider: Arc<dyn Provider>,
     specs: Vec<SubagentSpec>,

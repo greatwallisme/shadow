@@ -102,6 +102,11 @@ pub(crate) struct TuiAssembly {
     /// config (a second `load_config()` was duplicate I/O, a TOCTOU window
     /// and a masked startup failure — shadow-cli review CLI-9).
     pub(crate) project_trusted: bool,
+    /// REQ-SHADOW-056: the baseline repairs the normalizer made (missing
+    /// `{{TOOLS}}`, doubled markers, unknown placeholders). They ride the
+    /// assembly because the interactive face's notice surface is the TUI
+    /// timeline — stderr is gone once the alternate screen is up.
+    pub(crate) baseline_warnings: Vec<String>,
 }
 
 /// Builds the shared agent loop (same assembly as `run` / `rpc`, contract
@@ -130,6 +135,8 @@ pub(crate) async fn build_agent(
     approval_gate: Option<Arc<dyn shadow_core::toolkit::ApprovalGate>>,
     question_gate: Option<Arc<shadow_core::toolkit::ParkQuestionGate>>,
     debug_sink: Option<shadow_provider::DebugSink>,
+    system_prompt: Option<String>,
+    system_prompt_file: Option<std::path::PathBuf>,
 ) -> Result<TuiAssembly, String> {
     // The startup face owns the resume target (77ec1b2 review F-11): take
     // it out so the face that rides into the assembly carries only the
@@ -351,6 +358,23 @@ pub(crate) async fn build_agent(
     // SAME resolution. Contract 207: under Minimal the whole pipeline is
     // the `(None, _)` disabled semantics — no store, no resolver, no
     // recaller, zero extraction / dream / recall events.
+    // REQ-SHADOW-056: freeze the operator baseline into the session's shared
+    // slot before the first composition, so this session's prompt, every
+    // rebuild and every task child run one identity. The repairs are carried
+    // out on the assembly (the TUI is the notice surface: stderr is invisible
+    // once the alternate screen is up).
+    let custom_baseline = match crate::run::resolve_custom_baseline(
+        system_prompt.as_deref(),
+        system_prompt_file.as_deref(),
+        config.as_ref(),
+    ) {
+        Ok(resolved) => resolved,
+        Err(e) => return Err(e),
+    };
+    if let Some(text) = &custom_baseline.text {
+        let _frozen_first = agent.tool_context().set_custom_baseline(text.clone());
+    }
+    let baseline_warnings = custom_baseline.warnings;
     let (memory_store, memory_settings, prompt_layers) =
         crate::run::apply_memory_instructions_for_profile(
             &mut agent,
@@ -452,6 +476,7 @@ pub(crate) async fn build_agent(
             project_trusted,
             lua_commands: lua_load.commands.clone(),
             lua_hooks: lua_hook_specs.clone(),
+            baseline_warnings,
         })
     } else {
         let store = crate::run::session_store();
@@ -488,6 +513,7 @@ pub(crate) async fn build_agent(
             project_trusted,
             lua_commands: lua_load.commands.clone(),
             lua_hooks: lua_hook_specs.clone(),
+            baseline_warnings,
         })
     }
 }

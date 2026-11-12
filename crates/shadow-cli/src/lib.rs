@@ -169,6 +169,20 @@ pub struct SessionFlags {
     /// sessions.
     #[arg(long = "add-dir", value_name = "DIRECTORY")]
     pub add_dir: Vec<String>,
+
+    /// Replace the system baseline prompt with the given text. Mutually
+    /// exclusive with `--system-prompt-file`; takes precedence over the
+    /// `[prompt]` section of `shadow.toml`. Refused together with
+    /// `--minimal`, which runs on its own reduced baseline.
+    #[arg(long = "system-prompt", value_name = "TEXT")]
+    pub system_prompt: Option<String>,
+
+    /// Replace the system baseline prompt with the contents of this file
+    /// (UTF-8). Mutually exclusive with `--system-prompt`. The baseline is
+    /// checked for the `{{TOOLS}}` placeholder at startup: a missing one
+    /// warns and appends a tools section instead of refusing to run.
+    #[arg(long = "system-prompt-file", value_name = "PATH")]
+    pub system_prompt_file: Option<std::path::PathBuf>,
 }
 
 impl SessionFlags {
@@ -196,6 +210,8 @@ impl SessionFlags {
             debug: self.debug,
             minimal: self.minimal,
             add_dirs: self.add_dir.clone(),
+            system_prompt: self.system_prompt.clone(),
+            system_prompt_file: self.system_prompt_file.clone(),
         }
     }
 }
@@ -269,6 +285,88 @@ fn merged_dirs(top: &[String], sub: &[String]) -> Vec<String> {
     dirs
 }
 
+/// The two-placement baseline-source fold (REQ-SHADOW-056).
+///
+/// Each placement may name a baseline, and giving one in both placements is
+/// a usage error: the harness cannot guess which text the operator meant, and
+/// silently picking one would drop the other without a trace. The
+/// same-placement mutual exclusion (`--system-prompt` vs
+/// `--system-prompt-file`) is enforced downstream in
+/// [`crate::run::resolve_custom_baseline`], which is the one place both
+/// spellings are read.
+///
+/// # Errors
+///
+/// Returns the usage-error message when both placements supply a baseline.
+fn merged_baseline(
+    top_inline: Option<&str>,
+    top_file: Option<&std::path::Path>,
+    sub_inline: Option<&str>,
+    sub_file: Option<&std::path::Path>,
+) -> Result<(Option<String>, Option<std::path::PathBuf>), String> {
+    let top_any = top_inline.is_some() || top_file.is_some();
+    let sub_any = sub_inline.is_some() || sub_file.is_some();
+    if top_any && sub_any {
+        return Err(
+            "--system-prompt / --system-prompt-file given in both placements (give it once)"
+                .to_owned(),
+        );
+    }
+    if top_any {
+        return Ok((
+            top_inline.map(str::to_owned),
+            top_file.map(std::path::Path::to_path_buf),
+        ));
+    }
+    Ok((
+        sub_inline.map(str::to_owned),
+        sub_file.map(std::path::Path::to_path_buf),
+    ))
+}
+
+/// Folds the baseline source across placements AND enforces the two usage
+/// rules (REQ-SHADOW-056), returning the pair the entry modes thread into
+/// their resolution step.
+///
+/// The `json` knob picks the run-mode reporter shape: a headless `--json` run
+/// must report the failure on stdout as `{"ok":false,...}`, never as a bare
+/// stderr line (contract 052/009).
+fn baseline_pair(
+    top_switches: &GlobalSwitches,
+    sub_inline: Option<&str>,
+    sub_file: Option<&std::path::Path>,
+    profile: StartupProfile,
+    json: bool,
+) -> Result<(Option<String>, Option<std::path::PathBuf>), ExitCode> {
+    let pair = match merged_baseline(
+        top_switches.system_prompt.as_deref(),
+        top_switches.system_prompt_file.as_deref(),
+        sub_inline,
+        sub_file,
+    ) {
+        Ok(pair) => pair,
+        Err(message) => {
+            if json {
+                return Err(crate::run::fail(json, &message, 2));
+            }
+            err_out(format!("shadow: {message}"));
+            return Err(ExitCode::from(2));
+        }
+    };
+    // Minimal runs on its own reduced asset by definition. Silently ignoring
+    // the operator's baseline would leave him believing it took effect.
+    if profile.is_minimal() && (pair.0.is_some() || pair.1.is_some()) {
+        let message = "--minimal and a custom baseline are mutually exclusive \
+                       (the minimal profile uses its own reduced baseline)";
+        if json {
+            return Err(crate::run::fail(json, message, 2));
+        }
+        err_out(format!("shadow: {message}"));
+        return Err(ExitCode::from(2));
+    }
+    Ok(pair)
+}
+
 /// The rpc-mode flag subset (contract 048): `--resume` / `--continue` /
 /// `--add-dir` are refused (a stdio programmatic session has no picker,
 /// no resume face and the `/cd` discipline), so they are not even declared
@@ -288,6 +386,17 @@ pub struct RpcFlags {
     /// Record the minimal startup profile on the session.
     #[arg(long)]
     pub minimal: bool,
+
+    /// Replace the system baseline prompt with the given text. Mutually
+    /// exclusive with `--system-prompt-file`; refused together with
+    /// `--minimal`.
+    #[arg(long = "system-prompt", value_name = "TEXT")]
+    pub system_prompt: Option<String>,
+
+    /// Replace the system baseline prompt with the contents of this file
+    /// (UTF-8); mutually exclusive with `--system-prompt`.
+    #[arg(long = "system-prompt-file", value_name = "PATH")]
+    pub system_prompt_file: Option<std::path::PathBuf>,
 }
 
 /// The serve-mode flag subset (contract 191 Forbidden + the serve face's
@@ -308,6 +417,18 @@ pub struct ServeFlags {
     /// directories.
     #[arg(long = "add-dir", value_name = "DIRECTORY")]
     pub add_dir: Vec<String>,
+
+    /// Replace the system baseline prompt for every remote session with the
+    /// given text. Mutually exclusive with `--system-prompt-file`; refused
+    /// together with `--minimal`.
+    #[arg(long = "system-prompt", value_name = "TEXT")]
+    pub system_prompt: Option<String>,
+
+    /// Replace the system baseline prompt for every remote session with the
+    /// contents of this file (UTF-8); mutually exclusive with
+    /// `--system-prompt`.
+    #[arg(long = "system-prompt-file", value_name = "PATH")]
+    pub system_prompt_file: Option<std::path::PathBuf>,
 
     /// Run the server in the background: detach from the controlling
     /// terminal, append output to `.shadow/serve.log`, print the
@@ -369,6 +490,12 @@ pub enum Command {
         /// (an existing file is never overwritten).
         #[arg(long)]
         init: bool,
+        /// Write the baseline-prompt template (the marker-complete skeleton
+        /// for a custom `[prompt] baseline_file`) to this path, or to
+        /// `prompt-baseline-template.md` in the current directory. An
+        /// existing file is never overwritten.
+        #[arg(long = "init-prompt", value_name = "PATH")]
+        init_prompt: Option<Option<std::path::PathBuf>>,
     },
     /// Run environment / configuration health checks.
     Doctor {
@@ -627,6 +754,11 @@ struct GlobalSwitches {
     debug: bool,
     minimal: bool,
     add_dirs: Vec<String>,
+    /// REQ-SHADOW-056: the top-level baseline source. Both spellings ride
+    /// the record so the cross-placement fold (`merged_baseline`) can see
+    /// what the top level supplied.
+    system_prompt: Option<String>,
+    system_prompt_file: Option<std::path::PathBuf>,
 }
 
 /// The resolved session-start selection (contract 192): the `--resume` /
@@ -756,12 +888,19 @@ pub async fn dispatch(cli: Cli) -> ExitCode {
             // clippy's 16 KiB `large_futures` threshold, and this match arm
             // holds it on the main task's stack. Boxing moves the driver to
             // the heap without changing its behaviour.
+            let (system_prompt, system_prompt_file) =
+                match baseline_pair(&top_switches, None, None, startup_profile, false) {
+                    Ok(pair) => pair,
+                    Err(code) => return code,
+                };
             Box::pin(interactive::run(
                 selection,
                 top.no_approve,
                 top.debug,
                 startup_profile,
                 top.add_dir.clone(),
+                system_prompt,
+                system_prompt_file,
             ))
             .await
         }
@@ -794,6 +933,17 @@ pub async fn dispatch(cli: Cli) -> ExitCode {
                     2,
                 );
             }
+            let profile = folded_profile(startup_profile, flags.minimal);
+            let (system_prompt, system_prompt_file) = match baseline_pair(
+                &top_switches,
+                flags.system_prompt.as_deref(),
+                flags.system_prompt_file.as_deref(),
+                profile,
+                json,
+            ) {
+                Ok(pair) => pair,
+                Err(code) => return code,
+            };
             run::run(
                 prompt,
                 json,
@@ -801,8 +951,10 @@ pub async fn dispatch(cli: Cli) -> ExitCode {
                 selection,
                 top.no_approve || flags.no_approve,
                 top.debug || flags.debug,
-                folded_profile(startup_profile, flags.minimal),
+                profile,
                 merged_dirs(&top.add_dir, &flags.add_dir),
+                system_prompt,
+                system_prompt_file,
             )
             .await
         }
@@ -819,10 +971,23 @@ pub async fn dispatch(cli: Cli) -> ExitCode {
             ) {
                 return code;
             }
+            let profile = folded_profile(startup_profile, flags.minimal);
+            let (system_prompt, system_prompt_file) = match baseline_pair(
+                &top_switches,
+                flags.system_prompt.as_deref(),
+                flags.system_prompt_file.as_deref(),
+                profile,
+                false,
+            ) {
+                Ok(pair) => pair,
+                Err(code) => return code,
+            };
             rpc::run(
                 top.no_approve || flags.no_approve,
                 top.debug || flags.debug,
-                folded_profile(startup_profile, flags.minimal),
+                profile,
+                system_prompt,
+                system_prompt_file,
             )
             .await
         }
@@ -835,17 +1000,33 @@ pub async fn dispatch(cli: Cli) -> ExitCode {
             if let Some(code) = reject_unsupported_flags(&top_switches, "serve", NO_FLAGS_DEBUG) {
                 return code;
             }
+            let profile = folded_profile(startup_profile, flags.minimal);
+            let (system_prompt, system_prompt_file) = match baseline_pair(
+                &top_switches,
+                flags.system_prompt.as_deref(),
+                flags.system_prompt_file.as_deref(),
+                profile,
+                false,
+            ) {
+                Ok(pair) => pair,
+                Err(code) => return code,
+            };
             serve::run(
                 addr,
-                folded_profile(startup_profile, flags.minimal),
+                profile,
                 merged_dirs(&top.add_dir, &flags.add_dir),
                 flags.detach,
+                system_prompt,
+                system_prompt_file,
             )
             .await
         }
-        Some(Command::Config { init }) => {
+        Some(Command::Config { init, init_prompt }) => {
             if let Some(code) = reject_unsupported_flags(&top_switches, "config", NO_FLAGS) {
                 return code;
+            }
+            if let Some(target) = init_prompt {
+                return config_init_prompt_cmd(target.as_deref());
             }
             config_cmd(init)
         }
@@ -1360,6 +1541,17 @@ name = "my-project" # 项目名，仅用于展示
 # 数组中靠后的文件覆盖靠前的，本文件覆盖全部被引入文件。
 [include]
 # files = ["team.toml"] # 被引入文件与本文格式相同
+
+# ---- 系统基线 prompt ----
+# 默认使用编译进程序的基线。想换成自己的基线时，二选一（同时写两个键启动报错）：
+#   baseline_file：指向一个 markdown 文件，路径相对本文件所在目录，不能是绝对路径、不能跳出项目；
+#   baseline：直接写内联文本（TOML 多行字符串）。
+# 两个键都受项目信任门约束：项目未受信时整段移除并告警。命令行旗标 --system-prompt /
+# --system-prompt-file 优先于本段；--minimal 与自定义基线互斥。
+# 基线里应保留占位符 {{TOOLS}}（工具清单插入点）。缺它时启动告警并自动追加工具段。
+# 用 `shadow config --init-prompt` 生成一份占位符齐全的模板作起点。
+[prompt]
+# baseline_file = "prompts/baseline.md"
 
 # == 模型与推理 ==
 
@@ -1897,6 +2089,48 @@ fn audit_cmd(
     }
 }
 
+/// Writes the baseline-prompt template (REQ-SHADOW-056).
+///
+/// The template carries all three markers exactly once, so an operator who
+/// edits only its prose keeps a working baseline. An existing file is never
+/// overwritten — the check uses `symlink_metadata` so a dangling symlink
+/// counts as existing (the `config --init` discipline, contract 139).
+fn config_init_prompt_cmd(target: Option<&std::path::Path>) -> ExitCode {
+    let path = match target {
+        Some(path) => path.to_path_buf(),
+        None => std::env::current_dir()
+            .unwrap_or_else(|_| std::path::PathBuf::from("."))
+            .join("prompt-baseline-template.md"),
+    };
+    if std::fs::symlink_metadata(&path).is_ok() {
+        err_out(format!(
+            "shadow: {} already exists; refusing to overwrite",
+            path.display()
+        ));
+        return ExitCode::from(2);
+    }
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+        && let Err(e) = std::fs::create_dir_all(parent)
+    {
+        err_out(format!(
+            "shadow: failed to create {}: {e}",
+            parent.display()
+        ));
+        return ExitCode::from(2);
+    }
+    match std::fs::write(&path, shadow_core::prompt::baseline_template_text()) {
+        Ok(()) => {
+            out(path.display().to_string());
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            err_out(format!("shadow: failed to write {}: {e}", path.display()));
+            ExitCode::from(2)
+        }
+    }
+}
+
 /// Writes [`SAMPLE_CONFIG`] to `<cwd>/shadow.toml` (contract 134). An
 /// existing file is never overwritten: the operator's configuration is not
 /// shadow's to replace. The guard uses `symlink_metadata` (contract 139) so
@@ -1992,10 +2226,14 @@ fn doctor_cmd(dir: Option<&std::path::Path>) -> ExitCode {
 mod tests {
     use super::{
         Cli, GcOutcome, GlobalSwitches, NO_FLAGS, NO_FLAGS_DEBUG, SAMPLE_CONFIG,
-        approval_policy_for_mode, fold_startup_profile, reject_unsupported_flags,
+        approval_policy_for_mode, baseline_pair, config_init_prompt_cmd, fold_startup_profile,
+        merged_baseline, reject_unsupported_flags,
     };
     use clap::Parser as _;
     use shadow_protocol::StartupProfile;
+    use std::collections::BTreeMap;
+    use std::process::ExitCode;
+    use std::sync::Arc;
 
     #[test]
     fn test_gc_report_tail_units_match_constants() {
@@ -2104,6 +2342,7 @@ mod tests {
 [project]
 name = "my-project"
 [include]
+[prompt]
 [provider]
 default = "deepseek"
 [provider.deepseek]
@@ -2115,7 +2354,7 @@ default = "medium"
         .expect("the expected shape parses");
         assert_eq!(
             parsed, expected,
-            "the sample's active keys are exactly the documented five; \
+            "the sample's active keys are exactly the documented six; \
              an active key outside them means a comment lost its `#`"
         );
     }
@@ -2325,6 +2564,159 @@ default = "medium"
         }
     }
 
+    // --- REQ-SHADOW-056: the custom baseline flag surface -----------------
+
+    #[test]
+    fn test_system_prompt_flag_and_file_are_mutually_exclusive() {
+        // Both spellings carry a whole baseline; "both" has no meaning the
+        // harness could pick for the operator.
+        let error = crate::run::resolve_custom_baseline(
+            Some("# inline"),
+            Some(std::path::Path::new("/tmp/never-read.md")),
+            None,
+        )
+        .expect_err("both sources rejected");
+        assert!(
+            error.contains("--system-prompt") && error.contains("--system-prompt-file"),
+            "the error names both flags: {error}"
+        );
+    }
+
+    #[test]
+    fn test_system_prompt_file_missing_path_is_usage_error() {
+        // A missing file must not silently fall back to the bundled asset —
+        // the operator would believe the baseline took effect.
+        let (dir, _guard) = temp_flag_dir();
+        let missing = dir.join("absent.md");
+        let error = crate::run::resolve_custom_baseline(None, Some(&missing), None)
+            .expect_err("missing file");
+        assert!(
+            error.contains(&missing.display().to_string()),
+            "the error names the path: {error}"
+        );
+    }
+
+    #[test]
+    fn test_system_prompt_precedence_flag_over_config() {
+        // The flag wins over `[prompt]`; the two texts are never mixed.
+        let (dir, _guard) = temp_flag_dir();
+        std::fs::write(
+            dir.join("shadow.toml"),
+            "[prompt]\nbaseline = \"# from config\\n\\n{{TOOLS}}\\n\"\n",
+        )
+        .expect("writes config");
+        let config = shadow_config::ConfigLoader::new(Arc::new(BTreeMap::new()))
+            .with_project_dir(&dir)
+            .with_project_trust(true)
+            .load()
+            .expect("loads");
+        let resolved = crate::run::resolve_custom_baseline(
+            Some("# from flag\n\n{{TOOLS}}\n"),
+            None,
+            Some(&config),
+        )
+        .expect("resolves");
+        let text = resolved.text.expect("a baseline resolved");
+        assert!(text.starts_with("# from flag"), "{text}");
+        assert!(!text.contains("from config"), "no mixing: {text}");
+    }
+
+    #[test]
+    fn test_system_prompt_cross_placement_conflict_is_usage_error() {
+        // The two-placement fold refuses a baseline named in BOTH places
+        // rather than silently picking one.
+        let error = merged_baseline(Some("# top"), None, Some("# sub"), None)
+            .expect_err("cross-placement conflict rejected");
+        assert!(
+            error.contains("both placements"),
+            "the error explains the conflict: {error}"
+        );
+        // A single placement folds through unchanged.
+        let (inline, file) = merged_baseline(None, None, Some("# sub"), None).expect("folds");
+        assert_eq!(inline.as_deref(), Some("# sub"));
+        assert!(file.is_none());
+    }
+
+    #[test]
+    fn test_minimal_rejects_custom_baseline() {
+        // Minimal runs on its own reduced asset; silently ignoring the
+        // operator's baseline would leave him believing it took effect.
+        let code = baseline_pair(
+            &GlobalSwitches::default(),
+            Some("# operator"),
+            None,
+            StartupProfile::Minimal,
+            false,
+        )
+        .expect_err("minimal + baseline rejected");
+        assert_eq!(code, ExitCode::from(2));
+        // Full accepts the same pair.
+        let pair = baseline_pair(
+            &GlobalSwitches::default(),
+            Some("# operator"),
+            None,
+            StartupProfile::Full,
+            false,
+        )
+        .expect("full accepts");
+        assert_eq!(pair.0.as_deref(), Some("# operator"));
+    }
+
+    #[test]
+    fn test_config_init_prompt_writes_template() {
+        // The template is marker-complete, so an operator who edits only its
+        // prose keeps a working baseline.
+        let (dir, _guard) = temp_flag_dir();
+        let target = dir.join("prompts").join("base.md");
+        let code = config_init_prompt_cmd(Some(&target));
+        assert_eq!(code, ExitCode::SUCCESS);
+        let written = std::fs::read_to_string(&target).expect("template written");
+        assert_eq!(written, shadow_core::prompt::baseline_template_text());
+        let normalized = shadow_core::prompt::normalize_custom_baseline(&written);
+        assert!(
+            normalized.warnings.is_empty(),
+            "the written template needs no repair: {:?}",
+            normalized.warnings
+        );
+    }
+
+    #[test]
+    fn test_config_init_prompt_refuses_overwrite() {
+        // The operator's own edited baseline is not shadow's to replace.
+        let (dir, _guard) = temp_flag_dir();
+        let target = dir.join("base.md");
+        std::fs::write(&target, "# mine\n").expect("writes existing");
+        let code = config_init_prompt_cmd(Some(&target));
+        assert_eq!(code, ExitCode::from(2));
+        assert_eq!(
+            std::fs::read_to_string(&target).expect("readable"),
+            "# mine\n",
+            "the existing file is untouched"
+        );
+    }
+
+    /// A self-cleaning temp directory for the baseline flag tests.
+    fn temp_flag_dir() -> (std::path::PathBuf, TempFlagDirGuard) {
+        static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let n = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!(
+            "shadow-cli-baseline-tests-{}-{n}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&path).expect("dir creates");
+        (path.clone(), TempFlagDirGuard { path })
+    }
+
+    struct TempFlagDirGuard {
+        path: std::path::PathBuf,
+    }
+
+    impl Drop for TempFlagDirGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.path);
+        }
+    }
+
     // --- Contract 205: the startup profile fold ---------------------------
 
     #[test]
@@ -2341,6 +2733,8 @@ default = "medium"
             debug: false,
             minimal: true,
             add_dirs: Vec::new(),
+            system_prompt: None,
+            system_prompt_file: None,
         };
         assert!(
             reject_unsupported_flags(&top_switches, "config", NO_FLAGS).is_some(),
@@ -2363,6 +2757,8 @@ default = "medium"
                     debug: false,
                     minimal: false,
                     add_dirs: Vec::new(),
+                    system_prompt: None,
+                    system_prompt_file: None,
                 },
                 "config",
                 NO_FLAGS
