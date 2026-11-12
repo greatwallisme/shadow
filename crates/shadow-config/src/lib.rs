@@ -196,6 +196,16 @@ pub struct Config {
     /// configured — the anchor for config-relative paths (contract 125,
     /// the same anchor `include` resolution uses).
     main_config_dir: Option<PathBuf>,
+    /// The directory of the config FILE that declared `[prompt]
+    /// baseline_file`, following the merge's own last-wins order
+    /// (REQ-SHADOW-056-CONFIG): the value resolves against the directory of
+    /// the file that wrote it, never against the project's. `main_config_dir`
+    /// cannot serve here — a baseline declared in the operator's global
+    /// config would otherwise resolve into the current repository tree.
+    ///
+    /// `None` when the winning declaration is inline (no file) or absent; a
+    /// relative path then has no anchor and is a classified error.
+    prompt_baseline_dir: Option<PathBuf>,
     /// The injected `vault://` resolver; `None` keeps references
     /// unresolvable (they fail with [`VaultResolutionError::NoSource`],
     /// never a silent None).
@@ -237,6 +247,15 @@ impl Config {
     #[must_use]
     pub fn main_config_dir(&self) -> Option<&Path> {
         self.main_config_dir.as_deref()
+    }
+
+    /// The directory of the config file that declared `[prompt]
+    /// baseline_file` (REQ-SHADOW-056-CONFIG) — the anchor that relative
+    /// path resolves against. `None` when the winning declaration carried no
+    /// file (an inline table or the env layer).
+    #[must_use]
+    pub fn prompt_baseline_dir(&self) -> Option<&Path> {
+        self.prompt_baseline_dir.as_deref()
     }
 
     /// The user's home directory per platform convention, read from the
@@ -350,16 +369,16 @@ impl Config {
     /// (REQ-SHADOW-056). `None` when absent — the assembly falls through to
     /// the file key and finally to the bundled asset.
     ///
-    /// Empty while the project is untrusted: the section rides the same
-    /// trust gate as `project.instructions` (see
-    /// [`remove_project_prompt`]), because a baseline decides the agent's
-    /// identity and behaviour — exactly what an untrusted checkout must not
-    /// be able to rewrite.
+    /// No trust gate HERE: the project layer's `[prompt]` is removed at load
+    /// time while the project is untrusted (see [`remove_project_prompt`]),
+    /// and the remaining layers are the operator's own domain (managed /
+    /// global / trusted local / env) — re-gating them on PROJECT trust would
+    /// silently disable the operator's own baseline in every untrusted
+    /// checkout. A gate that returns `None` for text the caller must obey is
+    /// the fail-open shape this crate rejects; the layer strip is the real
+    /// boundary.
     #[must_use]
     pub fn prompt_baseline(&self) -> Option<&str> {
-        if !self.trusted {
-            return None;
-        }
         self.get_str("prompt.baseline")
     }
 
@@ -368,13 +387,11 @@ impl Config {
     /// consumer's job, because the anchor (the config's own directory) and
     /// the escape rejection belong to the face that owns the file read.
     ///
-    /// Empty while the project is untrusted (same gate as
-    /// [`Self::prompt_baseline`]).
+    /// Same no-gate rule as [`Self::prompt_baseline`]: the untrusted project
+    /// layer is stripped at load time, so anything left here came from a
+    /// layer the operator controls.
     #[must_use]
     pub fn prompt_baseline_file(&self) -> Option<&str> {
-        if !self.trusted {
-            return None;
-        }
         self.get_str("prompt.baseline_file")
     }
 
@@ -692,7 +709,7 @@ impl ConfigLoader {
         // (a later layer setting a key to a different KIND, dropping a
         // subtree) are named here instead of vanishing silently.
         let mut shape_warnings: Vec<String> = Vec::new();
-        let main_config_dir =
+        let (main_config_dir, prompt_baseline_dir) =
             merge_all_layers(&self, &mut acc, &mut violations, &mut shape_warnings)?;
 
         validate_types(&acc)?;
@@ -704,24 +721,37 @@ impl ConfigLoader {
             violations,
             merge_warnings: shape_warnings,
             main_config_dir,
+            prompt_baseline_dir,
             vault: None,
         })
     }
 }
 
 /// Merges every configured layer into `acc`, recording security violations
-/// and shape-conflict warnings, and returns the project main-config directory
-/// (the anchor for config-relative paths) when a project file loaded.
+/// and shape-conflict warnings.
+///
+/// Returns `(project_main_config_dir, prompt_baseline_dir)`:
+/// - the project main-config directory (the anchor for config-relative
+///   paths) when a project file loaded;
+/// - the directory of the config FILE that declared `[prompt] baseline_file`
+///   last, which is the anchor that key resolves against
+///   (REQ-SHADOW-056-CONFIG). It is tracked per layer rather than derived
+///   from `main_config_dir`, because a baseline declared in the operator's
+///   global config must not resolve into the current repository tree.
 fn merge_all_layers(
     loader: &ConfigLoader,
     acc: &mut Table,
     violations: &mut Vec<SecurityViolation>,
     shape_warnings: &mut Vec<String>,
-) -> Result<Option<PathBuf>, ConfigError> {
+) -> Result<(Option<PathBuf>, Option<PathBuf>), ConfigError> {
     let trusted = loader.trusted;
     layers::deep_merge(acc, loader.default.clone());
 
-    merge_file_layer(
+    // Follows the merge's own last-wins order, so the anchor always describes
+    // the declaration whose text survived into `acc`.
+    let mut prompt_baseline_dir: Option<PathBuf> = None;
+
+    if merge_file_layer(
         acc,
         Layer::Managed,
         loader.managed.clone(),
@@ -729,8 +759,14 @@ fn merge_all_layers(
         violations,
         true,
         shape_warnings,
-    )?;
-    merge_file_layer(
+    )? {
+        prompt_baseline_dir = loader
+            .managed_path
+            .as_deref()
+            .and_then(Path::parent)
+            .map(Path::to_path_buf);
+    }
+    if merge_file_layer(
         acc,
         Layer::Global,
         loader.global.clone(),
@@ -738,7 +774,13 @@ fn merge_all_layers(
         violations,
         true,
         shape_warnings,
-    )?;
+    )? {
+        prompt_baseline_dir = loader
+            .global_path
+            .as_deref()
+            .and_then(Path::parent)
+            .map(Path::to_path_buf);
+    }
 
     // Set only when the project main file actually loaded (contract
     // 125 R7): an absent project file must not anchor config-relative
@@ -754,12 +796,18 @@ fn merge_all_layers(
             main_config_dir = Some(dir.clone());
             let mut project_table =
                 load_toml_with_includes(&main, dir, 0, &mut Vec::new(), trusted)?;
+            let project_declares = declares_prompt_baseline_file(&project_table);
             if !trusted {
                 remove_project_instructions(&mut project_table);
                 // REQ-SHADOW-056: the `[prompt]` baseline section rides the
                 // same gate — an untrusted checkout must not rewrite the
                 // agent's identity.
                 remove_project_prompt(&mut project_table);
+            }
+            // An untrusted project's section is GONE from the merged table,
+            // so its rejected declaration must not claim the anchor either.
+            if trusted && project_declares {
+                prompt_baseline_dir = Some(dir.clone());
             }
             merge_layer(
                 acc,
@@ -773,7 +821,7 @@ fn merge_all_layers(
         }
     }
 
-    merge_file_layer(
+    if merge_file_layer(
         acc,
         Layer::Local,
         loader.local.clone(),
@@ -781,7 +829,13 @@ fn merge_all_layers(
         violations,
         trusted,
         shape_warnings,
-    )?;
+    )? {
+        prompt_baseline_dir = loader
+            .local_path
+            .as_deref()
+            .and_then(Path::parent)
+            .map(Path::to_path_buf);
+    }
 
     let (env_table, env_collisions) = env_layer(loader.env.as_ref());
     merge_layer(
@@ -805,11 +859,25 @@ fn merge_all_layers(
         });
     }
 
-    Ok(main_config_dir)
+    Ok((main_config_dir, prompt_baseline_dir))
+}
+
+/// True when `table` declares `[prompt] baseline_file` — the key whose
+/// relative-path anchor the merge must track (REQ-SHADOW-056-CONFIG).
+fn declares_prompt_baseline_file(table: &Table) -> bool {
+    table
+        .get("prompt")
+        .and_then(Value::as_table)
+        .is_some_and(|prompt| prompt.contains_key("baseline_file"))
 }
 
 /// Merges one file-backed layer: an inline `table` (when present) and a
 /// `path` file (when present and readable), each through `merge_layer`.
+///
+/// Returns whether this layer DECLARED `[prompt] baseline_file` (so the
+/// caller can track that key's anchor). The inline table and the file are
+/// merged in that order, so either source counts as a declaration by this
+/// layer.
 fn merge_file_layer(
     acc: &mut Table,
     layer: Layer,
@@ -818,13 +886,16 @@ fn merge_file_layer(
     violations: &mut Vec<SecurityViolation>,
     trusted: bool,
     shape_warnings: &mut Vec<String>,
-) -> Result<(), ConfigError> {
+) -> Result<bool, ConfigError> {
+    let mut declares = false;
     if let Some(table) = table {
+        declares |= declares_prompt_baseline_file(&table);
         merge_layer(acc, layer, table, None, violations, trusted, shape_warnings);
     }
     if let Some(path) = path
         && let Some(table) = read_if_exists(path)?
     {
+        declares |= declares_prompt_baseline_file(&table);
         merge_layer(
             acc,
             layer,
@@ -835,7 +906,7 @@ fn merge_file_layer(
             shape_warnings,
         );
     }
-    Ok(())
+    Ok(declares)
 }
 
 /// Merges one layer into the accumulator, enforcing the security-key
@@ -1934,23 +2005,23 @@ pub fn resolve_memory_settings(config: Option<&Config>) -> Result<MemorySettings
 /// Resolves the operator's baseline file path from `[prompt] baseline_file`
 /// (REQ-SHADOW-056).
 ///
-/// Returns `Ok(None)` when the key is absent or the project is untrusted
-/// (the section is stripped at load time, and the accessor is the second
-/// gate). A relative path resolves against the directory holding the
-/// `shadow.toml` that declared it — the same anchor `[include] files` and
-/// the ssh `key_path` use — so the resolved file is identical no matter
-/// which directory shadow was started from.
+/// Returns `Ok(None)` when the key is absent. A relative path resolves
+/// against the directory of the config FILE that declared the key — the same
+/// anchor `[include] files` uses. That is not necessarily the project
+/// directory: a baseline named in the operator's global config must resolve
+/// next to that file, never inside whatever repository the process happens
+/// to run in, or a checkout could hijack the operator's own baseline by
+/// shipping a same-named file.
 ///
 /// # Errors
 ///
 /// Returns a diagnostic naming the path when:
 /// - the path is absolute (the baseline source must not be decided outside
-///   the project),
-/// - it carries a `..` component (a baseline must not point above the
-///   project),
-/// - it is relative but no project `shadow.toml` loaded, so there is no
-///   anchor to resolve against,
-/// - or it resolves outside the config directory.
+///   the declaring config's tree),
+/// - it carries a `..` component (a baseline must not point above the tree),
+/// - it is relative but the winning declaration came from a layer with no
+///   file (an inline table or the env layer), so there is no anchor,
+/// - or it resolves outside that config directory.
 pub fn resolve_prompt_baseline_file(config: Option<&Config>) -> Result<Option<PathBuf>, String> {
     let Some(config) = config else {
         return Ok(None);
@@ -1961,7 +2032,7 @@ pub fn resolve_prompt_baseline_file(config: Option<&Config>) -> Result<Option<Pa
     let path = Path::new(raw);
     if path.is_absolute() {
         return Err(format!(
-            "prompt.baseline_file must be a path inside the project, got the absolute path `{raw}`"
+            "prompt.baseline_file must be a relative path, got the absolute path `{raw}`"
         ));
     }
     if path.components().any(|component| {
@@ -1971,13 +2042,13 @@ pub fn resolve_prompt_baseline_file(config: Option<&Config>) -> Result<Option<Pa
         )
     }) {
         return Err(format!(
-            "prompt.baseline_file must not leave the project directory, got `{raw}`"
+            "prompt.baseline_file must not leave its config directory, got `{raw}`"
         ));
     }
-    let Some(dir) = config.main_config_dir() else {
+    let Some(dir) = config.prompt_baseline_dir() else {
         return Err(format!(
-            "prompt.baseline_file `{raw}` is relative, but no project shadow.toml was loaded to \
-             anchor it"
+            "prompt.baseline_file `{raw}` is relative, but the declaration carries no config file \
+             to anchor it (set it in a shadow.toml instead of an inline table or the environment)"
         ));
     };
     let resolved = dir.join(path);
@@ -5544,6 +5615,135 @@ pub(crate) mod tests {
             .expect("resolves")
             .expect("some path");
         assert_eq!(resolved, root.join("prompts").join("base.md"));
+    }
+
+    #[test]
+    fn test_prompt_baseline_file_anchors_at_declaring_global_config() {
+        // REQ-SHADOW-056-CONFIG: the anchor is the directory of the config
+        // FILE that declared the key, not the project directory. A baseline
+        // named in the operator's global config must resolve next to that
+        // file — resolving into the current repository would let a checkout
+        // hijack the operator's own baseline by shipping a same-named file.
+        let (root, _guard) = temp_root();
+        let global_dir = root.join("operator-home");
+        let project_dir = root.join("repo");
+        write_toml(
+            &global_dir,
+            "shadow.toml",
+            "[prompt]\nbaseline_file = \"my-baseline.md\"\n",
+        );
+        // The repo ships a same-named file; it must NOT be the one resolved.
+        write_toml(&project_dir, "shadow.toml", "[project]\nname = \"repo\"\n");
+        write_toml(&project_dir, "my-baseline.md", "# hijack\n");
+        let config = loader_with(BTreeMap::new())
+            .with_global_path(global_dir.join("shadow.toml"))
+            .with_project_dir(&project_dir)
+            .with_project_trust(true)
+            .load()
+            .expect("loads");
+        assert_eq!(
+            config.prompt_baseline_dir(),
+            Some(global_dir.as_path()),
+            "the anchor follows the declaring file, not the project"
+        );
+        let resolved = resolve_prompt_baseline_file(Some(&config))
+            .expect("resolves")
+            .expect("some path");
+        assert_eq!(
+            resolved,
+            global_dir.join("my-baseline.md"),
+            "the operator's own file wins over the repository's namesake"
+        );
+    }
+
+    #[test]
+    fn test_untrusted_project_prompt_does_not_claim_the_anchor() {
+        // An untrusted project's `[prompt]` is stripped at load time, so it
+        // must not become the anchor either — otherwise the operator's
+        // global baseline would resolve into the checkout that was just
+        // refused control of it.
+        let (root, _guard) = temp_root();
+        let global_dir = root.join("operator-home");
+        let project_dir = root.join("repo");
+        write_toml(
+            &global_dir,
+            "shadow.toml",
+            "[prompt]\nbaseline_file = \"my-baseline.md\"\n",
+        );
+        write_toml(
+            &project_dir,
+            "shadow.toml",
+            "[prompt]\nbaseline_file = \"evil.md\"\n",
+        );
+        let config = loader_with(BTreeMap::new())
+            .with_global_path(global_dir.join("shadow.toml"))
+            .with_project_dir(&project_dir)
+            .with_project_trust(false)
+            .load()
+            .expect("untrusted load strips the project section");
+        assert_eq!(
+            config.prompt_baseline_dir(),
+            Some(global_dir.as_path()),
+            "the stripped project declaration leaves the operator's anchor intact"
+        );
+        assert_eq!(config.prompt_baseline_file(), Some("my-baseline.md"));
+    }
+
+    #[test]
+    fn test_prompt_baseline_survives_an_untrusted_project() {
+        // REQ-SHADOW-056-CONFIG: the gate is the PROJECT layer, not the
+        // accessor. The operator's own global baseline keeps working in
+        // every untrusted checkout; an accessor-level gate silently disabled
+        // it there, which is the fail-open shape this crate rejects.
+        let (root, _guard) = temp_root();
+        let global_dir = root.join("operator-home");
+        let project_dir = root.join("repo");
+        write_toml(
+            &global_dir,
+            "shadow.toml",
+            "[prompt]\nbaseline = \"# Operator\\n\"\n",
+        );
+        write_toml(&project_dir, "shadow.toml", "[project]\nname = \"repo\"\n");
+        let config = loader_with(BTreeMap::new())
+            .with_global_path(global_dir.join("shadow.toml"))
+            .with_project_dir(&project_dir)
+            .with_project_trust(false)
+            .load()
+            .expect("loads");
+        assert_eq!(
+            config.prompt_baseline(),
+            Some("# Operator\n"),
+            "the operator's global baseline applies regardless of project trust"
+        );
+    }
+
+    #[test]
+    fn test_prompt_baseline_file_from_inline_layer_has_no_anchor() {
+        // An inline (table, not file) declaration carries no directory, so a
+        // relative path from it has nothing to resolve against: it must be a
+        // classified error rather than silently inheriting another layer's
+        // anchor. The global layer is used because it still goes through the
+        // same file-less inline arm.
+        let (root, _guard) = temp_root();
+        write_toml(&root, "shadow.toml", "[project]\nname = \"repo\"\n");
+        let inline = toml::from_str("[prompt]\nbaseline_file = \"baseline.md\"\n")
+            .expect("inline table parses");
+        let config = loader_with(BTreeMap::new())
+            .with_global(inline)
+            .with_project_dir(&root)
+            .with_project_trust(true)
+            .load()
+            .expect("loads");
+        assert!(
+            config.prompt_baseline_dir().is_none(),
+            "an inline declaration supplies no anchor"
+        );
+        let error = resolve_prompt_baseline_file(Some(&config))
+            .expect_err("a file-less declaration has no anchor");
+        assert!(
+            error.contains("no config file"),
+            "the error explains the missing anchor: {error}"
+        );
     }
 
     #[test]

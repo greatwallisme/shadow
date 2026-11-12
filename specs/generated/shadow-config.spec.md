@@ -636,12 +636,17 @@ notify 回调执行时已持内部锁，在回调里取 watcher mutex 会锁序�
 
 这两个键不是安全键，而是受项目信任门约束。取证结论：安全键在项目层是无条件剥离的
 （`merge_layer` 对 `Layer::Project` 一律剥），若把它们登记为安全键，在项目 shadow.toml
-里指定模板位置这个诉求当场落空。改用 `project.instructions` 的口径：未受信时整段移除，
+里指定模板位置这个诉求当场落空。改用 `project.instructions` 的口径：未受信时项目层整段移除，
 受信后生效——恶意 checkout 在未受信状态下无法改写 agent 身份。
 
-`baseline_file` 的相对路径以 `shadow.toml` 所在目录为锚（与 `[include]` 的 `files` 同源），
-因此从任何工作目录启动都解析到同一份文件。绝对路径与跳出项目目录的路径一律拒绝：
-基线决定 agent 的身份与行为，一个仓库不该能把这份内容指向树外。
+这道门是层次级的，不是访问器级的：`[prompt]` 还可以来自操作者自己的全局层、
+`.shadow.local` 层与内联表，按项目信任在访问器上再拦一次会把操作者自己的基线在每个
+未受信检出里静默关掉（访问器返回 None 的语义是「没有基线」，不是「被禁止了」）。
+
+`baseline_file` 的相对路径以声明该键的配置文件所在目录为锚，跟随合并的 last-wins 顺序，
+因此从任何工作目录启动都解析到同一份文件。这不等于项目目录：全局配置里的基线若锚在项目目录，
+检出只要附一个同名文件就能劫持操作者自己的基线。绝对路径与跳出该配置目录的路径一律拒绝，
+无文件来源（内联表）的相对路径是分类错误——不静默借用别层的锚点。
 
 场景: 两个键互斥与类型校验 等 4 项见证
   标签: critical
@@ -668,17 +673,30 @@ notify 回调执行时已持内部锁，在回调里取 watcher mutex 会锁序�
   层级: 单元
   假设 项目 shadow.toml 写了 `[prompt] baseline_file`，分别在未受信与受信两种状态下加载
   当 加载合并配置
-  那么 未受信时该段被移除且访问器返回 None；受信后返回操作者写的值
+  那么 未受信时该段在加载期被移除且访问器返回 None；受信后返回操作者写的值
+
+场景: 信任门只剥项目层，操作者自己的基线在未受信检出里仍生效
+  测试:
+    过滤: test_prompt_baseline_survives_an_untrusted_project
+    过滤: test_untrusted_project_prompt_does_not_claim_the_anchor
+  层级: 单元
+  假设 操作者全局配置写了 `[prompt] baseline`（或 `baseline_file`），项目未写该段且项目未受信
+  当 加载合并配置
+  那么 全局段保留、访问器返回操作者的值；被剥掉的项目声明也不会抢占路径锚
 
 场景: baseline_file 的路径锚与越界拒绝
   测试:
     过滤: test_prompt_baseline_file_resolves_against_config_dir
+    过滤: test_prompt_baseline_file_anchors_at_declaring_global_config
+    过滤: test_prompt_baseline_file_from_inline_layer_has_no_anchor
     过滤: test_prompt_baseline_file_rejects_absolute_path
     过滤: test_prompt_baseline_file_rejects_parent_escape
   层级: 单元
-  假设 项目配置声明相对路径 `prompts/base.md`；声明绝对路径；声明 `../outside.md`
+  假设 项目配置声明相对路径 `prompts/base.md`；全局配置声明 `my-baseline.md` 且当前仓库有同名文件；内联表声明相对路径；声明绝对路径；声明 `../outside.md`
   当 解析 baseline_file
   那么 以下各条同时成立：
-    - 相对路径：解析成配置目录下的 prompts/base.md，与进程 cwd 无关
-    - 绝对路径：分类错误点名该路径（基线的来源不该由仓库决定指向树外）
-    - 跳出项目目录：分类错误点名该路径
+    - 项目内的相对路径：解析成该项目配置目录下的 prompts/base.md，与进程 cwd 无关
+    - 全局声明的相对路径：解析到全局配置目录，仓库里的同名文件不参与（检出无法劫持操作者的基线）
+    - 内联表声明的相对路径：分类错误说明没有锚点，不借用别层目录
+    - 绝对路径：分类错误点名该路径
+    - 跳出配置目录：分类错误点名该路径

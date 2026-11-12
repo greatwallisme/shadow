@@ -27,6 +27,13 @@ MUST NOT 静默忽略基线。
 [REQ-SHADOW-056-CLI] 四个会话入口 MUST 通过同一处解析并冻结基线；基线的修复告警在交互面
 MUST 进入 TUI 时间线（alternate screen 里 stderr 不可见）。
 
+[REQ-SHADOW-056-CLI] 非会话子命令收到基线旗标 MUST 是用法错误（退出码 2）并点名该旗标；
+MUST NOT 静默忽略——旗标排在子命令之前时 clap 把它收进顶层会话记录，只有分派拒绝面能报出它。
+
+[REQ-SHADOW-056-CLI] 基线文件读取 MUST 有界且只接受普通文件：字符设备与 FIFO 的
+`metadata().len()` 为 0，stat-then-read 的形状对它们不设界（FIFO 会挂住、`/dev/zero` 会涨到
+分配失败）；读取本身 MUST 按上限截断，超限即报错而不是静默截成半份基线。
+
 [REQ-SHADOW-056-CLI] `shadow config --init-prompt [PATH]` MUST 写出与模板资产逐字节相同的
 文件，且 MUST NOT 覆盖已存在的文件。
 
@@ -36,6 +43,16 @@ Scenario: 两个旗标互斥
   Given 一次同时给出 --system-prompt 与 --system-prompt-file 的启动
   When 解析
   Then 用法错误退出码 2，报错点名两个旗标
+
+Scenario: 非会话子命令拒绝基线旗标
+  Given 基线旗标写在 config / doctor / stats / gc / audit / mcp / vault / daemon 之前
+  When 分派
+  Then 用法错误退出码 2 并点名该旗标，会话模式仍然接受
+
+Scenario: 基线文件读取有界
+  Given 基线文件指向字符设备、FIFO 或超过上限的普通文件
+  When 读取
+  Then 非普通文件被拒，超限报错，读取按上限截断
 
 Scenario: Minimal 与自定义基线互斥
   Given --minimal 与自定义基线同时给出

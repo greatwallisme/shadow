@@ -3339,6 +3339,22 @@ IDE pill 是渲染期的虚拟前缀，但「虚拟」这件事必须由 CLI 侧
   当 装配
   那么 四个入口的首个请求 system 字段都以该自定义基线开头（任一入口漏接即为该模式未生效）
 
+场景: 非会话子命令拒绝基线旗标
+  测试:
+    过滤: test_baseline_flags_refused_on_non_session_modes
+  层级: 集成
+  假设 `--system-prompt` / `--system-prompt-file` 写在非会话子命令（config / doctor / stats / gc / audit / mcp / vault / daemon）之前
+  当 分派
+  那么 用法错误退出码 2 并点名该旗标（无声忽略会让操作者以为旗标生效了）；会话模式仍然接受它们
+
+场景: 基线文件读取有界且只接受普通文件
+  测试:
+    过滤: test_system_prompt_file_bound_refuses_non_regular_and_oversized
+  层级: 集成
+  假设 基线文件指向字符设备（`/dev/zero`）、FIFO，或超过 256 KiB 的普通文件
+  当 读取
+  那么 非普通文件被拒并说明原因；超限的普通文件名点自身字节数与上限；读取本身按上限截断，超出即报错——stat 得到的长度不能当作读取界
+
 场景: 交互面告警进时间线
   测试:
     过滤: test_interactive_custom_baseline_warnings_reach_timeline

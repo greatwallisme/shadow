@@ -804,6 +804,12 @@ fn reject_unsupported_flags(
             "--debug" => switches.debug,
             "--minimal" => switches.minimal,
             "--add-dir" => !switches.add_dirs.is_empty(),
+            // REQ-SHADOW-056: a top-level baseline flag before a non-session
+            // subcommand parses on the `session` record, so the dispatch
+            // refusal face is what names it (clap cannot: the flag is not
+            // declared on those subcommands).
+            "--system-prompt" => switches.system_prompt.is_some(),
+            "--system-prompt-file" => switches.system_prompt_file.is_some(),
             _ => false,
         })
         .collect();
@@ -852,6 +858,12 @@ const NO_FLAGS: &[&str] = &[
     "--no-approve",
     "--minimal",
     "--add-dir",
+    // REQ-SHADOW-056: the baseline sources name a session identity, and a
+    // non-session subcommand has no session to run on. Silently ignoring
+    // them would leave `shadow --system-prompt X gc` looking like it honoured
+    // the flag.
+    "--system-prompt",
+    "--system-prompt-file",
 ];
 /// serve additionally refuses --debug (contract 191: no session event
 /// channel on the remote face). `--minimal` is NOT here: a serve instance
@@ -2597,6 +2609,37 @@ default = "medium"
     }
 
     #[test]
+    fn test_system_prompt_file_bound_refuses_non_regular_and_oversized() {
+        // The 256 KiB cap must hold for the BYTES READ. A stat-then-read
+        // shape caps nothing for a device or FIFO (their `metadata().len()`
+        // is 0), and `--system-prompt-file /dev/zero` therefore grew the
+        // buffer until the allocation failed instead of reporting a usage
+        // error. Non-regular sources are refused outright; a regular file
+        // past the cap names its size.
+        let error = crate::run::resolve_custom_baseline(
+            None,
+            Some(std::path::Path::new("/dev/zero")),
+            None,
+        )
+        .expect_err("a character device is not a baseline");
+        assert!(
+            error.contains("not a regular file"),
+            "the error explains the refusal: {error}"
+        );
+
+        let (dir, _guard) = temp_flag_dir();
+        let big = dir.join("big.md");
+        // 300 KiB of ASCII: past the 256 KiB cap.
+        std::fs::write(&big, "a".repeat(300 * 1024)).expect("writes oversized baseline");
+        let error = crate::run::resolve_custom_baseline(None, Some(&big), None)
+            .expect_err("oversized baseline rejected");
+        assert!(
+            error.contains("must stay under"),
+            "the error names the cap: {error}"
+        );
+    }
+
+    #[test]
     fn test_system_prompt_precedence_flag_over_config() {
         // The flag wins over `[prompt]`; the two texts are never mixed.
         let (dir, _guard) = temp_flag_dir();
@@ -2765,6 +2808,54 @@ default = "medium"
             )
             .is_none(),
             "no minimal flag, no refusal"
+        );
+    }
+
+    #[test]
+    fn test_baseline_flags_refused_on_non_session_modes() {
+        // REQ-SHADOW-056: a baseline names a session identity, and these
+        // subcommands run no session. A top-level placement parses on the
+        // `session` record (the flag is not declared on the subcommand), so
+        // the dispatch refusal face is the only thing that can name it —
+        // without this arm `shadow --system-prompt X gc` silently ignored
+        // the flag while looking like it had been honoured.
+        let with_inline = GlobalSwitches {
+            resume_present: false,
+            continue_present: false,
+            no_approve: false,
+            debug: false,
+            minimal: false,
+            add_dirs: Vec::new(),
+            system_prompt: Some("# operator".to_owned()),
+            system_prompt_file: None,
+        };
+        let with_file = GlobalSwitches {
+            system_prompt: None,
+            system_prompt_file: Some(std::path::PathBuf::from("base.md")),
+            resume_present: false,
+            continue_present: false,
+            no_approve: false,
+            debug: false,
+            minimal: false,
+            add_dirs: Vec::new(),
+        };
+        for mode in [
+            "config", "doctor", "stats", "gc", "audit", "mcp", "vault", "daemon",
+        ] {
+            assert!(
+                reject_unsupported_flags(&with_inline, mode, NO_FLAGS).is_some(),
+                "{mode} refuses --system-prompt"
+            );
+            assert!(
+                reject_unsupported_flags(&with_file, mode, NO_FLAGS).is_some(),
+                "{mode} refuses --system-prompt-file"
+            );
+        }
+        // A session mode still accepts them (its own flattened set declares
+        // the flags, so the top-level refusal list must stay out of its way).
+        assert!(
+            reject_unsupported_flags(&with_inline, "serve", NO_FLAGS_DEBUG).is_none(),
+            "serve honours the baseline flags"
         );
     }
 

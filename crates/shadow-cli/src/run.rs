@@ -1,5 +1,6 @@
 //! One-shot headless mode (contract 009): `shadow run "<prompt>" [--json]`.
 
+use std::io::Read as _;
 use std::process::ExitCode;
 use std::str::FromStr as _;
 use std::sync::Arc;
@@ -3512,11 +3513,27 @@ pub(crate) fn resolve_custom_baseline(
 /// multi-megabyte baseline would be re-sent on every request. 256 KiB is far
 /// above any human-written baseline and far below anything that could wedge a
 /// request.
+///
+/// The bound must hold for the BYTES READ, not just for the length the
+/// metadata advertised: `metadata().len()` is `0` for a FIFO and for
+/// `/dev/zero`, so a stat-then-read shape leaves both unbounded (a FIFO
+/// blocks until a writer closes, `/dev/zero` grows until the allocation
+/// fails). The file type is therefore restricted to a regular file, and the
+/// read itself is clamped by [`std::io::Read::take`] so an in-place growth
+/// past the cap is refused instead of absorbed.
 fn read_baseline_file(path: &std::path::Path) -> Result<String, String> {
     /// The largest baseline the harness accepts.
     const MAX_BASELINE_BYTES: u64 = 256 * 1024;
     let metadata = std::fs::metadata(path)
         .map_err(|error| format!("cannot read {}: {error}", path.display()))?;
+    // A non-regular source (FIFO, character device, directory) has no
+    // meaningful length and can stream forever — the cap could never fire.
+    if !metadata.file_type().is_file() {
+        return Err(format!(
+            "{} is not a regular file; a baseline prompt must be a regular file",
+            path.display()
+        ));
+    }
     if metadata.len() > MAX_BASELINE_BYTES {
         return Err(format!(
             "{} is {} bytes; a baseline prompt must stay under {} bytes",
@@ -3525,7 +3542,22 @@ fn read_baseline_file(path: &std::path::Path) -> Result<String, String> {
             MAX_BASELINE_BYTES
         ));
     }
-    std::fs::read_to_string(path)
+    let file = std::fs::File::open(path)
+        .map_err(|error| format!("cannot read {}: {error}", path.display()))?;
+    // Read at most one byte past the cap so an over-long stream is DETECTED
+    // rather than silently truncated into a partial baseline.
+    let mut bytes = Vec::with_capacity(MAX_BASELINE_BYTES as usize + 1);
+    file.take(MAX_BASELINE_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|error| format!("cannot read {}: {error}", path.display()))?;
+    if bytes.len() as u64 > MAX_BASELINE_BYTES {
+        return Err(format!(
+            "{} grew past {} bytes while being read; a baseline prompt must stay under that cap",
+            path.display(),
+            MAX_BASELINE_BYTES
+        ));
+    }
+    String::from_utf8(bytes)
         .map_err(|error| format!("cannot read {} as UTF-8: {error}", path.display()))
 }
 
