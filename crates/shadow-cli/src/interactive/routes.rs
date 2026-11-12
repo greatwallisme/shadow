@@ -1408,7 +1408,11 @@ pub(super) fn on_ide_with_locks(
         // operator who turned the integration off must be able to say so again
         // (idempotent), and the resume arm below would otherwise treat a bare
         // `/ide` as "never connected" and re-spawn it.
-        Some("disconnect") => {
+        //
+        // `off` is the everyday spelling; `disconnect` stays as the explicit
+        // one. Both are the SAME semantics, so two separate arms would only
+        // create a second place to forget a `clear_all`.
+        Some("off" | "disconnect") => {
             if let Some(client) = ide_client.take() {
                 client.disconnect();
             }
@@ -1419,14 +1423,26 @@ pub(super) fn on_ide_with_locks(
         // Re-enable after an explicit disconnect: drop the stale handle (its
         // cancel channel is already flipped, so a pump spawned on it would exit
         // immediately) and fall through to the connect arm with the current
-        // locks. This is what makes `/ide disconnect` then `/ide` a real
-        // reconnect instead of a one-way door.
+        // locks. This is what makes `/ide off` then `/ide` a real reconnect
+        // instead of a one-way door.
         Some("on" | "enable" | "connect") => {
             if let Some(client) = ide_client.take() {
                 client.disconnect();
             }
         }
-        _ => {}
+        // Anything else is a usage error. The pre-fix code fell through to the
+        // connect/status arm, so an `off` typo (`of`) silently did the OPPOSITE
+        // of what it looked like: a bare `/ide` reconnects a channel the
+        // operator believes they just closed. Refusing by name is the only
+        // safe reading of an unrecognised token.
+        Some(unknown) => {
+            model.info_notice(format!(
+                "IDE integration: unknown argument `{unknown}`. \
+                 Usage: /ide | /ide off | /ide on"
+            ));
+            return RouteOutcome::Handled;
+        }
+        None => {}
     }
 
     if locks.is_empty() {
@@ -1450,12 +1466,24 @@ pub(super) fn on_ide_with_locks(
                  Open a file in the VSCode window to start sending its path."
                     .to_owned(),
             );
-        } else {
-            let fragment = ide_cache
-                .status_bar_fragment()
-                .unwrap_or_else(|| "connected".to_owned());
+        } else if let Some(fragment) = ide_cache.status_bar_fragment() {
             let _ = &client;
             model.info_notice(format!("IDE integration: {fragment}"));
+        } else if ide_cache.foreign_scope_selection().is_some() {
+            // REQ-SHADOW-049-SCOPE + REQ-SHADOW-049-IDE-CMD: the windows are
+            // reporting, but everything they report belongs to another
+            // project. Saying "connected" alone left the operator to guess why
+            // the pill never appears; naming the reason is the actionable
+            // statement (and the foreign file itself stays unprinted).
+            model.info_notice(
+                "IDE integration: connected, but the current selection belongs to \
+                 another project.\n\
+                 Open a file under this session's working directory, or /add-dir \
+                 that project's directory."
+                    .to_owned(),
+            );
+        } else {
+            model.info_notice("IDE integration: connected.".to_owned());
         }
     } else {
         // Not connected: connect from the same locks the caller scanned, so a

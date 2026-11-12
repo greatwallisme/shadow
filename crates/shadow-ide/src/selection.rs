@@ -1,17 +1,26 @@
-//! Selection cache (REQ-SHADOW-049-CACHE, REQ-SHADOW-049-DISCOVER).
+//! Selection cache (REQ-SHADOW-049-CACHE, REQ-SHADOW-049-DISCOVER,
+//! REQ-SHADOW-049-SCOPE).
 //!
 //! One cache, MANY connections. Every VSCode window owns its own lock file and
 //! its own pump task, so the cache is keyed by the connection's port: a window
 //! closing may only retire ITS entry, never the selection another live window
-//! is still producing. The readers (status bar, prompt injection, `/ide`) see
-//! one aggregated snapshot — the most recently written live entry — because the
+//! is still producing. The readers (pill, prompt injection, `/ide`) see one
+//! aggregated snapshot — the most recently written live entry — because the
 //! contract's "any one of the locks being live means the IDE is connected"
 //! applies to the data exactly as it applies to the connection.
+//!
+//! The cache also owns SELECTION OWNERSHIP (REQ-SHADOW-049-SCOPE): a snapshot
+//! whose file sits outside the session's working directories belongs to
+//! another project and is answered `None` from every read. Filtering lives
+//! here rather than in the readers so the pill, the injection choke point and
+//! `/ide` cannot disagree about which selection is current — and so `consume`
+//! can only ever consume what the injection path was allowed to use.
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, RwLock};
 
 use crate::protocol::SelectionChangedParams;
+use crate::scope::WorkspaceScope;
 
 /// The map a connection writes its latest selection into, keyed by port.
 ///
@@ -33,10 +42,19 @@ impl WriteClock {
 }
 
 /// A thread-safe, per-connection-keyed snapshot set.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct CachedSelection {
     inner: Arc<RwLock<Slots>>,
     clock: Arc<WriteClock>,
+    /// WHICH selections this cache may hand out (REQ-SHADOW-049-SCOPE).
+    ///
+    /// `~/.shadow/ide/` is machine-wide, so a connected window may well be
+    /// another project's. The scope answers "is this file inside the session's
+    /// working directories", and every read path applies it. `None` means the
+    /// cache was built without a session ([`Self::new`], the hermetic/test
+    /// shape) and hands out whatever it holds — production always builds
+    /// through [`Self::scoped`], and a structural guard test pins that.
+    scope: Option<WorkspaceScope>,
     /// A monotonic version bumped on every write, plus a `Notify` that wakes
     /// the TUI's idle select. Without a wake source the idle loop parks on the
     /// keyboard for up to an hour, so a selection arriving (or a connection
@@ -66,11 +84,67 @@ pub struct CachedSelection {
     dismissed: Arc<RwLock<BTreeMap<u16, u64>>>,
 }
 
+impl Default for CachedSelection {
+    /// An UNSCOPED cache — see [`Self::new`].
+    fn default() -> Self {
+        Self {
+            inner: Arc::default(),
+            clock: Arc::default(),
+            scope: None,
+            version: Arc::default(),
+            notify: Arc::default(),
+            dismissed: Arc::default(),
+        }
+    }
+}
+
 impl CachedSelection {
-    /// Create an empty cache.
+    /// Create an empty cache with NO ownership rule.
+    ///
+    /// The test/embedding shape: everything it holds is handed back. Production
+    /// sessions use [`Self::scoped`] — without a scope the machine-wide lock
+    /// directory would leak another project's selection into this session
+    /// (REQ-SHADOW-049-SCOPE).
     #[must_use]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Create an empty cache that only hands out selections owned by the
+    /// session's working directories.
+    #[must_use]
+    pub fn scoped(scope: WorkspaceScope) -> Self {
+        Self {
+            scope: Some(scope),
+            ..Self::default()
+        }
+    }
+
+    /// True when `params` may be shown/injected by THIS session
+    /// (REQ-SHADOW-049-SCOPE).
+    ///
+    /// Evaluated at every read, never at write time: `/cd` and `/add-dir`
+    /// change the answer without any new editor event, and the rule is
+    /// "the selection belongs when its file is inside the working set NOW".
+    fn owns(&self, params: &SelectionChangedParams) -> bool {
+        match &self.scope {
+            Some(scope) => scope.contains(std::path::Path::new(&params.file_path)),
+            None => true,
+        }
+    }
+
+    /// True when an editor window reporting `workspace_folders` should be
+    /// CONNECTED at all (REQ-SHADOW-049-SCOPE, the pre-filter half).
+    ///
+    /// A window with none of this session's directories open can only produce
+    /// selections the read paths would refuse, so the pump would be pure
+    /// overhead. An unscoped cache (tests, embedders) accepts everything.
+    #[must_use]
+    pub fn accepts_window(&self, workspace_folders: &[String]) -> bool {
+        match &self.scope {
+            Some(scope) => scope.overlaps(workspace_folders),
+            None => true,
+        }
     }
 
     /// Bump the version and wake any idle waiter.
@@ -193,11 +267,35 @@ impl CachedSelection {
     /// The aggregated snapshot WITHOUT the dismissal filter — what a
     /// diagnostic face may show (`/ide` names the window even while its pill
     /// is suppressed).
+    ///
+    /// Ownership still applies (REQ-SHADOW-049-SCOPE): a dismissed selection
+    /// is still THIS session's, while another project's file is never the
+    /// answer this session should echo.
     #[must_use]
     pub fn peek_with_key(&self) -> Option<(u16, SelectionChangedParams)> {
         shadow_protocol::lock::read(&self.inner)
             .iter()
             .filter(|(_key, (_order, params))| !params.is_no_editor())
+            .filter(|(_key, (_order, params))| self.owns(params))
+            .max_by_key(|(_key, (order, _params))| *order)
+            .map(|(key, (_order, params))| (*key, params.clone()))
+    }
+
+    /// The newest snapshot this session does NOT own (REQ-SHADOW-049-SCOPE),
+    /// ignoring the dismissal filter.
+    ///
+    /// The diagnostic face for `/ide`: when the only thing a window is
+    /// reporting belongs to another project, saying "connected" and nothing
+    /// else leaves the operator to guess why the pill never appears. Naming
+    /// the REASON is the actionable statement; the file itself stays hidden
+    /// (it is not this session's content).
+    #[must_use]
+    pub fn foreign_scope_selection(&self) -> Option<(u16, SelectionChangedParams)> {
+        self.scope.as_ref()?;
+        shadow_protocol::lock::read(&self.inner)
+            .iter()
+            .filter(|(_key, (_order, params))| !params.is_no_editor())
+            .filter(|(_key, (_order, params))| !self.owns(params))
             .max_by_key(|(_key, (order, _params))| *order)
             .map(|(key, (_order, params))| (*key, params.clone()))
     }
@@ -210,7 +308,9 @@ impl CachedSelection {
     /// skipped: it is live, but it holds no file to show or inject. A
     /// connection the operator DISMISSED is skipped too, and only for the
     /// snapshot that was dismissed: the pill is gone, and what the operator
-    /// threw away must not be injected (REQ-SHADOW-049-PILL-DISMISS).
+    /// threw away must not be injected (REQ-SHADOW-049-PILL-DISMISS). A
+    /// snapshot outside the session's working directories is skipped
+    /// unconditionally (REQ-SHADOW-049-SCOPE).
     #[must_use]
     pub fn get_with_key(&self) -> Option<(u16, SelectionChangedParams)> {
         let dismissed = shadow_protocol::lock::read(&self.dismissed);
@@ -218,6 +318,7 @@ impl CachedSelection {
             .iter()
             .filter(|(_key, (_order, params))| !params.is_no_editor())
             .filter(|(key, (order, _params))| dismissed.get(key) != Some(order))
+            .filter(|(_key, (_order, params))| self.owns(params))
             .max_by_key(|(_key, (order, _params))| *order)
             .map(|(key, (_order, params))| (*key, params.clone()))
     }
@@ -268,12 +369,18 @@ impl CachedSelection {
     /// Render the status fragment, e.g. `main.rs:10-15` (no prefix — the
     /// caller owns the label).
     ///
-    /// Reads the UNFILTERED aggregate on purpose: this is the `/ide` face,
-    /// and "the window you are looking at is reporting lines 10-15" stays
-    /// true even while the operator has dismissed that selection's pill. The
-    /// pill and the injection path read [`Self::get`], which honours the
-    /// dismissal (REQ-SHADOW-049-PILL-DISMISS).
-    /// Returns `None` when no connection holds a cached value.
+    /// Reads the DISMISSAL-unfiltered aggregate on purpose: this is the
+    /// `/ide` face, and "the window you are looking at is reporting lines
+    /// 10-15" stays true even while the operator has dismissed that
+    /// selection's pill. The pill and the injection path read [`Self::get`],
+    /// which honours the dismissal (REQ-SHADOW-049-PILL-DISMISS).
+    ///
+    /// OWNERSHIP is different and is NOT relaxed here (REQ-SHADOW-049-SCOPE):
+    /// echoing another project's file as "the current selection" is exactly
+    /// the confusion the scope rule exists to remove. [`Self::foreign_scope_selection`]
+    /// is the diagnostic face for that case.
+    /// Returns `None` when no connection holds a cached value this session
+    /// owns.
     #[must_use]
     pub fn status_bar_fragment(&self) -> Option<String> {
         self.peek_with_key().map(|(_key, p)| p.display_summary())
@@ -576,6 +683,124 @@ mod tests {
         let (key, got) = cache.get_with_key().expect("aggregate present");
         assert_eq!(key, 57002, "the last writer wins the tie-break");
         assert_eq!(got.file_path, "/b/lib.rs");
+    }
+
+    /// A cache scoped to `/work/a` (the session's working directory).
+    fn scoped_cache(roots: &[&str]) -> CachedSelection {
+        let roots: Vec<std::path::PathBuf> = roots.iter().map(std::path::PathBuf::from).collect();
+        CachedSelection::scoped(crate::scope::WorkspaceScope::new(move || roots.clone()))
+    }
+
+    // REQ-SHADOW-049-SCOPE: a selection from another project reaches NONE of
+    // the consumption faces. This is the reported defect: two VSCode windows
+    // open, the B window's selection showed up in the A session's input row
+    // and its model context.
+    #[test]
+    fn test_cache_scope_filters_all_read_faces() {
+        let cache = scoped_cache(&["/work/a"]);
+        cache.update(
+            57001,
+            make_params("owned body", "/work/a/src/main.rs", 9, 14, false),
+        );
+        cache.update(
+            57002,
+            make_params("foreign body", "/work/b/src/lib.rs", 1, 2, false),
+        );
+
+        let snapshot = cache.get();
+        assert_eq!(
+            snapshot.as_ref().map(|p| p.file_path.as_str()),
+            Some("/work/a/src/main.rs"),
+            "the aggregate must skip the foreign entry entirely"
+        );
+        // A selection pill states the RANGE (the file name rides the digest),
+        // so the owned range 10-15 (6 lines) is what this face must show —
+        // the foreign entry would have said 2 lines.
+        let pill = pill_label(&snapshot).expect("the owned selection renders a pill");
+        assert!(pill.contains("6 lines"), "{pill}");
+
+        let summary = timeline_summary(&snapshot);
+        assert!(!summary.contains("lib.rs"), "foreign file leaks: {summary}");
+        assert!(!summary.contains("foreign body"), "{summary}");
+
+        let block = render_ide_context(&snapshot);
+        assert!(!block.contains("/work/b"), "foreign path injected: {block}");
+        assert!(!block.contains("foreign body"), "{block}");
+        assert!(block.contains("/work/a/src/main.rs"), "{block}");
+
+        let fragment = cache.status_bar_fragment().expect("/ide face");
+        assert_eq!(fragment, "main.rs:10-15");
+        assert!(
+            !fragment.contains("lib.rs"),
+            "the /ide face echoes the foreign file: {fragment}"
+        );
+    }
+
+    // REQ-SHADOW-049-SCOPE: when the ONLY entry belongs to another project,
+    // there is no context at all — not a fallback to it.
+    #[test]
+    fn test_cache_scope_yields_no_context_without_owned_selection() {
+        let cache = scoped_cache(&["/work/a"]);
+        cache.update(57001, make_params("b", "/work/b/src/lib.rs", 1, 2, false));
+        assert!(cache.get().is_none());
+        assert!(cache.status_bar_fragment().is_none());
+        assert!(render_ide_context(&cache.get()).is_empty());
+        assert!(pill_label(&cache.get()).is_none());
+    }
+
+    // REQ-SHADOW-049-SCOPE: the blocked entry is still REPORTABLE, so `/ide`
+    // can name the reason instead of leaving the operator to guess why a
+    // connected window never produces a pill.
+    #[test]
+    fn test_scope_reports_blocked_selection() {
+        let cache = scoped_cache(&["/work/a"]);
+        cache.update(57001, make_params("b", "/work/b/src/lib.rs", 1, 2, false));
+        let (key, foreign) = cache
+            .foreign_scope_selection()
+            .expect("the refused entry is diagnosable");
+        assert_eq!(key, 57001);
+        assert_eq!(foreign.file_path, "/work/b/src/lib.rs");
+        // Once the session moves there, the same entry becomes owned and the
+        // diagnostic face goes quiet.
+        let cache = scoped_cache(&["/work/b"]);
+        cache.update(57001, make_params("b", "/work/b/src/lib.rs", 1, 2, false));
+        assert!(cache.foreign_scope_selection().is_none());
+        assert!(cache.get().is_some());
+    }
+
+    // REQ-SHADOW-049-SCOPE: ownership is a READ-time predicate. A `/cd` makes
+    // a previously refused snapshot current again with no new editor event.
+    #[test]
+    fn test_cache_scope_reevaluates_after_workspace_change() {
+        let roots = std::sync::Arc::new(std::sync::RwLock::new(vec![std::path::PathBuf::from(
+            "/work/a",
+        )]));
+        let reader = std::sync::Arc::clone(&roots);
+        let cache = CachedSelection::scoped(crate::scope::WorkspaceScope::new(move || {
+            shadow_protocol::lock::read(&reader).clone()
+        }));
+        cache.update(57001, make_params("b", "/work/b/src/lib.rs", 1, 2, false));
+        assert!(
+            cache.get().is_none(),
+            "refused while the session is in /work/a"
+        );
+        *shadow_protocol::lock::write(&roots) = vec![std::path::PathBuf::from("/work/b")];
+        assert_eq!(
+            cache.get().map(|p| p.file_path),
+            Some("/work/b/src/lib.rs".to_owned()),
+            "the SAME cached value is owned again after /cd"
+        );
+    }
+
+    // REQ-SHADOW-049-SCOPE: an unscoped cache (tests, embedders) keeps the old
+    // pass-through behaviour, so the scope is not silently required to use the
+    // cache at all.
+    #[test]
+    fn test_unscoped_cache_hands_out_everything() {
+        let cache = CachedSelection::new();
+        cache.update(57001, make_params("b", "/elsewhere/lib.rs", 1, 2, false));
+        assert!(cache.get().is_some());
+        assert!(cache.accepts_window(&["/anywhere".to_owned()]));
     }
 
     // REQ-SHADOW-049-DISCOVER: only when EVERY connection is gone is there no

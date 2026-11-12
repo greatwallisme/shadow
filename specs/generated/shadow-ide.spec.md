@@ -1,7 +1,7 @@
 spec: capability
 name: "shadow-ide"
 tags: [capability]
-satisfies: [REQ-SHADOW-049-LOCK, REQ-SHADOW-049-DISCOVER, REQ-SHADOW-049-WS, REQ-SHADOW-049-RECONNECT, REQ-SHADOW-049-NOTIFY, REQ-SHADOW-049-CACHE, REQ-SHADOW-049-INJECT, REQ-SHADOW-049-AUTH, REQ-SHADOW-049-LOOPBACK, REQ-SHADOW-049-PILL-SUM]
+satisfies: [REQ-SHADOW-049-LOCK, REQ-SHADOW-049-DISCOVER, REQ-SHADOW-049-WS, REQ-SHADOW-049-RECONNECT, REQ-SHADOW-049-NOTIFY, REQ-SHADOW-049-CACHE, REQ-SHADOW-049-INJECT, REQ-SHADOW-049-AUTH, REQ-SHADOW-049-LOOPBACK, REQ-SHADOW-049-PILL-SUM, REQ-SHADOW-049-SCOPE]
 ---
 
 ## 意图
@@ -28,6 +28,12 @@ satisfies: [REQ-SHADOW-049-LOCK, REQ-SHADOW-049-DISCOVER, REQ-SHADOW-049-WS, REQ
 `~/.shadow/ide/` 是多个编辑器实例共同写的目录，任何一次崩溃残留都不许拖垮 shadow 自己。
 另有一条形状规则：锁文件名就是端口（`<port>.lock`），端口解析不出来就当作不存在。
 
+第四条硬约束是**归属**：`~/.shadow/ide/` 是全机共享的锁目录，与本会话的工作域无关。会话 A 连上
+项目 B 的窗口时，操作者在 B 里选中的代码会出现在 A 的 pill、摘要与模型上下文里，而模型会把它
+当作「当前正在看的代码」——一个来自别的仓库的选区会让模型基于错误的文件作答，操作者看不出异常。
+所以选区必须按**文件路径**落在会话工作域内才被采纳；窗口的 `workspaceFolders` 只用作连接预筛，
+因为一个窗口同时打开两个仓库时它与会话毫无区分力。
+
 ## 边界
 
 ### Allowed Changes
@@ -43,6 +49,9 @@ satisfies: [REQ-SHADOW-049-LOCK, REQ-SHADOW-049-DISCOVER, REQ-SHADOW-049-WS, REQ
 - 禁让连接 URL 或绑定地址出现 `0.0.0.0` 或任何非 loopback 地址——编辑器状态不得越过本机边界
 - 禁接受形状异常的 `authToken`（必须恰为 32 个小写十六进制字符）；禁在缺少该头时建立连接
 - 禁让连接断开后保留缓存选区——陈旧选区会被当作当前上下文注入
+- 禁让 `filePath` 落在会话工作域之外的选区进入 pill、摘要或注入块——那是别的项目的内容
+- 禁把窗口的 `workspaceFolders` 当成归属判据（它只在连接侧做预筛）——一窗开两仓库时毫无区分力
+- 禁在收到通知时一次性丢弃域外选区——工作域随 `/cd`、`/add-dir` 变化，判据必须在读点求值
 - 禁让畸形锁文件、缺失目录、死进程锁文件变成启动失败或 panic——必须逐项跳过
 - 禁把非 `<port>.lock` 形式的文件名当成端口来源
 - 禁在本 crate 实现 `/ide` 命令面、状态栏渲染或 prompt 注入时机——那些属 shadow-cli / shadow-tui；本 crate 只产出上下文文本与状态片段
@@ -192,6 +201,106 @@ satisfies: [REQ-SHADOW-049-LOCK, REQ-SHADOW-049-DISCOVER, REQ-SHADOW-049-WS, REQ
   那么 以下各条同时成立：
     - 四个入口都走 `shadow_protocol::lock` 的恢复策略（结构守卫：源码里不得再出现 `expect("cached selection lock")`）
     - 中毒后读写仍返回正确值——一次无关 panic 不得把瞬时故障放大成状态栏每次渲染都 panic
+
+### Rule: ide-scope — 选区归属会话工作域
+
+`~/.shadow/ide/` 是全机共享的，锁目录里没有任何字段说明「这个窗口属于哪个 shadow 会话」。
+归属只能是**推出来的**：选区报告的 `filePath` 是否落在本会话的工作域内。
+
+工作域的定义是 `shadow_core::ToolContext` 的两个活槽——`CwdSlot`（`/cd` 后即变）与
+`AdditionalDirsSlot`（`/add-dir` 追加）——**不是** VSCode 窗口的 `workspaceFolders`。窗口根是
+编辑器的概念；同一个窗口可以同时打开两个仓库，那时窗口根与会话毫无区分力。
+
+判定必须在**读点**求值、必须用词法规范化后的包含关系（`shadow_protocol::pathing::path_within`
+单源：不解析符号链接、不要求文件存在），且必须在工作域变化后重新求值——`/cd` 到另一个仓库后，
+此前被拒的快照要重新参与判定，所以 `update` 不能提前淘汰它。
+
+这条 Rule 对着的失败是静默的：域外选区一旦进入注入块，模型会把它当作「当前正在看的代码」，
+操作者收到的错误答案里没有任何线索指向真正的病因。
+
+场景: 域外文件被拒绝且不进入任何消费面
+  标签: critical
+  测试:
+    过滤: test_scope_rejects_file_outside_workspace
+    过滤: test_scope_rejects_sibling_prefix_collision
+    过滤: test_cache_scope_filters_all_read_faces
+    过滤: test_cache_scope_yields_no_context_without_owned_selection
+  层级: 单元
+  假设 会话工作域是 `/work/a`；缓存收到两条通知，`filePath` 分别是 `/work/a/src/main.rs` 与 `/work/b/src/lib.rs`
+  当 读取聚合快照、pill 标签、时间线摘要、注入块与状态片段
+  那么 全部只反映 `/work/a` 那一条——`/work/b` 的文件名与选中文本一律不出现。前缀碰撞同样被拒：
+    `/work/ab/src/lib.rs` 不在 `/work/a` 之内（裸 `starts_with` 会把它们判成包含）。若域外那条
+    是唯一的通知，则五个消费面全部为空（不回退到它）
+
+场景: 工作域内的文件照常进入
+  标签: critical
+  测试:
+    过滤: test_scope_keeps_file_inside_workspace
+    过滤: test_unscoped_cache_hands_out_everything
+    过滤: test_scope_accepts_the_symlinked_spelling_of_a_root
+  层级: 单元
+  假设 会话工作域是 `/work/a`
+  当 缓存收到 `filePath` 为 `/work/a/src/main.rs` 的选区
+  那么 pill、摘要、注入块与状态片段都使用该选区——域判定不得误伤正常路径。未装域规则的缓存
+    （测试与嵌入面）照旧交出全部，域规则不是使用缓存的前置条件。路径的拼写差异同样不得误伤：
+    shadow 的 cwd 是 `getcwd()` 的物理路径，VSCode 报告的是窗口打开时的拼写，所以词法判定
+    失败后必须再用规范化路径重判一次——项目位于符号链接之后时，否则每一条选区都会被判成域外；
+    该兜底只增加接受，真正的域外路径仍然落在域外
+
+场景: 目录自身算在域内
+  测试:
+    过滤: test_scope_accepts_workspace_root_itself
+  层级: 单元
+  假设 会话工作域是 `/work/a`
+  当 缓存收到的 `filePath` 恰为 `/work/a`
+  那么 它被接受（工作域包含自身，与 `path_within` 的口径一致）
+
+场景: `/cd` 之后重新判定
+  标签: critical
+  测试:
+    过滤: test_scope_reevaluates_after_workspace_change
+    过滤: test_cache_scope_reevaluates_after_workspace_change
+  层级: 单元
+  假设 会话工作域是 `/work/a`，缓存里有一条 `/work/b/src/lib.rs` 的选区，当前被拒绝
+  当 工作域变为 `/work/b`（`/cd`），**不再收到任何新通知**
+  那么 同一份缓存值重新成为当前选区——判据是读点求值而非写入淘汰
+
+场景: `/add-dir` 扩展工作域
+  测试:
+    过滤: test_scope_accepts_added_dir
+  层级: 单元
+  假设 会话 cwd 是 `/work/a`，额外目录集合含 `/work/b`
+  当 缓存收到 `filePath` 为 `/work/b/src/lib.rs` 的选区
+  那么 该选区被接受——`/add-dir` 是会话自己声明的第二个工作目录
+
+场景: 阻塞原因可判读
+  测试:
+    过滤: test_scope_reports_blocked_selection
+  层级: 单元
+  假设 缓存里只有一条域外选区
+  当 查询「是否有被归属规则挡下的选区」
+  那么 返回该选区的来源口且说明被挡——`/ide` 要能说出「已连接，但当前选区属于别的项目」，
+    而不是让操作者面对一条空的「已连接」提示猜原因
+场景: 无交集的窗口不连接
+  标签: critical
+  测试:
+    过滤: test_spawn_skips_lock_from_foreign_workspace
+    过滤: test_scope_prefilter_keeps_own_window_and_drops_foreign
+  层级: 单元
+  假设 会话工作域是 `/work/a`；发现两个锁文件，`workspaceFolders` 分别是 `/work/a` 与 `/work/b`
+  当 走连接入口
+  那么 只为 `/work/a` 那个起泵任务（spawn 数为 1）——连上域外窗口只是把注定被拒的通知搬进来。
+    没有任何 `workspaceFolders` 的窗口（`code some/file.rs`）保留：那不是「别的项目」的证据
+
+场景: 交集判据含根自身
+  测试:
+    过滤: test_spawn_keeps_lock_with_identical_root
+    过滤: test_scope_prefilter_covers_subdirectory_relations
+  层级: 单元
+  假设 会话工作域是 `/work/a`，锁文件的 `workspaceFolders` 恰为 `/work/a`
+  当 走连接入口
+  那么 该窗口被连接——预筛与读点判定用同一条 `path_within` 口径。会话在子目录里启动
+    （`/work/a/sub`）时同理：任一方向包含即算有交集
 
 ### Rule: ide-inject — 上下文渲染与状态片段
 

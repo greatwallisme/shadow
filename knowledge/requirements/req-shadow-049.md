@@ -17,7 +17,7 @@ shadow 在终端运行，对用户正在编辑器里看什么文件、选中哪�
 
 [REQ-SHADOW-049-LOCK] VSCode 扩展 MUST 在激活时生成 128-bit 随机 token（32 字符小写 hex，CSPRNG），写锁文件到 `~/.shadow/ide/<port>.lock`。锁文件 MUST 包含 pid、workspaceFolders、ideName、transport、authToken 五个字段，JSON 格式。锁文件权限 MUST 是 0600，目录 `~/.shadow/ide/` 权限 MUST 是 0700。
 
-[REQ-SHADOW-049-DISCOVER] shadow CLI MUST 在启动时扫描 `~/.shadow/ide/*.lock`，解析出端口和 authToken，跳过 pid 字段对应的进程已不存在的锁文件。多个锁文件 MUST 全部尝试连接，任何一个活跃即视为 IDE 已连接。
+[REQ-SHADOW-049-DISCOVER] shadow CLI MUST 在启动时扫描 `~/.shadow/ide/*.lock`，解析出端口和 authToken，跳过 pid 字段对应的进程已不存在的锁文件。与会话工作域（见 REQ-SHADOW-049-SCOPE）有交集的锁文件 MUST 全部尝试连接，任何一个活跃即视为 IDE 已连接；`workspaceFolders` 与会话工作域无交集的窗口 MUST NOT 被连接——那是别的项目，连上只会送来看不见的上下文。
 
 ### WebSocket 连接与认证
 
@@ -33,11 +33,11 @@ shadow 在终端运行，对用户正在编辑器里看什么文件、选中哪�
 
 ### prompt 上下文注入
 
-[REQ-SHADOW-049-INJECT] 用户提交消息时，若缓存选区非空，shadow MUST 在用户消息前拼接 IDE 上下文块：当前文件绝对路径、选区行范围、选中文本（ fenced code block 包裹）。若只有当前文件无选区，只注入文件路径一行。若既无选区又无当前文件，不注入任何内容。
+[REQ-SHADOW-049-INJECT] 用户提交消息时，若缓存选区非空且其文件落在会话工作域内（REQ-SHADOW-049-SCOPE），shadow MUST 在用户消息前拼接 IDE 上下文块：当前文件绝对路径、选区行范围、选中文本（ fenced code block 包裹）。若只有当前文件无选区，只注入文件路径一行。若既无选区又无当前文件，或选区的文件在会话工作域之外，不注入任何内容。
 
 ### /ide 命令
 
-[REQ-SHADOW-049-IDE-CMD] shadow MUST 提供 `/ide` 斜杠命令，三态行为：（a）无锁文件 → 提示安装扩展，给出 marketplace 或 VSIX 路径；（b）有锁文件但未连接 → 尝试连接，成功则显示当前文件/选区状态，失败则报出原因；（c）已连接 → 显示当前缓存选区信息，用户确认后断开连接。
+[REQ-SHADOW-049-IDE-CMD] shadow MUST 提供 `/ide` 斜杠命令，三态行为：（a）无锁文件 → 提示安装扩展，给出 marketplace 或 VSIX 路径；（b）有锁文件但未连接 → 尝试连接，成功则显示当前文件/选区状态，失败则报出原因；（c）已连接 → 显示当前缓存选区信息，不自动断开。关闭通道用 `/ide off`，重新打开用 `/ide on`；`/ide` 的其余参数 MUST 报用法而不是按裸 `/ide` 处理。已连接但缓存的选区的文件落在会话工作域之外时，`/ide` MUST 明确报出「已连接，但当前选区属于别的项目」，而不是回显那个域外选区。
 
 [REQ-SHADOW-049-STATUS] TUI 页脚 MUST NOT 显示 IDE 标记。IDE 连接状态与当前文件/选区 MUST 由输入栏 pill 承载（见 REQ-SHADOW-049-PILL）；`/ide` 是唯一的状态查询面。
 
@@ -61,3 +61,4 @@ shadow 在终端运行，对用户正在编辑器里看什么文件、选中哪�
 - REQ-SHADOW-049-PILL
 - REQ-SHADOW-049-AUTH
 - REQ-SHADOW-049-LOOPBACK
+- REQ-SHADOW-049-SCOPE

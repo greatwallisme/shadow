@@ -2250,9 +2250,21 @@ async fn event_loop(
     // shared selection cache and client handle. The client starts connected:
     // a session that never types `/ide` must still sense the editor (the
     // contract says the scan happens at startup). The supervisor set keeps
-    // watching for windows opened later; `/ide disconnect` tears it down and
+    // watching for windows opened later; `/ide off` tears it down and
     // `/ide on` brings it back.
-    let ide_cache = shadow_ide::CachedSelection::new();
+    //
+    // REQ-SHADOW-049-SCOPE: `~/.shadow/ide/` is machine-wide, so the cache is
+    // built SCOPED. The roots come from the tool context's LIVE slots — `/cd`
+    // re-points the cwd cell and `/add-dir` appends — because a captured
+    // snapshot would keep judging against the boot directory for the whole
+    // session.
+    let scope_ctx = std::sync::Arc::clone(agent.tool_context());
+    let ide_cache =
+        shadow_ide::CachedSelection::scoped(shadow_ide::WorkspaceScope::new(move || {
+            let mut roots = vec![scope_ctx.cwd().get()];
+            roots.extend(scope_ctx.additional_dirs().get());
+            roots
+        }));
     let ide_client_handle = shadow_ide::IdeClient::new();
     let ide_spawned = shadow_ide::spawn_connections(&ide_client_handle, &ide_cache);
     // `None` when nothing was live at startup, so a later `/ide` message can
@@ -14613,6 +14625,31 @@ mod tests {
         );
     }
 
+    /// REQ-SHADOW-049-SCOPE: the PRODUCTION cache must be scoped.
+    ///
+    /// An unscoped cache hands out every connected window's selection, which
+    /// is precisely the cross-project leak this contract removes. `new()` is
+    /// the hermetic/test shape, so a production `CachedSelection::new()` is a
+    /// silent regression that no behavioural test would catch — the tests
+    /// build their own caches.
+    #[test]
+    fn test_production_ide_cache_is_scoped_structural() {
+        let source = interactive_production();
+        let production = source.split("\n#[cfg(test)]").next().unwrap_or(&source);
+        assert!(
+            production.contains("CachedSelection::scoped("),
+            "the session cache must carry a workspace scope"
+        );
+        assert!(
+            !production.contains("CachedSelection::new()"),
+            "an unscoped production cache leaks another project's selection"
+        );
+        assert!(
+            production.contains("WorkspaceScope::new("),
+            "the scope's roots must come from the live tool context"
+        );
+    }
+
     #[test]
     fn test_resume_switch_repoints_profile_marker() {
         // 205 review F4: the mid-session switch re-points the status-bar
@@ -15425,6 +15462,97 @@ mod tests {
         );
     }
 
+    /// REQ-SHADOW-049-IDE-CMD: `off` is the everyday spelling of the teardown;
+    /// it must do exactly what `disconnect` does. A separate arm that forgot
+    /// to clear the cache would leave a pill on screen after the operator
+    /// turned the integration off.
+    #[tokio::test]
+    async fn test_ide_cmd_off_alias_disconnects() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        write_live_lock(dir.path(), 57061, "a3f1c2d4e5f60718293a4b5c6d7e8f90");
+        let cache = shadow_ide::CachedSelection::new();
+        cache.update(
+            TEST_IDE_PORT,
+            ide_selection_params("x", "/p/a.rs", 0, 1, false),
+        );
+        let mut ide_client = Some(shadow_ide::IdeClient::new());
+        let notices = run_ide_core(Some("off"), Some(dir.path()), &mut ide_client, &cache);
+        assert!(
+            cache.get().is_none(),
+            "`/ide off` clears the cached selection like `disconnect`"
+        );
+        assert!(
+            ide_client.is_none(),
+            "the handle leaves the slot so a later `/ide` can reconnect"
+        );
+        assert!(
+            notices.iter().any(|n| n.contains("disconnected")),
+            "disconnect notice: {notices:?}"
+        );
+    }
+
+    /// REQ-SHADOW-049-IDE-CMD: an unrecognised argument must NOT fall through
+    /// to the bare command. The pre-fix shape made `/ide of` reconnect a
+    /// channel the operator believed they had just closed — the exact
+    /// opposite of the intent, with no feedback.
+    #[tokio::test]
+    async fn test_ide_cmd_unknown_argument_reports_usage() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        write_live_lock(dir.path(), 57071, "a3f1c2d4e5f60718293a4b5c6d7e8f90");
+        let cache = shadow_ide::CachedSelection::new();
+        cache.update(
+            TEST_IDE_PORT,
+            ide_selection_params("x", "/p/a.rs", 0, 1, false),
+        );
+        let mut ide_client = Some(shadow_ide::IdeClient::new());
+        let notices = run_ide_core(Some("of"), Some(dir.path()), &mut ide_client, &cache);
+        assert!(
+            notices.iter().any(|n| n.contains("unknown argument")),
+            "a typo is named, not silently retried: {notices:?}"
+        );
+        assert!(
+            notices.iter().any(|n| n.contains("/ide off")),
+            "the usage names the correct spelling: {notices:?}"
+        );
+        assert!(
+            cache.get().is_some(),
+            "a usage error must not discard the operator's selection"
+        );
+        assert!(ide_client.is_some(), "nor tear down a live connection");
+    }
+
+    /// REQ-SHADOW-049-SCOPE + REQ-SHADOW-049-IDE-CMD: when every reporting
+    /// window belongs to another project, `/ide` names that reason instead of
+    /// echoing the foreign file (or saying a bare "connected", which leaves
+    /// the operator to guess why the pill never appears).
+    #[tokio::test]
+    async fn test_ide_cmd_reports_foreign_scope_selection() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        write_live_lock(dir.path(), 57081, "a3f1c2d4e5f60718293a4b5c6d7e8f90");
+        let cache = shadow_ide::CachedSelection::scoped(workspace_scope(&["/work/a"]));
+        cache.update(
+            TEST_IDE_PORT,
+            ide_selection_params("foreign", "/work/b/src/lib.rs", 1, 2, false),
+        );
+        let mut ide_client = Some(shadow_ide::IdeClient::new());
+        let notices = run_ide_core(None, Some(dir.path()), &mut ide_client, &cache);
+        let joined = notices.join("\n");
+        assert!(
+            joined.contains("belongs to another project"),
+            "the reason is named: {joined}"
+        );
+        assert!(
+            !joined.contains("/work/b"),
+            "the foreign file itself is not echoed: {joined}"
+        );
+    }
+
+    /// A scope over a fixed root set, for the CLI tests.
+    fn workspace_scope(roots: &[&str]) -> shadow_ide::WorkspaceScope {
+        let roots: Vec<std::path::PathBuf> = roots.iter().map(std::path::PathBuf::from).collect();
+        shadow_ide::WorkspaceScope::new(move || roots.clone())
+    }
+
     #[tokio::test]
     async fn test_prompt_injects_selection_context() {
         let cache = shadow_ide::CachedSelection::new();
@@ -15509,6 +15637,53 @@ mod tests {
                 assert_eq!(text, "hello there", "no ide block when cache empty: {text}");
             }
             other => panic!("a prompt drives a turn: {other:?}"),
+        }
+    }
+
+    /// REQ-SHADOW-049-SCOPE: a selection from another project must not enter
+    /// this session's model context. This is the reported defect from the
+    /// MODEL side: the input row is the visible symptom, the injected block is
+    /// the actual damage.
+    #[tokio::test]
+    async fn test_prompt_skips_selection_outside_workspace() {
+        let cache = shadow_ide::CachedSelection::scoped(workspace_scope(&["/work/a"]));
+        cache.update(
+            TEST_IDE_PORT,
+            ide_selection_params("foreign body", "/work/b/src/lib.rs", 1, 2, false),
+        );
+        let outcome = submit_prompt_with_ide_cache("explain", &cache).await;
+        match outcome {
+            super::RouteOutcome::Turn(text) => {
+                assert_eq!(
+                    text, "explain",
+                    "a foreign-project selection adds no context: {text}"
+                );
+            }
+            super::RouteOutcome::TurnWithDisplay { model_text, .. } => {
+                panic!("a foreign selection must not produce a context block: {model_text}");
+            }
+            other => panic!("a prompt drives a turn: {other:?}"),
+        }
+    }
+
+    /// REQ-SHADOW-049-SCOPE: the scope must not misfire on the session's own
+    /// files — the guard against over-filtering everything.
+    #[tokio::test]
+    async fn test_prompt_injects_selection_inside_workspace() {
+        let cache = shadow_ide::CachedSelection::scoped(workspace_scope(&["/work/a"]));
+        cache.update(
+            TEST_IDE_PORT,
+            ide_selection_params("fn main() {}", "/work/a/src/main.rs", 9, 14, false),
+        );
+        let outcome = submit_prompt_with_ide_cache("explain", &cache).await;
+        match outcome {
+            super::RouteOutcome::TurnWithDisplay { model_text, .. } => {
+                assert!(
+                    model_text.contains("current file: /work/a/src/main.rs"),
+                    "the owned selection still injects: {model_text}"
+                );
+            }
+            other => panic!("an owned selection drives a turn with context: {other:?}"),
         }
     }
 

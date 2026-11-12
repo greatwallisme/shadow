@@ -176,6 +176,24 @@ pub fn spawn_from_locks(
     spawn_inner(client, cache, move || discovered.clone(), false)
 }
 
+/// Drops discovered windows that share no working directory with the session
+/// (REQ-SHADOW-049-SCOPE).
+///
+/// Applied on every scan, not just the first: a window can open or close a
+/// folder while the session runs, and a rescan is exactly when that becomes
+/// visible. A window with no folder open at all is kept — that is not evidence
+/// of a foreign project, and the read-time path check still governs what it
+/// may contribute.
+fn owned_locks(
+    cache: &CachedSelection,
+    entries: Vec<crate::lock::DiscoveredLock>,
+) -> Vec<crate::lock::DiscoveredLock> {
+    entries
+        .into_iter()
+        .filter(|entry| cache.accepts_window(&entry.lock.workspace_folders))
+        .collect()
+}
+
 /// The hermetic core of [`spawn_with_discover`]: `rescan` chooses whether the
 /// supervisor keeps watching for later windows. Tests that only exercise the
 /// first scan pass `false` so the task retires and nothing outlives them.
@@ -189,7 +207,7 @@ pub fn spawn_inner<F>(
 where
     F: Fn() -> Vec<crate::lock::DiscoveredLock> + Send + 'static,
 {
-    let first = discover();
+    let first = owned_locks(cache, discover());
     let started = first.len();
     let mut cancel_rx = client.cancel_rx();
     let cache = cache.clone();
@@ -250,12 +268,18 @@ where
                     live.remove(&port);
                 }
             }
-            pending = discover();
+            let discovered = discover();
             // A port whose lock file vanished is genuinely gone; anything
-            // still discovered stays.
+            // still discovered stays. Deliberately the UNFILTERED scan: `live`
+            // tracks running PUMPS, and a window whose folders moved out of
+            // this session still has its pump running. Retiring it here would
+            // drop the ledger entry while the task lives, so a same-port
+            // re-appearance (the folders moved back, or a re-activated window)
+            // would start a SECOND pump on one port.
             let alive: std::collections::BTreeSet<u16> =
-                pending.iter().map(|entry| entry.port).collect();
+                discovered.iter().map(|entry| entry.port).collect();
             live.retain(|port| alive.contains(port));
+            pending = owned_locks(&cache, discovered);
         }
     });
     started
@@ -284,17 +308,28 @@ mod tests {
     }
 
     fn discovered(port: u16) -> crate::lock::DiscoveredLock {
+        discovered_in(port, "/tmp")
+    }
+
+    fn discovered_in(port: u16, folder: &str) -> crate::lock::DiscoveredLock {
         crate::lock::DiscoveredLock {
             path: std::path::PathBuf::from(format!("/tmp/{port}.lock")),
             port,
             lock: LockFile {
                 pid: std::process::id(),
-                workspace_folders: vec!["/tmp".to_owned()],
+                workspace_folders: vec![folder.to_owned()],
                 ide_name: "VS Code".to_owned(),
                 transport: "ws".to_owned(),
                 auth_token: "a3f1c2d4e5f60718293a4b5c6d7e8f90".to_owned(),
             },
         }
+    }
+
+    /// A cache scoped to `/work/a`.
+    fn scoped_cache() -> CachedSelection {
+        CachedSelection::scoped(crate::scope::WorkspaceScope::new(|| {
+            vec![std::path::PathBuf::from("/work/a")]
+        }))
     }
 
     // REQ-SHADOW-049-DISCOVER: the startup entry point really starts a pump
@@ -320,5 +355,43 @@ mod tests {
         let client = IdeClient::new();
         let started = spawn_inner(&client, &cache, Vec::new, false);
         assert_eq!(started, 0, "no IDE installed is a fact, not a failure");
+    }
+
+    // REQ-SHADOW-049-SCOPE: a window whose workspaceFolders share nothing with
+    // the session is not connected at all — the pump would only deliver
+    // selections the read paths refuse.
+    #[tokio::test]
+    async fn test_spawn_skips_lock_from_foreign_workspace() {
+        let cache = scoped_cache();
+        let client = IdeClient::new();
+        let started = spawn_inner(
+            &client,
+            &cache,
+            || {
+                vec![
+                    discovered_in(47011, "/work/a"),
+                    discovered_in(47012, "/work/b"),
+                ]
+            },
+            false,
+        );
+        assert_eq!(started, 1, "only the session's own window is connected");
+        client.disconnect();
+    }
+
+    // REQ-SHADOW-049-SCOPE: the pre-filter uses the same containment rule as
+    // the read path, so an identical root is owned.
+    #[tokio::test]
+    async fn test_spawn_keeps_lock_with_identical_root() {
+        let cache = scoped_cache();
+        let client = IdeClient::new();
+        let started = spawn_inner(
+            &client,
+            &cache,
+            || vec![discovered_in(47021, "/work/a")],
+            false,
+        );
+        assert_eq!(started, 1, "the session's own root is connected");
+        client.disconnect();
     }
 }

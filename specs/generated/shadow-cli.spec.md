@@ -3293,6 +3293,64 @@ IDE pill 是渲染期的虚拟前缀，但「虚拟」这件事必须由 CLI 侧
     挂两条消息）；此后一条新选区重新被下一条提交携带。被 host 接管的命令（`/clear`）不驱动
     回合，因此不消耗选集
 
+<!-- 来源: REQ-SHADOW-049-IDE-CMD / REQ-SHADOW-049-SCOPE 选区归属与关闭入口 -->
+
+### Rule: cli-ide-command — `/ide` 的关闭入口与归属回显
+
+`/ide` 的三种状态回答的是「我现在能做什么」，但关闭通道此前只有 `disconnect` 这一种拼写，而
+`/ide` 的其它任何参数都被当作裸命令处理。两个后果都是静默的：操作者敲 `/ide of` 以为关掉了，
+实际什么都没发生；敲 `/ide off` 以为要重连，实际也没发生。
+
+关闭与重开分成两条具名命令族：`off` / `disconnect` 关闭，`on` / `enable` / `connect` 重开，
+裸 `/ide` 在未连接时重连（REQ-SHADOW-049-RECONNECT）。其余参数一律报用法——把笔误当裸命令
+处理，等于把「关掉的通道」在操作者不知情时重新打开。
+
+归属规则的读点在本 crate 的提交收口（`dispatch_route` 读缓存），所以 `/ide` 的状态回显也必须
+走同一条口径：缓存里只有一条域外选区时，说「已连接，但当前选区属于别的项目」，而不是回显那个
+文件。否则操作者会看到一条与自己项目无关的路径，而 pill 与注入面却什么都没有——两个面对同一份
+缓存给出互相矛盾的答案。
+
+场景: 关闭入口的两个拼写
+  标签: critical
+  测试:
+    过滤: test_ide_cmd_off_alias_disconnects
+    过滤: test_ide_cmd_disconnect_when_connected
+  层级: 集成
+  假设 已连接且有缓存选区
+  当 分别执行 `/ide off` 与 `/ide disconnect`
+  那么 两者都断开连接、清空缓存并给出已断开提示（同一条语义，两种拼写；`off` 是日常用语）
+
+场景: 未知参数报用法且不改状态
+  标签: critical
+  测试:
+    过滤: test_ide_cmd_unknown_argument_reports_usage
+  层级: 集成
+  假设 已连接且有缓存选区
+  当 执行 `/ide of`（`off` 的笔误）
+  那么 报出用法提示，连接保持、缓存保持——把笔误当裸命令会静默重连刚关掉的通道，把笔误当
+    关闭会静默丢掉操作者的选择
+
+场景: 域外选区如实报告而不回显
+  标签: critical
+  测试:
+    过滤: test_ide_cmd_reports_foreign_scope_selection
+  层级: 集成
+  假设 已连接；缓存里只有一条 `filePath` 落在会话工作域之外的选区
+  当 执行裸 `/ide`
+  那么 提示「已连接，但当前选区属于别的项目」，且输出里不出现该域外文件的路径或行范围
+
+场景: 选区归属穿透到提交注入
+  标签: critical
+  测试:
+    过滤: test_prompt_skips_selection_outside_workspace
+    过滤: test_prompt_injects_selection_inside_workspace
+    过滤: test_production_ide_cache_is_scoped_structural
+  层级: 集成
+  假设 缓存里有选区，其 `filePath` 分别（a）落在会话工作域外、（b）落在工作域内
+  当 提交一条普通提示词
+  那么 域外时不带任何 `<ide-context>` 块（另一项目的内容不得进入本会话的模型上下文），
+    域内时照常携带
+
 <!-- 来源: REQ-SHADOW-056 自定义系统基线 prompt -->
 
 ### Rule: cli-prompt-custom-baseline — 启动期自定义基线

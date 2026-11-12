@@ -7,10 +7,15 @@
 //! lock file, and caches the most recent `selection_changed` notification.
 //! When the user submits a prompt the host reads the cached selection and
 //! injects it as context.
+//!
+//! The lock directory is MACHINE-WIDE, so a connected window may be another
+//! project's. [`WorkspaceScope`] carries the session's working directories and
+//! the cache refuses every snapshot outside them (REQ-SHADOW-049-SCOPE).
 
 pub mod client;
 pub mod lock;
 pub mod protocol;
+pub mod scope;
 pub mod selection;
 
 #[cfg(test)]
@@ -25,6 +30,7 @@ pub use lock::{
     scan_lock_directory,
 };
 pub use protocol::{JsonRpcMessage, SelectionChangedParams};
+pub use scope::WorkspaceScope;
 pub use selection::{
     CachedSelection, IDE_TEXT_BUDGET_CHARS, PILL_INNER_CHARS, SelectionSnapshot, pill_label,
     render_ide_context, timeline_summary,
