@@ -4941,8 +4941,8 @@ mod tests {
 
     #[tokio::test]
     async fn test_bash_sources_session_env_files() {
-        let dir = std::env::temp_dir().join("shadow-042-core-harvest");
-        let _ = std::fs::remove_dir_all(&dir);
+        let dir_guard = shadow_testkit::TempDir::new("shadow-042-core-harvest");
+        let dir = dir_guard.path().to_path_buf();
         std::fs::create_dir_all(&dir).expect("harvest root");
         std::fs::write(dir.join("10-first.sh"), "export PROBE_VAR=ok\n").expect("seed");
         let identity = bash_identity(Some("s"), None, Some(dir.clone()));
@@ -4955,7 +4955,6 @@ mod tests {
         .await
         .expect("runs");
         assert!(out.output.contains("ok"), "{}", out.output);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]
@@ -4982,8 +4981,8 @@ mod tests {
 
     #[tokio::test]
     async fn test_bash_zero_source_when_session_env_off() {
-        let dir = std::env::temp_dir().join("shadow-042-core-off");
-        let _ = std::fs::remove_dir_all(&dir);
+        let dir_guard = shadow_testkit::TempDir::new("shadow-042-core-off");
+        let dir = dir_guard.path().to_path_buf();
         std::fs::create_dir_all(&dir).expect("root exists but chain off");
         std::fs::write(dir.join("10-off.sh"), "export PROBE_VAR=leaked\n").expect("seed");
         let identity = bash_identity(None, None, None);
@@ -4996,7 +4995,6 @@ mod tests {
         .await
         .expect("runs");
         assert!(out.output.contains("unset"), "{}", out.output);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]

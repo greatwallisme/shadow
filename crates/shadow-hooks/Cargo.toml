@@ -33,3 +33,6 @@ shadow-vault = { path = "../shadow-vault" }
 [target.'cfg(unix)'.dependencies]
 # Process-group kill for hook timeouts (unix only, contract 079).
 libc = "0.2"
+
+[dev-dependencies]
+shadow-testkit = { path = "../shadow-testkit" }

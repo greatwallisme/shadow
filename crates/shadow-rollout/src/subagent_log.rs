@@ -218,8 +218,8 @@ mod tests {
         // session" invariant is ENFORCED by the format id, not just by field
         // shapes — a header carrying every required field but a foreign
         // format id reads as absent.
-        let dir =
-            std::env::temp_dir().join(format!("shadow-read-log-foreign-{}", std::process::id()));
+        let dir_guard = shadow_testkit::TempDir::new("shadow-read-log-foreign");
+        let dir = dir_guard.path().to_path_buf();
         std::fs::create_dir_all(dir.join("sess").join(SUBAGENTS_DIR)).expect("mkdir");
         let path = log_path(&dir, "sess", "child-1");
         let mut header = SubagentLogHeader::new(
@@ -237,7 +237,6 @@ mod tests {
                 .is_none(),
             "a foreign format id is not a child run log"
         );
-        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

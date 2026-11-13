@@ -379,12 +379,11 @@ mod tests {
         // the temp ROOT itself sits inside a checkout (a sandbox mounting
         // a .git above temp_dir), in which case the value is the host's
         // decision and only collector/probe agreement is asserted.
-        let base = std::env::temp_dir().join("shadow-env-probe-nonrepo");
-        let _ = std::fs::remove_dir_all(&base);
+        let base_guard = shadow_testkit::TempDir::new("shadow-env-probe-nonrepo");
+        let base = base_guard.path().to_path_buf();
         let deep = base.join("a").join("b");
         std::fs::create_dir_all(&deep).expect("temp dir creates");
         let info = EnvironmentInfo::collect(&deep);
-        let _ = std::fs::remove_dir_all(&base);
         if git_repository_root(&std::env::temp_dir()).is_some() {
             assert_eq!(
                 info.is_git_repository,

@@ -26,105 +26,31 @@ use std::process::{Child, ChildStdout, Command, Stdio};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
-/// Arms the kernel's parent-death signal on a spawn so the child dies when
-/// THIS process dies — including a `SIGKILL`, which no `Drop` guard can
-/// observe.
+// The parent-death signal, the liveness probe and the dead-run reaper are the
+// workspace single source (`shadow-testkit`). This file used to spell all
+// three itself, and its `#[cfg(unix)]` gate around `libc::prctl` did not even
+// compile on macOS — libc declares `prctl` only for Linux and Android.
+use shadow_testkit::{pid_alive, reap_stale};
+
+/// A fluent face over the shared parent-death arming.
 ///
-/// Why this is not redundant with [`ChildGuard`]: the group kill needs a
-/// living process to run it. When the test binary itself is killed (SIGPIPE
-/// from a closed pipe, an OOM kill, a harness timeout), `Drop` never runs and
-/// every spawned pty tree survives as a PPID-1 orphan — observed on
-/// 2026-11-02: one interrupted `cargo test --workspace` left 16 `script` +
-/// 16 `shadow` processes parked on hermetic temp dirs.
-///
-/// Arming `script` covers the grandchildren through the terminal: the kernel
-/// kills `script`, its pts master closes, and the session's foreground group
-/// gets `SIGHUP` — the same mechanism `test_pty_hangup_exits_idle_tui` pins.
-///
-/// The `getppid` check after `prctl` closes the fork→prctl race: PDEATHSIG
-/// only fires on FUTURE parent deaths, so a child whose parent already died
-/// in that window would be exactly the orphan this exists to prevent.
+/// The implementation is `shadow_testkit::die_with_parent`; only the builder
+/// shape lives here so the spawn chains read as one expression. The old
+/// local implementation armed `PR_SET_PDEATHSIG` under `#[cfg(unix)]`, which
+/// does not compile on macOS (libc declares `prctl` for Linux/Android only).
 trait DieWithParent {
-    /// Arms `PR_SET_PDEATHSIG(SIGKILL)` for the next [`Command::spawn`].
+    /// Arms the kernel's parent-death signal for the next spawn.
     fn die_with_parent(&mut self) -> &mut Self;
 }
 
 impl DieWithParent for Command {
     fn die_with_parent(&mut self) -> &mut Self {
-        let parent = std::process::id() as libc::pid_t;
-        // SAFETY: `pre_exec` runs in the forked child between fork and exec;
-        // `prctl`, `getppid` and `_exit` are async-signal-safe and the closure
-        // touches no shared state.
-        unsafe {
-            self.pre_exec(move || {
-                if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL as libc::c_ulong) != 0 {
-                    return Err(std::io::Error::last_os_error());
-                }
-                if libc::getppid() != parent {
-                    libc::_exit(1);
-                }
-                Ok(())
-            })
-        };
-        self
+        shadow_testkit::die_with_parent(self)
     }
 }
 
-/// True when `pid` names a live process. Signal 0 performs the kernel's
-/// existence/permission check and delivers nothing; `EPERM` still proves the
-/// process exists (it is just not ours to signal).
-fn pid_alive(pid: libc::pid_t) -> bool {
-    // SAFETY: signal 0 is a no-op probe.
-    let rc = unsafe { libc::kill(pid, 0) };
-    rc == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
-}
-
-/// Removes `family` temp dirs left behind by runs whose owning process is
-/// gone, returning how many were removed.
-///
-/// A `Drop` guard cannot run when this test binary is `SIGKILL`ed (SIGPIPE
-/// from a closed pipe, an OOM kill, a harness timeout) — measured 2026-11-02:
-/// one interrupted workspace run left 16 hermetic roots and 16 pty trees
-/// behind, and every later run added its own. Reaping at CREATION is the one
-/// point that always executes: the next run inherits the debris and clears
-/// it.
-///
-/// Ownership is encoded in the name as `{family}-p<pid>` (`p` keeps the pid
-/// segment from being confused with the numeric sequence suffix). Only that
-/// exact shape under the exact family is considered, and a LIVE pid is never
-/// touched — a concurrent test binary of the same crate owns its own dirs
-/// under its own pid. A pid recycled by an unrelated process therefore only
-/// makes the reaper more conservative.
 fn reap_stale_temp_dirs(family: &str) -> usize {
-    let Ok(entries) = std::fs::read_dir(std::env::temp_dir()) else {
-        return 0;
-    };
-    let marker = format!("{family}-p");
-    let mut removed = 0;
-    for entry in entries.flatten() {
-        let name = entry.file_name();
-        let Some(name) = name.to_str() else {
-            continue;
-        };
-        let Some(rest) = name.strip_prefix(&marker) else {
-            continue;
-        };
-        let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
-        let Ok(pid) = digits.parse::<libc::pid_t>() else {
-            continue;
-        };
-        // A segment boundary keeps `-p12abc` from reading as pid 12.
-        if !matches!(rest[digits.len()..].chars().next(), None | Some('-')) {
-            continue;
-        }
-        if pid_alive(pid) {
-            continue;
-        }
-        if std::fs::remove_dir_all(entry.path()).is_ok() {
-            removed += 1;
-        }
-    }
-    removed
+    reap_stale(family)
 }
 
 /// The hermetic-root family this file creates (one dir per spawn).
@@ -435,11 +361,9 @@ impl Drop for ChildGuard {
     fn drop(&mut self) {
         if let Some(mut child) = self.0.take() {
             let victims = collect_descendants(child.id() as libc::pid_t);
-            //
-            // SAFETY: the pgid names a process group this test created via
-            // `process_group(0)` and has not yet reaped; killing it cannot
-            // hit an unrelated group.
-            unsafe { libc::killpg(child.id() as libc::pid_t, libc::SIGKILL) };
+            // The group kill goes through the single source: `script` was
+            // spawned with `process_group(0)`, so its pid IS the group id.
+            shadow_protocol::process::kill_process_group_tree(child.id());
             for pid in victims {
                 // SAFETY: the pid belonged to our own spawned subtree
                 // moments ago; ESRCH on an already-dead pid is ignored.
@@ -459,11 +383,8 @@ impl Drop for KillOnDrop {
     fn drop(&mut self) {
         if let Some(mut child) = self.0.take() {
             let victims = collect_descendants(child.id() as libc::pid_t);
-            //
-            // SAFETY: kills a group this test created via
-            // `process_group(0)` before reaping it; it cannot name an
-            // unrelated group.
-            unsafe { libc::killpg(child.id() as libc::pid_t, libc::SIGKILL) };
+            // Same single-source group kill as `ChildGuard`.
+            shadow_protocol::process::kill_process_group_tree(child.id());
             for pid in victims {
                 // SAFETY: own spawned subtree; dead pids yield ESRCH which
                 // is ignored.
@@ -558,13 +479,18 @@ fn test_pty_handled_command_never_runs_turn() {
     );
 
     // Neither command ran a turn: no provider round was attempted in this
-    // keyless environment, and the turn counter never left zero.
-    std::thread::sleep(Duration::from_millis(800));
-    let settled = reader.snapshot();
-    assert!(
-        !settled.contains("turn failed"),
-        "a handled command never reaches the provider: {settled:?}"
+    // keyless environment, and the turn counter never left zero. Hold the
+    // window rather than guessing one: a bare sleep-then-assert proves only
+    // that the counter had not moved YET.
+    shadow_testkit::assert_stays_absent(
+        "a handled command never reaches the provider",
+        Duration::from_millis(800),
+        || {
+            let now = reader.snapshot();
+            now.contains("turn failed").then_some(now)
+        },
     );
+    let settled = reader.snapshot();
     assert!(
         settled.contains("turn 0"),
         "the footer counter never moved: {settled:?}"
@@ -886,11 +812,13 @@ fn test_pty_mcp_panel_opens_navigates_and_closes() {
         .write_all(b"x")
         .expect("stray key written");
     child.stdin.as_mut().expect("stdin").flush().expect("flush");
-    std::thread::sleep(Duration::from_millis(400));
-    let swallowed = reader.snapshot();
-    assert!(
-        !swallowed.contains("❯ x"),
-        "the modal swallows ordinary typing: {swallowed:?}"
+    shadow_testkit::assert_stays_absent(
+        "the modal swallows ordinary typing",
+        Duration::from_millis(400),
+        || {
+            let now = reader.snapshot();
+            now.contains("❯ x").then_some(now)
+        },
     );
 
     child
@@ -1418,18 +1346,22 @@ fn test_pty_harness_probe_scoped_to_spawned_tree() {
 #[test]
 fn test_pty_harness_kills_whole_group() {
     // Structural guard (shadow-145 + shadow-166 revision): the harness must
-    // spawn in its own process group, reap via killpg, AND sweep the
-    // setpgrp'd descendants by pid — a same-shape rewrite back to a bare
-    // group kill (which script's setpgrp'd grandchild survives) must fail
-    // here.
+    // spawn in its own process group, reap that group through the single
+    // source, AND sweep the setpgrp'd descendants by pid — a same-shape
+    // rewrite back to a bare group kill (which script's setpgrp'd grandchild
+    // survives) must fail here.
+    //
+    // The group kill goes through `shadow_protocol::process`; spelling
+    // `killpg` here would be a second copy of the very operation that crate
+    // single-sources, which its own guard rejects.
     let source = include_str!("pty_e2e.rs");
     assert!(
         source.contains(".process_group(0)"),
         "spawn must isolate the subtree in its own process group"
     );
     assert!(
-        source.contains("killpg") && source.contains("libc::SIGKILL"),
-        "teardown must SIGKILL the whole process group"
+        source.contains("kill_process_group_tree(child.id())"),
+        "teardown must kill the whole process group through the single source"
     );
     let needle = concat!("collect", "_descendants(child.id()");
     assert_eq!(
@@ -1454,7 +1386,7 @@ fn test_pty_harness_reaps_stale_temp_dirs() {
         .die_with_parent()
         .spawn()
         .expect("probe child spawns");
-    let dead_pid = libc::pid_t::try_from(doomed.id()).expect("pid fits the libc type");
+    let dead_pid = doomed.id();
     let _ = doomed.wait();
     assert!(!pid_alive(dead_pid), "fixture premise: the pid is reaped");
 
@@ -1520,23 +1452,29 @@ fn test_pty_harness_arms_parent_death_signal() {
              orphan whenever this process is SIGKILLed"
         );
     }
-    // The helper itself must arm the REAL signal and close the fork→prctl
-    // race; a source-shaped rewrite that arms nothing would pass the count
-    // above.
+    // The implementation now lives at the workspace single source, so the
+    // shape assertions follow the code there. A source-shaped rewrite that
+    // arms nothing would still pass the call-count above, which is why the
+    // real syscall and the race check are pinned by name.
+    let arming = include_str!("../../shadow-testkit/src/lib.rs");
     let armed = concat!("prctl(libc::", "PR_SET_PDEATHSIG, libc::SIGKILL");
     assert!(
-        sources[0].1.contains(armed),
+        arming.contains(armed),
         "the arming helper must set PR_SET_PDEATHSIG to SIGKILL"
     );
     let race = concat!("libc::", "getppid() != parent");
     assert!(
-        sources[0].1.contains(race),
+        arming.contains(race),
         "a parent that dies between fork and prctl leaves an orphan: check getppid"
     );
     let bail = concat!("libc::", "_exit(1)");
     assert!(
-        sources[0].1.contains(bail),
+        arming.contains(bail),
         "the racily-orphaned child must exit instead of running on"
+    );
+    assert!(
+        arming.contains(r#"cfg(target_os = "linux")"#),
+        "the primitive is Linux-only; a `cfg(unix)` gate does not compile on macOS"
     );
 }
 
@@ -1891,6 +1829,19 @@ mod live_stream_gateway {
         pub product: String,
         pub hits: Arc<std::sync::atomic::AtomicUsize>,
         pub bodies: Arc<std::sync::Mutex<Vec<String>>>,
+        /// When the fixture started keeping the parent turn alive. The boundary
+        /// loop is bounded by a WALL-CLOCK budget, not by a request count: a
+        /// fixed count is a guess about how fast the detached child runs, and
+        /// under load the child needs more boundaries than the guess allows —
+        /// the parent then ends the turn early and the body arrives on the
+        /// next-turn face, failing a test whose subject (mid-turn delivery) is
+        /// actually fine. The budget still terminates a disabled-fix run.
+        ///
+        /// The clock starts at the FIRST parent request, not at gateway
+        /// construction: the gateway is built before `shadow` boots, so anchoring
+        /// it there spends the whole budget on a slow boot and ends the turn
+        /// early under load.
+        pub keepalive_start: Arc<std::sync::Mutex<Option<std::time::Instant>>>,
     }
 
     /// Classifies one served request body by CONTENT (arrival order cannot
@@ -2005,12 +1956,23 @@ mod live_stream_gateway {
         previous.get("role").and_then(serde_json::Value::as_str) == Some("tool")
     }
 
-    /// How many `ls` boundaries the parent will spend before giving up and
-    /// ending the turn. The child finishes in one fast round, so a handful of
-    /// boundaries always suffices; the cap exists so the DISABLED-fix run
-    /// still terminates (the body then arrives on the next-turn face, which
-    /// the test asserts against) instead of looping forever.
-    const DELEGATION_BOUNDARY_CAP: usize = 20;
+    /// How long the parent keeps crossing `ls` boundaries while waiting for the
+    /// detached child, measured on the wall clock. The child finishes in one
+    /// fast round on an idle machine, so this window is a FAILURE budget: a
+    /// disabled-fix run still terminates (the body then arrives on the
+    /// next-turn face, which the test asserts against) instead of looping
+    /// forever. Capping by request COUNT would instead end the turn exactly when
+    /// the child is slow — the load-dependent failure this replaces.
+    pub const DELEGATION_KEEPALIVE: std::time::Duration = std::time::Duration::from_secs(30);
+
+    /// True while the fixture should keep crossing boundaries to hold the turn
+    /// open. The clock starts on the first call (the first parent request) so
+    /// boot time is never charged against the budget.
+    fn keepalive_open(start: &std::sync::Mutex<Option<std::time::Instant>>) -> bool {
+        let mut slot = start.lock().expect("keepalive slot");
+        let began = *slot.get_or_insert_with(std::time::Instant::now);
+        std::time::Instant::now() < began + DELEGATION_KEEPALIVE
+    }
 
     /// The completion-notify fixture (2026-10-29): one parent turn that
     /// dispatches a DETACHED `task`, then keeps crossing tool boundaries
@@ -2086,7 +2048,7 @@ mod live_stream_gateway {
                         })
                         .to_string(),
                     ))
-                } else if !incoming_has_body && parent_step <= DELEGATION_BOUNDARY_CAP {
+                } else if !incoming_has_body && keepalive_open(&state.keepalive_start) {
                     Some(("ls", serde_json::json!({ "path": "." }).to_string()))
                 } else {
                     None
@@ -2136,6 +2098,7 @@ mod live_stream_gateway {
                 product: product.to_owned(),
                 hits: Arc::clone(&hits),
                 bodies: Arc::clone(&bodies),
+                keepalive_start: Arc::new(std::sync::Mutex::new(None)),
             });
         let port = serve_gateway(app).await;
         Gateway { port, hits, bodies }
@@ -2887,12 +2850,16 @@ async fn test_queued_command_line_routes_as_command() {
         screen.contains("esc close"),
         "the status panel opened (command routed, not a prompt): {screen:?}"
     );
-    tokio::time::sleep(Duration::from_millis(500)).await;
-    let bodies = gateway.bodies.lock().expect("bodies");
-    assert!(
-        bodies.iter().all(|body| !body.contains("/status")),
-        "the drained command never reaches the provider ({} requests)",
-        bodies.len()
+    shadow_testkit::assert_stays_absent(
+        "the drained command never reaches the provider",
+        Duration::from_millis(500),
+        || {
+            let bodies = gateway.bodies.lock().expect("bodies");
+            bodies
+                .iter()
+                .any(|body| body.contains("/status"))
+                .then(|| bodies.len())
+        },
     );
     let _ = reader.snapshot();
 }
@@ -2937,12 +2904,16 @@ async fn test_command_drain_keeps_draining_queue() {
         );
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
-    tokio::time::sleep(Duration::from_millis(500)).await;
-    let bodies = gateway.bodies.lock().expect("bodies");
-    assert!(
-        bodies.iter().all(|body| !body.contains("/status")),
-        "the command never reaches the provider ({} requests)",
-        bodies.len()
+    shadow_testkit::assert_stays_absent(
+        "the command never reaches the provider",
+        Duration::from_millis(500),
+        || {
+            let bodies = gateway.bodies.lock().expect("bodies");
+            bodies
+                .iter()
+                .any(|body| body.contains("/status"))
+                .then(|| bodies.len())
+        },
     );
     let _ = reader.snapshot();
 }
@@ -2991,11 +2962,16 @@ async fn test_interrupt_restores_queue_into_prompt() {
         );
         tokio::time::sleep(Duration::from_millis(100)).await;
     };
-    tokio::time::sleep(Duration::from_millis(500)).await;
-    assert_eq!(
-        gateway.hits.load(std::sync::atomic::Ordering::SeqCst),
-        1,
-        "a cancelled turn drains nothing"
+    // "A cancelled turn drains nothing" inverts the usual shape: we are
+    // asserting a hit count that must NOT grow, so hold the window (long enough
+    // for a drain to have landed) instead of sleeping a guess and reading once.
+    shadow_testkit::assert_stays_absent(
+        "a cancelled turn drains nothing",
+        Duration::from_millis(500),
+        || {
+            let hits = gateway.hits.load(std::sync::atomic::Ordering::SeqCst);
+            (hits != 1).then_some(hits)
+        },
     );
     let _ = screen;
     let _ = reader.snapshot();
@@ -3276,19 +3252,22 @@ async fn test_harness_rewake_body_never_enters_prompt_history() {
         "a harness body leaked into prompt history: {history}"
     );
 
-    // And Up recalls the operator's line — never a rewarder block.
-    let before = reader.snapshot();
+    // And Up recalls the operator's line — never a rewarder block. Poll for the
+    // recall instead of sleeping a guessed 500 ms: the redraw is what the
+    // assertion is about, and under load it lands later than any fixed guess
+    // (2026-11-12 workspace run failed exactly here).
     type_line(guard.0.as_mut().expect("child"), "\x1b[A");
-    tokio::time::sleep(Duration::from_millis(500)).await;
-    let after = reader.snapshot();
-    assert!(
-        !after.contains("Contents of"),
-        "Up recalled a harness reminder into the input bar: {after:?}"
+    let recalled = shadow_testkit::wait_until(
+        "Up recalls the operator's line",
+        shadow_testkit::DEFAULT_WAIT,
+        || {
+            let now = reader.snapshot();
+            (now.matches("hello").count() > 1 || now.contains("❯ hello")).then_some(now)
+        },
     );
     assert!(
-        after.len() > before.len()
-            || after.matches("hello").count() > before.matches("hello").count(),
-        "Up recalled the operator's own line"
+        !recalled.contains("Contents of"),
+        "Up recalled a harness reminder into the input bar: {recalled:?}"
     );
     drop(guard);
     let _ = std::fs::remove_dir_all(&base);
@@ -3304,17 +3283,19 @@ async fn test_queued_command_not_injected_mid_turn() {
     wait_for(&reader, "1 queued", Duration::from_secs(5));
     release_steer_a(gateway.port).await;
     wait_hits(&gateway, 2).await;
-    tokio::time::sleep(Duration::from_millis(300)).await;
-    let (command_free, total) = {
-        let bodies = gateway.bodies.lock().expect("bodies");
-        (
-            bodies.iter().all(|body| !body.contains("/status")),
-            bodies.len(),
-        )
-    };
-    assert!(
-        command_free,
-        "the command never reaches the provider ({total} requests)"
+    // The second request has landed; hold a window for a THIRD that would carry
+    // the queued command. A bare sleep-then-read only proves it had not arrived
+    // yet -- exactly the guess that breaks under load.
+    shadow_testkit::assert_stays_absent(
+        "the command never reaches the provider",
+        Duration::from_millis(300),
+        || {
+            let bodies = gateway.bodies.lock().expect("bodies");
+            bodies
+                .iter()
+                .any(|body| body.contains("/status"))
+                .then(|| bodies.len())
+        },
     );
     release_steer_b(gateway.port).await;
     let screen = wait_for(&reader, "esc close", Duration::from_secs(10));
@@ -3355,13 +3336,18 @@ async fn test_interrupt_after_injection_preserves_injected_and_restores_rest() {
         );
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
-    tokio::time::sleep(Duration::from_millis(500)).await;
-    let bodies = gateway.bodies.lock().expect("bodies");
-    assert!(
-        bodies.iter().all(|body| !body.contains("/status")),
-        "the command never injected ({} requests)",
-        bodies.len(),
+    shadow_testkit::assert_stays_absent(
+        "the command never injected",
+        Duration::from_millis(500),
+        || {
+            let bodies = gateway.bodies.lock().expect("bodies");
+            bodies
+                .iter()
+                .any(|body| body.contains("/status"))
+                .then(|| bodies.len())
+        },
     );
+    let bodies = gateway.bodies.lock().expect("bodies");
     assert_eq!(
         bodies
             .iter()
@@ -3469,7 +3455,12 @@ async fn test_mid_turn_delegation_completion_injected_at_tool_boundary() {
     // the bare string raced the delivery and read the bodies too early.
     let needle = format!("report: {product}");
     {
-        let deadline = Instant::now() + Duration::from_secs(15);
+        // The wait must outlast the fixture's keepalive window: the child may
+        // need the whole window to finish under load, and the parent only drains
+        // the body after that. A shorter wait here times out exactly when the
+        // gateway is still legitimately keeping the turn alive.
+        let deadline =
+            Instant::now() + live_stream_gateway::DELEGATION_KEEPALIVE + Duration::from_secs(10);
         loop {
             let seen = gateway.bodies.lock().expect("bodies").iter().any(|body| {
                 live_stream_gateway::classify(body) == live_stream_gateway::Role::Parent
@@ -3689,11 +3680,13 @@ async fn test_mid_turn_blank_enter_ignored() {
     // preview never appears and the turn keeps running.
     let (gateway, mut guard, reader) = parked_turn().await;
     type_line(guard.0.as_mut().expect("child"), "\r");
-    tokio::time::sleep(Duration::from_millis(400)).await;
-    let screen = reader.snapshot();
-    assert!(
-        !screen.contains(" queued"),
-        "a blank Enter queues nothing: {screen:?}"
+    shadow_testkit::assert_stays_absent(
+        "a blank Enter queues nothing",
+        Duration::from_millis(400),
+        || {
+            let now = reader.snapshot();
+            now.contains(" queued").then_some(now)
+        },
     );
     assert_eq!(
         gateway.hits.load(std::sync::atomic::Ordering::SeqCst),
@@ -3722,11 +3715,13 @@ async fn test_mid_turn_typing_does_not_open_completion_menu() {
     // incrementally typed characters never land as one run in the pty
     // byte stream (the diff-renderer constraint).
     type_line(guard.0.as_mut().expect("child"), "\x1b[200~/sta\x1b[201~");
-    tokio::time::sleep(Duration::from_millis(400)).await;
-    let screen = reader.snapshot();
-    assert!(
-        screen.contains("/sta"),
-        "the slash text buffers: {screen:?}"
+    let screen = shadow_testkit::wait_until(
+        "the slash text buffers",
+        shadow_testkit::DEFAULT_WAIT,
+        || {
+            let now = reader.snapshot();
+            now.contains("/sta").then_some(now)
+        },
     );
     assert!(
         !screen.contains("(1/"),
@@ -3736,12 +3731,16 @@ async fn test_mid_turn_typing_does_not_open_completion_menu() {
     let idle_baseline = reader.snapshot().matches("idle").count();
     wait_idle_arrival(&reader, idle_baseline, "the turn");
     // Settle past the idle debounce window (contract 152: 120ms after the
-    // last key) — a regressed dirty flag pops the menu here.
-    tokio::time::sleep(Duration::from_millis(400)).await;
-    let after = reader.snapshot();
-    assert!(
-        !after.contains("(1/"),
-        "the completion menu never opens after the turn either: {after:?}"
+    // last key) — a regressed dirty flag pops the menu here. Holding the window
+    // is what makes the absence meaningful; a bare post-sleep assert only
+    // proves the menu had not popped YET.
+    shadow_testkit::assert_stays_absent(
+        "the completion menu never opens after the turn either",
+        Duration::from_millis(400),
+        || {
+            let now = reader.snapshot();
+            now.contains("(1/").then_some(now)
+        },
     );
     let _ = reader.snapshot();
 }
@@ -3759,11 +3758,13 @@ async fn test_interrupt_without_queue_unchanged() {
     let idle_baseline = reader.snapshot().matches("idle").count();
     type_line(guard.0.as_mut().expect("child"), "\x1b");
     let screen = wait_idle_arrival(&reader, idle_baseline, "the bare interrupt");
-    tokio::time::sleep(Duration::from_millis(300)).await;
-    let after = reader.snapshot();
-    assert!(
-        !after.contains(" queued"),
-        "nothing was queued, nothing restored: {after:?}"
+    shadow_testkit::assert_stays_absent(
+        "nothing was queued, nothing restored",
+        Duration::from_millis(300),
+        || {
+            let now = reader.snapshot();
+            now.contains(" queued").then_some(now)
+        },
     );
     let _ = screen;
     let _ = reader.snapshot();

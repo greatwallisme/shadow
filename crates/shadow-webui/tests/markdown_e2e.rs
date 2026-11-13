@@ -4717,15 +4717,23 @@ fn test_webui_completion_keeps_the_selected_row_in_view() {
         std::time::Duration::from_secs(10),
     ))
     .unwrap_or_else(|error| panic!("the page never connected: {error}"));
+    // Open the menu with a bare `/` and WAIT for it to be populated before
+    // pressing arrows: the rows come from an async catalog fetch, so the old
+    // single-shot script dispatched 11 ArrowDowns into an empty menu and read
+    // `rows: 0` whenever the fetch lost the race (measured 1 in 3 local runs,
+    // 2026-11-13). `wait_for` is the same bounded page poll the rest of this
+    // suite uses — the condition is the row count, not a duration.
+    rt.block_on(browser.wait_for(
+        "(function () {            var f = document.getElementById('message');            f.focus();            f.value = '/';            f.setSelectionRange(1, 1);            f.dispatchEvent(new Event('input', { bubbles: true }));            var rows = document.getElementById('completion');            return rows !== null && rows.querySelectorAll('.completion-row').length >= 8;          })()",
+        std::time::Duration::from_secs(10),
+    ))
+    .unwrap_or_else(|error| panic!("the completion menu never populated: {error}"));
     let probe = page_json(
         &mut browser,
         &rt,
         r"(() => {
             var field = document.getElementById('message');
             field.focus();
-            field.value = '/';
-            field.setSelectionRange(1, 1);
-            field.dispatchEvent(new Event('input', { bubbles: true }));
             for (var i = 0; i < 11; i += 1) {
               field.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowDown', bubbles: true, cancelable: true }));
             }

@@ -1,6 +1,6 @@
 //! Tests for the cross-session memory recall wiring (contract 160).
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -240,37 +240,19 @@ impl Provider for Scripted {
     }
 }
 
-/// A RAII cleanup guard for temp fixture directories: every `temp_base`
-/// directory is removed (best-effort, recursive) when the last guard drops,
-/// so a test run leaves nothing under the system temp dir (the user's
-/// delete-temp-files-immediately rule).
-struct TempGuard(PathBuf);
-
-impl Drop for TempGuard {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
-}
-
-fn temp_base(tag: &str) -> std::path::PathBuf {
-    static COUNTER: AtomicUsize = AtomicUsize::new(0);
-    let unique = COUNTER.fetch_add(1, Ordering::SeqCst);
-    let dir =
-        std::env::temp_dir().join(format!("shadow-mem-{tag}-{}-{unique}", std::process::id()));
-    std::fs::create_dir_all(&dir).expect("temp base");
-    dir
-}
-
 /// A temp base whose directory is removed on drop.
-fn guarded_temp(tag: &str) -> (std::path::PathBuf, TempGuard) {
-    let dir = temp_base(tag);
-    let guard = TempGuard(dir.clone());
-    (dir, guard)
+///
+/// Ownership lives in `shadow_testkit::TempDir` (the workspace single source):
+/// a bare path returned from a constructor made every caller responsible for
+/// its own teardown, which an unwinding assertion skips.
+fn guarded_temp(tag: &str) -> (std::path::PathBuf, shadow_testkit::TempDir) {
+    let guard = shadow_testkit::TempDir::new(&format!("shadow-mem-{tag}"));
+    (guard.path().to_path_buf(), guard)
 }
 
 /// A store rooted in a guarded temp project: the project directory (store
 /// included) is removed when the guard drops.
-fn guarded_store(tag: &str) -> (MemoryStore, TempGuard) {
+fn guarded_store(tag: &str) -> (MemoryStore, shadow_testkit::TempDir) {
     let (base, guard) = guarded_temp(tag);
     let store = MemoryStore::open(&base).expect("store opens");
     (store, guard)
@@ -316,12 +298,17 @@ fn settings(every_n: u64) -> MemorySettings {
 
 /// Assembles the parent loop the recaller forks from.
 ///
-/// The spill directory is guarded: the returned [`TempGuard`] owns it, so every
+/// The spill directory is guarded: the returned [`shadow_testkit::TempDir`] owns it, so every
 /// caller must bind it (`_guard`) or the directory outlives the test run. The
 /// guard is returned last so destructuring keeps it alive for the whole test.
 fn assembled_agent(
     provider: Arc<dyn Provider>,
-) -> (AgentLoop, Arc<ToolRegistry>, Arc<ToolContext>, TempGuard) {
+) -> (
+    AgentLoop,
+    Arc<ToolRegistry>,
+    Arc<ToolContext>,
+    shadow_testkit::TempDir,
+) {
     let registry = Arc::new(crate::builtin::builtin_registry());
     let (spill, guard) = guarded_temp("spill");
     let context = Arc::new(ToolContext::new(spill.clone(), spill));
@@ -333,7 +320,7 @@ fn recaller_over(
     tag: &str,
     every_n: u64,
     script: impl FnOnce(&Path) -> Vec<Vec<ProviderChunk>>,
-) -> (MemoryRecaller, AgentLoop, TempGuard) {
+) -> (MemoryRecaller, AgentLoop, shadow_testkit::TempDir) {
     let (store, guard) = guarded_store(tag);
     let provider = Arc::new(Scripted::new(script(store.dir())));
     let (agent, registry, _context, _guard) =
@@ -970,7 +957,7 @@ fn seeded_activity_session(
     MemoryStore,
     std::path::PathBuf,
     chrono::DateTime<chrono::Utc>,
-    TempGuard,
+    shadow_testkit::TempDir,
 ) {
     let (store, guard) = guarded_store(tag);
     let project_root = store.dir().parent().expect("store sits under the project");
@@ -3750,7 +3737,7 @@ fn dream_arm_over(
     MemoryRecaller,
     AgentLoop,
     Arc<std::sync::Mutex<Vec<Event>>>,
-    TempGuard,
+    shadow_testkit::TempDir,
 ) {
     let (store, guard) = guarded_store(tag);
     let provider = Arc::new(Scripted::new(vec![Scripted::quiet("dream report")]));
@@ -4081,7 +4068,7 @@ fn stalled_dream_arm(
     MemoryRecaller,
     AgentLoop,
     Arc<std::sync::Mutex<Vec<Event>>>,
-    TempGuard,
+    shadow_testkit::TempDir,
 ) {
     let (store, guard) = guarded_store(tag);
     let provider = Arc::new(Stalled);
@@ -5095,7 +5082,10 @@ fn test_dream_prompt_states_the_single_command_shell_rule() {
 // ---------------------------------------------------------------------------
 
 /// Seeds one topic on a recaller whose selector will reply with `reply`.
-fn recaller_with_topic(tag: &str, reply: &str) -> (MemoryRecaller, AgentLoop, TempGuard) {
+fn recaller_with_topic(
+    tag: &str,
+    reply: &str,
+) -> (MemoryRecaller, AgentLoop, shadow_testkit::TempDir) {
     let reply = reply.to_owned();
     let (recaller, agent, guard) = recaller_over(tag, 1, move |_| {
         vec![vec![ProviderChunk::Text { text: reply }, terminal_usage()]]

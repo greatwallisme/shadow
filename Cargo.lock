@@ -3710,6 +3710,7 @@ dependencies = [
  "shadow-sdk",
  "shadow-server",
  "shadow-skills",
+ "shadow-testkit",
  "shadow-tui",
  "shadow-vault",
  "shadow-webui",
@@ -3803,6 +3804,7 @@ dependencies = [
  "shadow-rollout",
  "shadow-sanitize",
  "shadow-ssh",
+ "shadow-testkit",
  "similar",
  "tempfile",
  "thiserror 1.0.69",
@@ -3845,6 +3847,7 @@ dependencies = [
  "serde",
  "serde_json",
  "shadow-protocol",
+ "shadow-testkit",
  "thiserror 1.0.69",
  "tokio",
  "tracing",
@@ -3888,6 +3891,7 @@ dependencies = [
  "serde_json",
  "shadow-debug",
  "shadow-protocol",
+ "shadow-testkit",
  "shadow-vault",
  "thiserror 1.0.69",
  "tokio",
@@ -3979,6 +3983,7 @@ dependencies = [
  "shadow-protocol",
  "shadow-rollout",
  "shadow-sanitize",
+ "shadow-testkit",
  "tempfile",
  "thiserror 1.0.69",
  "tokio",
@@ -3992,6 +3997,7 @@ version = "0.1.0"
 dependencies = [
  "chrono",
  "shadow-frontmatter",
+ "shadow-testkit",
  "thiserror 1.0.69",
 ]
 
@@ -4005,6 +4011,7 @@ dependencies = [
  "rustls",
  "serde",
  "serde_json",
+ "shadow-testkit",
  "thiserror 1.0.69",
  "tokio",
  "uuid",
@@ -4022,6 +4029,7 @@ dependencies = [
  "serde_json",
  "shadow-debug",
  "shadow-protocol",
+ "shadow-testkit",
  "thiserror 1.0.69",
  "tokio",
  "toml",
@@ -4040,6 +4048,7 @@ dependencies = [
  "shadow-contract",
  "shadow-debug",
  "shadow-protocol",
+ "shadow-testkit",
  "thiserror 1.0.69",
  "tokio",
  "uuid",
@@ -4056,6 +4065,7 @@ dependencies = [
  "shadow-core",
  "shadow-debug",
  "shadow-protocol",
+ "shadow-testkit",
  "tempfile",
  "thiserror 1.0.69",
  "tokio",
@@ -4108,6 +4118,7 @@ dependencies = [
  "shadow-provider",
  "shadow-rollout",
  "shadow-sdk",
+ "shadow-testkit",
  "shadow-webui",
  "tempfile",
  "thiserror 1.0.69",
@@ -4125,6 +4136,7 @@ dependencies = [
  "ignore",
  "shadow-frontmatter",
  "shadow-protocol",
+ "shadow-testkit",
  "thiserror 1.0.69",
 ]
 
@@ -4142,6 +4154,14 @@ dependencies = [
  "thiserror 1.0.69",
  "tokio",
  "tracing",
+]
+
+[[package]]
+name = "shadow-testkit"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "shadow-protocol",
 ]
 
 [[package]]
@@ -4194,6 +4214,7 @@ dependencies = [
  "shadow-rollout",
  "shadow-sdk",
  "shadow-server",
+ "shadow-testkit",
  "tempfile",
  "thiserror 1.0.69",
  "tokio",

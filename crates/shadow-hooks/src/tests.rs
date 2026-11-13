@@ -2704,9 +2704,8 @@ async fn test_hook_env_subagent_marker() {
 
 #[tokio::test]
 async fn test_hook_env_file_exported_when_session_env_enabled() {
-    let dir = std::env::temp_dir().join("shadow-042-envfile-test");
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).expect("session env dir created");
+    let dir_guard = shadow_testkit::TempDir::new("shadow-042-envfile-test");
+    let dir = dir_guard.path().to_path_buf();
     let mut registry = HookRegistry::new();
     // Two SessionStart hooks: each gets its OWN file slot (the index pairs
     // the event) — no shared inode race.
@@ -2743,7 +2742,6 @@ async fn test_hook_env_file_exported_when_session_env_enabled() {
         "session_start-hook-1.sh",
         "hook 1 pairs index 1"
     );
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[tokio::test]

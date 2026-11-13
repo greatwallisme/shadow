@@ -328,9 +328,8 @@ mod tests {
 
     #[test]
     fn test_incident_bundle_layout() {
-        let temp =
-            std::env::temp_dir().join(format!("shadow-debug-test-layout-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&temp);
+        let temp_guard = shadow_testkit::TempDir::new("shadow-debug-test-layout");
+        let temp = temp_guard.path().to_path_buf();
         let writer = IncidentWriter::new(temp.clone(), 5);
         let dir = writer
             .write(
@@ -369,7 +368,6 @@ mod tests {
                 .expect("threads read")
                 .contains("hot-worker")
         );
-        let _ = std::fs::remove_dir_all(&temp);
     }
 
     #[test]
@@ -378,9 +376,8 @@ mod tests {
         // incident bundles kept naming the session the process STARTED
         // with, while the work went to the resumed one. Re-pointing the
         // host's session cell moves both on the next tick.
-        let home =
-            std::env::temp_dir().join(format!("shadow-debug-test-follow-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&home);
+        let home_guard = shadow_testkit::TempDir::new("shadow-debug-test-follow");
+        let home = home_guard.path().to_path_buf();
         let config = crate::DiagConfig::new(true, 1000, 50_000, 10, 50, 500, 5, 1, home.clone());
         let session = std::sync::Arc::new(std::sync::RwLock::new(Some("first".to_owned())));
         let runtime = tokio::runtime::Builder::new_current_thread()
@@ -405,7 +402,6 @@ mod tests {
         );
         let meta = std::fs::read_to_string(dir.join("meta.json")).expect("meta reads");
         assert!(meta.contains("\"session_id\": \"resumed\""), "{meta}");
-        let _ = std::fs::remove_dir_all(&home);
     }
 
     #[test]
@@ -413,11 +409,8 @@ mod tests {
         // review_tmp #5: a re-open that fails must not mark the new session
         // bound, or every later tick short-circuits and the samples stay in
         // the old session's file for the rest of the process.
-        let home = std::env::temp_dir().join(format!(
-            "shadow-debug-test-follow-retry-{}",
-            std::process::id()
-        ));
-        let _ = std::fs::remove_dir_all(&home);
+        let home_guard = shadow_testkit::TempDir::new("shadow-debug-test-follow-retry");
+        let home = home_guard.path().to_path_buf();
         let config = crate::DiagConfig::new(true, 1000, 50_000, 10, 50, 500, 5, 1, home.clone());
         let session = std::sync::Arc::new(std::sync::RwLock::new(Some("first".to_owned())));
         let runtime = tokio::runtime::Builder::new_current_thread()
@@ -448,7 +441,6 @@ mod tests {
             );
         });
         assert!(home.join("metrics").join("resumed.jsonl").is_file());
-        let _ = std::fs::remove_dir_all(&home);
     }
 
     #[test]
@@ -458,11 +450,8 @@ mod tests {
         // so `follow_session` short-circuited on `*bound == current` forever
         // and metrics stayed off for the whole process. The binding must
         // describe what is ACTUALLY open.
-        let home = std::env::temp_dir().join(format!(
-            "shadow-debug-test-initial-open-retry-{}",
-            std::process::id()
-        ));
-        let _ = std::fs::remove_dir_all(&home);
+        let home_guard = shadow_testkit::TempDir::new("shadow-debug-test-initial-open-retry");
+        let home = home_guard.path().to_path_buf();
         let blocker = home.join("metrics").join("first.jsonl");
         std::fs::create_dir_all(&blocker).expect("blocker dir");
         let config = crate::DiagConfig::new(true, 1000, 50_000, 10, 50, 500, 5, 1, home.clone());
@@ -489,18 +478,14 @@ mod tests {
             );
         });
         assert!(home.join("metrics").join("first.jsonl").is_file());
-        let _ = std::fs::remove_dir_all(&home);
     }
 
     #[test]
     fn test_repeated_session_switch_failure_is_counted() {
         // The failure counter behind the throttled warn: a switch that keeps
         // failing must be visible as a growing count, not silently retried.
-        let home = std::env::temp_dir().join(format!(
-            "shadow-debug-test-switch-failures-{}",
-            std::process::id()
-        ));
-        let _ = std::fs::remove_dir_all(&home);
+        let home_guard = shadow_testkit::TempDir::new("shadow-debug-test-switch-failures");
+        let home = home_guard.path().to_path_buf();
         let blocker = home.join("metrics").join("resumed.jsonl");
         std::fs::create_dir_all(&blocker).expect("blocker dir");
         let config = crate::DiagConfig::new(true, 1000, 50_000, 10, 50, 500, 5, 1, home.clone());
@@ -530,7 +515,6 @@ mod tests {
                 "the binding still names the session actually being written"
             );
         });
-        let _ = std::fs::remove_dir_all(&home);
     }
 
     #[test]
@@ -543,9 +527,8 @@ mod tests {
         // The full path: a snapshot carrying credential leaves is bound
         // through the diag face, a bundle is written, and meta.json carries
         // the redaction marker — never the secret.
-        let home =
-            std::env::temp_dir().join(format!("shadow-debug-test-redact-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&home);
+        let home_guard = shadow_testkit::TempDir::new("shadow-debug-test-redact");
+        let home = home_guard.path().to_path_buf();
         let config = crate::DiagConfig::new(true, 1000, 50_000, 10, 50, 500, 5, 1, home.clone());
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -589,14 +572,12 @@ mod tests {
             meta.contains("\\\"model\\\":\\\"m\\\""),
             "non-secret leaves survive: {meta}"
         );
-        let _ = std::fs::remove_dir_all(&home);
     }
 
     #[test]
     fn test_incident_keep_cap() {
-        let temp =
-            std::env::temp_dir().join(format!("shadow-debug-test-keep-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&temp);
+        let temp_guard = shadow_testkit::TempDir::new("shadow-debug-test-keep");
+        let temp = temp_guard.path().to_path_buf();
         let writer = IncidentWriter::new(temp.clone(), 3);
         for index in 0..6 {
             std::fs::create_dir_all(temp.join(format!("2026010{index}T000000-manual-1")))
@@ -611,7 +592,6 @@ mod tests {
             .filter(|entry| entry.path().is_dir())
             .count();
         assert_eq!(remaining, 3, "retention keeps the newest 3");
-        let _ = std::fs::remove_dir_all(&temp);
     }
 
     #[test]

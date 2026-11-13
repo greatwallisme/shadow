@@ -87,14 +87,29 @@ mod tests {
     }
 
     /// The single-source property: no other crate may spell the group kill
-    /// itself. The needle is the syscall shape (`kill(-`) rather than a
-    /// function name, so a copy under any name trips it.
+    /// itself, under ANY spelling of the same operation.
+    ///
+    /// The needle set is every spelling this workspace has actually used:
+    /// `libc::kill(-` (the single source), `libc::killpg(` (three call sites
+    /// bypassed the guard before this revision — same operation, different
+    /// name), and `libc::kill(pid, …)` against a negated group id. A guard
+    /// that matched only one spelling certified the others as clean while
+    /// they re-derived the very population this file exists to own.
+    ///
+    /// Test modules are exempt: witnesses must be able to spell the operation
+    /// to prove the guard bites.
     #[test]
     fn test_group_kill_is_single_source() {
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .parent()
             .and_then(std::path::Path::parent)
             .expect("workspace root");
+        let spellings = [
+            "libc::kill(-",
+            "libc::killpg(",
+            "-pgid, libc::SIGKILL",
+            "-(pgid as i32)",
+        ];
         for path in rust_sources_under(&root.join("crates")) {
             let source = std::fs::read_to_string(&path).expect("source readable");
             let non_test = source.split("#[cfg(test)]").next().unwrap_or(&source);
@@ -103,12 +118,33 @@ mod tests {
                 .filter(|line| !line.trim_start().starts_with("//"))
                 .collect::<Vec<_>>()
                 .join("\n");
-            let carries = code.contains("libc::kill(-");
+            for spelling in spellings {
+                assert!(
+                    !code.contains(spelling) || path.ends_with("shadow-protocol/src/process.rs"),
+                    "{} spells the process-group kill itself ({spelling}); call \
+                     shadow_protocol::process::kill_process_group_tree",
+                    path.display()
+                );
+            }
+        }
+    }
+
+    /// A group kill written as `killpg` is the same operation, and it slipped
+    /// past the old single-spelling needle at three call sites. This witness
+    /// pins the needle set itself so narrowing it back is a red test.
+    #[test]
+    fn test_group_kill_needle_set_covers_killpg() {
+        let source = include_str!("process.rs");
+        let guard = source
+            .split("fn test_group_kill_is_single_source")
+            .nth(1)
+            .expect("guard test present");
+        let needle_block = guard.split("];").next().expect("needle array");
+        for spelling in ["libc::kill(-", "libc::killpg("] {
             assert!(
-                !carries || path.ends_with("shadow-protocol/src/process.rs"),
-                "{} spells the process-group kill itself; call \
-                 shadow_protocol::process::kill_process_group_tree",
-                path.display()
+                needle_block.contains(spelling),
+                "the single-source guard must scan for {spelling}: a guard \
+                 that matches one spelling certifies the others as clean"
             );
         }
     }

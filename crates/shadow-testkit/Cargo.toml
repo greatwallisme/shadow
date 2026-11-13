@@ -1,0 +1,27 @@
+[package]
+name = "shadow-testkit"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+readme.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+description = "Single source for test-fixture temp directories and child-process reclamation."
+keywords = ["testing", "harness", "fixtures"]
+categories = ["development-tools", "development-tools::testing"]
+
+[lints]
+workspace = true
+
+[dependencies]
+# Process-group termination is already single-sourced there; re-spelling the
+# group kill here would be the fifth copy the guard forbids.
+shadow-protocol = { path = "../shadow-protocol" }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+# `prctl(PR_SET_PDEATHSIG)` and the signal-0 liveness probe. Both are Linux
+# declarations in libc: the apple/bsd modules carry no `prctl` at all, which is
+# why the parent-death face is Linux-gated rather than unix-gated.
+libc = "0.2"

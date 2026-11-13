@@ -727,6 +727,14 @@ async fn drive_turn_streamed(
 }
 
 /// Reads frames until the turn's `turn_completed` boundary arrives.
+///
+/// Callers that then assert against the SESSION FILE must not read it
+/// immediately: the driver forwards the boundary from its live path and persists
+/// the authoritative batch after that, so an immediate read can see an empty
+/// file. Use [`wait_for_persisted`] for that step — waiting for the stream to end
+/// is not an option, because the connection outlives the turn and only the
+/// client closes it (a `None`-draining read hangs, measured on
+/// `test_ws_user_input_image_full_chain`).
 async fn read_to_turn_completed(
     ws: &mut tokio_tungstenite::WebSocketStream<
         tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
@@ -745,6 +753,39 @@ async fn read_to_turn_completed(
         // Safety bound: a real turn produces bounded frames; a stuck loop
         // means the wiring regressed, so fail loudly instead of hanging.
         assert!(frames.len() < 64, "turn frame bound exceeded (hang guard)");
+    }
+}
+
+/// The failure budget for "the turn's batch reached the session file".
+///
+/// A healthy persist lands microseconds after the boundary is forwarded; this
+/// only bounds how long a genuinely stuck writer is tolerated. It is NOT an
+/// expected duration — the poll returns the moment the batch appears.
+const PERSIST_SETTLE: tokio::time::Duration = tokio::time::Duration::from_secs(10);
+
+/// Waits until the turn's batch has landed in the session file, returning the
+/// loaded events.
+///
+/// The condition is the file's content, not a duration: persistence runs on the
+/// turn task right after the boundary is forwarded, so a fixed sleep is a guess
+/// at how long that hop takes, and under load the guess loses — measured
+/// 2026-11-12 as `serve.rs` failures (`the turn persisted`, `left: 0`). Polling
+/// makes a slow machine wait longer instead of failing a correct turn.
+async fn wait_for_persisted(fixture: &Fixture, what: &str) -> shadow_rollout::LoadedSession {
+    let deadline = tokio::time::Instant::now() + PERSIST_SETTLE;
+    loop {
+        let loaded = fixture
+            .store
+            .load(&fixture.session_id)
+            .expect("session loads");
+        if !loaded.events.is_empty() {
+            return loaded;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "{what}: the session file stayed empty after {PERSIST_SETTLE:?}"
+        );
+        tokio::time::sleep(tokio::time::Duration::from_millis(5)).await;
     }
 }
 
@@ -2683,10 +2724,7 @@ async fn test_audit_write_failure_warns_only() {
     let frames = drive_turn(&mut ws, "audit fails, session must not").await;
     let _ = ws.close(None).await;
 
-    let loaded = fixture
-        .store
-        .load(&fixture.session_id)
-        .expect("session loads");
+    let loaded = wait_for_persisted(&fixture, "the full turn persisted").await;
     assert_eq!(
         loaded.events.len(),
         frames.len(),
@@ -2713,11 +2751,9 @@ async fn test_audit_disabled_zero_files() {
     drive_turn(&mut ws, "no audit please").await;
     let _ = ws.close(None).await;
 
-    // The turn ran and persisted normally.
-    let loaded = fixture
-        .store
-        .load(&fixture.session_id)
-        .expect("session loads");
+    // The turn ran and persisted normally. Wait for the batch: the boundary
+    // frame is forwarded before the persist step runs.
+    let loaded = wait_for_persisted(&fixture, "the turn persisted").await;
     assert!(!loaded.events.is_empty(), "the turn persisted");
     // Zero audit files anywhere under the fixture's temp root (the project
     // root included — the face is disabled, nothing was written).
@@ -4736,6 +4772,22 @@ async fn test_activate_switches_the_driven_session() {
             other => panic!("the turn ends with its boundary: {other:?}"),
         }
     }
+    // Wait for the turn to land in the TARGET file. The boundary frame is
+    // forwarded before the persist step, so reading both counts immediately
+    // measured 0-vs-4 under load: the turn had not been written yet, and the
+    // "switched AWAY" assertion then compared two pre-write counts.
+    let landed = shadow_testkit::wait_until(
+        "the turn landed in the session we switched TO",
+        std::time::Duration::from_secs(10),
+        || {
+            let written = fixture
+                .store
+                .session_event_count(&target)
+                .expect("counts the target");
+            (written > 0).then_some(written)
+        },
+    );
+    assert!(landed > 0, "the turn landed in the session we switched TO");
     let after_original = fixture
         .store
         .session_event_count(&fixture.session_id)
@@ -4743,14 +4795,6 @@ async fn test_activate_switches_the_driven_session() {
     assert_eq!(
         after_original, before,
         "the turn did not land in the session we switched AWAY from"
-    );
-    assert!(
-        fixture
-            .store
-            .session_event_count(&target)
-            .expect("counts the target")
-            > 0,
-        "the turn landed in the session we switched TO"
     );
 }
 

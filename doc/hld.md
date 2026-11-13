@@ -48,6 +48,14 @@
 | `shadow-ssh` | SSH 远程客户端 | 030 |
 | `shadow-audit` | 审计导出 | 031 |
 | `shadow-instructions` | 项目指令文件覆盖层 | 023 |
+| `shadow-frontmatter` | markdown frontmatter 切分单源（agents/skills/instructions/memory/commands 共用） | REQ-SHADOW-012-FM |
+| `shadow-vault` | 口令保护加密凭据库（Argon2id + AES-256-GCM） | REQ-SHADOW-040-VAULT |
+| `shadow-webui` | 内嵌 Web UI 资产（零构建 Vanilla JS，`include_str!` 进 serve 二进制） | REQ-SHADOW-016-WEBUI, REQ-SHADOW-036-WEBUI, REQ-SHADOW-052-WEBUI |
+| `shadow-debug` | 运行时自观测：进程采样/自旋与 loop lag 检测/incident bundle/metrics JSONL/panic hook（原名 shadow-diag） | REQ-SHADOW-DEBUG |
+| `shadow-lsp` | 内置 LSP 客户端（stdio 接线 + 诊断流） | REQ-SHADOW-042-LSP |
+| `shadow-ide` | IDE 集成：感知编辑器当前文件与选区（`~/.shadow/ide/*.lock` + WS；扩展在 `editors/vscode`） | REQ-SHADOW-049-* |
+| `shadow-daemon` | daemon 模式：内网 shadow 经公网 relay 中继给外网浏览器（Noise XX 端到端加密） | REQ-SHADOW-048-* |
+| `shadow-testkit` | 测试夹具资源回收单源：`TempDir` 守卫 / 按属主 pid 的残骸回收 / 父死信号；**只进 `[dev-dependencies]`** | REQ-SHADOW-057-* |
 
 ### 1.3 重叠 crate 的子模块路径（定案）
 

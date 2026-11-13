@@ -39,9 +39,11 @@ agent-spec lifecycle --code . specs/generated/<crate>.spec.md
 - **成本 = 0.365 s × 场景数，与每场景的 selector 数无关**（探针：1 场景 10 选择器 0.41 s，
   10 场景各 1 选择器 3.63 s）。每场景跑一次完整 verify。所以省时间的唯一杠杆是
   **按行为归场景、让一条场景挂它全部的见证测试**，不是砍选择器。
-- **当前场景数（2026-11-08 实测 `^场景: ` 计数）**：core 272、cli 182、tui 103、provider 77、
-  protocol 61、webui 52、rollout 49、server 37；其余更少。按上面的成本式推算 core ≈ 100 s、
-  cli ≈ 67 s。`guard` 全量 31 份约 **9 分钟**（含 lint + 结构性 verify）。
+- **当前场景数（2026-11-12 实测 `^场景: ` 计数，全仓 1261）**：core 283、cli 207、tui 120、
+  provider 81、protocol 63、webui 52、rollout 49、server 38、mcp 37、config 35；其余更少。
+  按上面的成本式推算 core ≈ 103 s、cli ≈ 76 s。`guard` 全量 32 份 = 1261 场景，理论下限
+  ≈ 8 分钟，**实测 22 分钟**（2026-11-12，同期有其他 cargo 在跑）——所以必须 `setsid nohup`
+  后台跑再轮询日志，不能用前台 600 s 超时等它。
 - **必须分批跑**：任何批量循环都要拆到单次调用 10 分钟以内，否则会被工具超时整组杀掉，
   表现为**静默中断**——输出文件为 0 字节、连循环里的 `echo` 都不回显。判据：循环停在
   同一位置且该位置前后耗时之和跨过 600 秒。
@@ -49,7 +51,7 @@ agent-spec lifecycle --code . specs/generated/<crate>.spec.md
 - **`--layers lint,boundary` 不省时间**：耗时在「每个 scenario 都重跑整个测试二进制」，不在哪一层。
 - **`guard` 的变更集是目录级的**：同一份 change set 会套给 `--spec-dir` 下全部合约。所以
   capability 合约**不写路径 glob 允许清单**（见下）；`--change-scope staged` 是 pre-commit
-  口径，`worktree` 是 CI 口径。实测：201 个 staged 变更下 31/31 通过。
+  口径，`worktree` 是 CI 口径。历史实测（31 份合约时）：201 个 staged 变更下 31/31 通过。
 
 ## 代码纪律（异于 Rust 默认）
 
@@ -62,7 +64,7 @@ agent-spec lifecycle --code . specs/generated/<crate>.spec.md
 
 ## 架构不变量（读多个文件才能看出的部分）
 
-- 31 crate 单 workspace（含 shadow-daemon / shadow-ide；另有 editors/vscode TypeScript 扩展），依赖自下而上：`shadow-protocol` 是最底层共享真源
+- 32 crate 单 workspace（含 shadow-daemon / shadow-ide / shadow-testkit；另有 editors/vscode TypeScript 扩展），依赖自下而上：`shadow-protocol` 是最底层共享真源；`shadow-testkit` 只进 `[dev-dependencies]`，不得进入生产依赖图
 - 单源纪律：事件词汇表 / wire schema / 敏感键 redaction / 跨 crate HTTP 在 `shadow-protocol`；frontmatter 切分在 `shadow-frontmatter`；清洗单源 `sanitize_for_model_context`；系统提示单源 `compose_system_prompt`——各面不得旁路自建
 - core 库 crate 不注入 UI；TUI 只渲染不决策；server 只是传输层
 
@@ -78,7 +80,7 @@ agent-spec lifecycle --code . specs/generated/<crate>.spec.md
   用 `["specs", ".agent-spec/archive/specs"]` 双位兜底，所以历史位置仍可读，但不作新落点。
 - **动合约代码前先读其 `边界` 区，「禁止做」是绝对规则**
 - **能力契约的边界不写路径 glob**（`### Allowed Changes` 只写能力范围声明）：`guard` 把同一
-  份变更集套给目录内全部合约，per-crate 的 glob 会让任一单 crate 提交把其余 30 份判
+  份变更集套给目录内全部合约，per-crate 的 glob 会让任一单 crate 提交把其余全部合约判
   `not covered`。对显式 change set 的机械执法属 **task 层**契约。
 - **`### Forbidden` 的每一项必须写成单行**：agent-spec 的解析器只取 `- ` 开头的行，跨行续写
   会被静默丢弃，`agent-spec contract` / `explain` 渲染成半句话。

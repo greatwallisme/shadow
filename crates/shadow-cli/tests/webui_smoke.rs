@@ -78,7 +78,11 @@ fn test_real_serve_binary_serves_a_usable_webui() {
 
     let port = free_port();
     let addr = format!("127.0.0.1:{port}");
-    let mut child = Command::new(env!("CARGO_BIN_EXE_shadow"))
+    let mut command = Command::new(env!("CARGO_BIN_EXE_shadow"));
+    // A SIGKILLed test binary runs no `Drop`, so a plain `ServeChild` would
+    // leave `shadow serve` as a PPID-1 orphan holding the port.
+    shadow_testkit::die_with_parent(&mut command);
+    let mut child = command
         .arg("serve")
         .arg("--addr")
         .arg(&addr)
@@ -180,7 +184,11 @@ fn spawn_serve_capturing_stderr(
     let addr = format!("127.0.0.1:{}", free_port());
     let log_path = root.join("serve.stderr");
     let log = std::fs::File::create(&log_path).expect("stderr log");
-    let mut child = Command::new(env!("CARGO_BIN_EXE_shadow"))
+    let mut command = Command::new(env!("CARGO_BIN_EXE_shadow"));
+    // Same parent-death discipline as the other serve spawn: `Drop` cannot
+    // run when this process is SIGKILLed.
+    shadow_testkit::die_with_parent(&mut command);
+    let mut child = command
         .arg("serve")
         .arg("--addr")
         .arg(&addr)

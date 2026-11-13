@@ -21,43 +21,24 @@ use ratatui::backend::TestBackend;
 use shadow_tui::env::ColorMode;
 use shadow_tui::render::{Model, Palette, Renderer};
 
-/// Arms the kernel's parent-death signal on a spawn so the child dies when
-/// THIS process dies — including a `SIGKILL`, which no `Drop` guard or
-/// `kill_on_drop` flag can observe. Same discipline (and the same
-/// fork→prctl race check) as the pty harness: this file drives the real
+/// A fluent face over the shared parent-death arming.
+///
+/// The child dies when THIS process dies — including by `SIGKILL`, which no
+/// `Drop` guard or `kill_on_drop` flag observes. This file drives the real
 /// binary in TWO modes, and both outlive the test binary if left unarmed.
+///
+/// The implementation is `shadow_testkit::die_with_parent`; only the builder
+/// shape stays here. The old local implementation gated it on `#[cfg(unix)]`
+/// while calling `libc::prctl`, which libc declares for Linux and Android only
+/// — on macOS that arm did not compile.
 trait DieWithParent {
-    /// Arms `PR_SET_PDEATHSIG(SIGKILL)` for the next spawn of this command.
+    /// Arms the kernel's parent-death signal for the next spawn.
     fn die_with_parent(&mut self) -> &mut Self;
 }
 
-#[cfg(not(unix))]
 impl DieWithParent for std::process::Command {
     fn die_with_parent(&mut self) -> &mut Self {
-        self
-    }
-}
-
-#[cfg(unix)]
-impl DieWithParent for std::process::Command {
-    fn die_with_parent(&mut self) -> &mut Self {
-        use std::os::unix::process::CommandExt as _;
-        let parent = std::process::id() as libc::pid_t;
-        // SAFETY: `pre_exec` runs in the forked child between fork and exec;
-        // `prctl`, `getppid` and `_exit` are async-signal-safe and the closure
-        // touches no shared state.
-        unsafe {
-            self.pre_exec(move || {
-                if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL as libc::c_ulong) != 0 {
-                    return Err(std::io::Error::last_os_error());
-                }
-                if libc::getppid() != parent {
-                    libc::_exit(1);
-                }
-                Ok(())
-            })
-        };
-        self
+        shadow_testkit::die_with_parent(self)
     }
 }
 

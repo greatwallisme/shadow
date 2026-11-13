@@ -28,3 +28,6 @@ shadow-audit = { path = "../shadow-audit" }
 
 [lints]
 workspace = true
+
+[dev-dependencies]
+shadow-testkit = { path = "../shadow-testkit" }

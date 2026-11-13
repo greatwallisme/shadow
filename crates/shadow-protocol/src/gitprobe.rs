@@ -57,13 +57,11 @@ mod tests {
     fn test_worktree_pointer_file_counts_as_repo() {
         // A `.git` FILE (worktree/submodule pointer) is recognized the same
         // as a `.git` directory.
-        let dir = std::env::temp_dir().join("shadow-gitprobe-pointer");
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).expect("temp dir creates");
+        let guard = shadow_testkit::TempDir::new("shadow-gitprobe-pointer");
+        let dir = guard.path().to_path_buf();
         std::fs::write(dir.join(".git"), "gitdir: /elsewhere/xy\n").expect("pointer writes");
         let found = git_repository_root(&dir).expect("pointer file marks a repository");
         assert_eq!(found, dir);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -74,13 +72,11 @@ mod tests {
         // would only fail the walk past the sandbox root — so the probe
         // roots at a fresh, never-in-a-repo position by construction: the
         // deepest chain a temp root can offer.
-        let base = std::env::temp_dir().join("shadow-gitprobe-nonrepo");
-        let _ = std::fs::remove_dir_all(&base);
-        std::fs::create_dir_all(&base).expect("temp dir creates");
+        let guard = shadow_testkit::TempDir::new("shadow-gitprobe-nonrepo");
+        let base = guard.path().to_path_buf();
         let deep = base.join("a").join("b").join("c");
         std::fs::create_dir_all(&deep).expect("deep dir creates");
         let found = git_repository_root(&deep);
-        let _ = std::fs::remove_dir_all(&base);
         assert!(
             found.is_none() || found.as_deref() == Some(std::path::Path::new("/")),
             "no .git above the scratch chain (a /-root .git would be a host

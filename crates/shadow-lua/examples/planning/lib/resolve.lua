@@ -116,9 +116,27 @@ end
 -- **只取内容派生信息（slug + 阶段计数），绝不取 mtime**：清单进入注入体并参与
 -- 指纹，一旦带上时间就每回合都变，provider 前缀缓存会被逐回合切断。
 --
+-- 行序同理必须由内容决定，**不能沿用 list_slugs 的 mtime 序**：2026-11-12 实测
+-- 该序会在负载下翻转——两次重写落在同一微秒时两份计划 mtime 相等（按 slug 兜底），
+-- 跨微秒时变成较新的那份在前，于是「只 touch 不改内容」的回合注入字节不同、
+-- 指纹失效、每回合重新注入。排序键固定为 slug 降序：`YYYY-MM-DD-<slug>` 命名下
+-- 它仍是「新在前」的近似，且与 list_slugs 的 mtime 不可取时的兜底同形。
+--
 -- 成本：要读每个计划的 task_plan.md 全文（真实 6 份约 49KB）。计划多到明显拖慢
 -- 每回合注入时只展示最近 MAX_LISTED 份，并在尾部标注被省略的数量。
 local MAX_LISTED = 12
+
+-- 清单专用的 slug 序：字典序降序，与任何时间值无关。
+local function inventory_slugs()
+  local names = {}
+  for _, slug in ipairs(list_slugs()) do
+    names[#names + 1] = slug
+  end
+  table.sort(names, function(left, right)
+    return left > right
+  end)
+  return names
+end
 
 local function plan_counts(dir)
   local text = read_or_nil(dir .. "/task_plan.md")
@@ -148,12 +166,12 @@ local function plan_counts(dir)
 end
 
 -- 返回 rows, omitted：
---   rows    = { {slug=, total=, complete=, in_progress=, pending=}, ... } 最新在前
+--   rows    = { {slug=, total=, complete=, in_progress=, pending=}, ... } slug 降序
 --   omitted = 因为超出 MAX_LISTED 而未列出的计划数
 -- 读不到计数的条目仍列出（slug 在、计数为 nil）——「有个计划但它没按格式写」
 -- 本身就是模型需要知道的事实。
 function resolve.inventory()
-  local names = list_slugs()
+  local names = inventory_slugs()
   local rows = {}
   for index, slug in ipairs(names) do
     if index <= MAX_LISTED then

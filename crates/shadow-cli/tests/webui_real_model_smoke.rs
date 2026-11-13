@@ -162,7 +162,10 @@ fn test_real_model_smoke_covers_the_interaction_faces() {
 
     let port = free_port();
     let addr = format!("127.0.0.1:{port}");
-    let mut child = Command::new(env!("CARGO_BIN_EXE_shadow"))
+    let mut command = Command::new(env!("CARGO_BIN_EXE_shadow"));
+    // Same parent-death discipline: a SIGKILLed test binary runs no `Drop`.
+    shadow_testkit::die_with_parent(&mut command);
+    let mut child = command
         .arg("serve")
         .arg("--addr")
         .arg(&addr)

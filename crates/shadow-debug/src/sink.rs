@@ -414,12 +414,14 @@ mod tests {
         DebugEvent::new(channel, message)
     }
 
-    fn temp_dir(tag: &str) -> PathBuf {
-        let dir =
-            std::env::temp_dir().join(format!("shadow-debug-sink-{tag}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).expect("temp dir");
-        dir
+    /// Creates a guarded fixture directory.
+    ///
+    /// The guard owns the directory so an unwinding assertion still cleans
+    /// up; the helper used to return a bare `PathBuf`, leaving teardown to
+    /// each test body.
+    fn temp_dir(tag: &str) -> (PathBuf, shadow_testkit::TempDir) {
+        let guard = shadow_testkit::TempDir::new(&format!("shadow-debug-sink-{tag}"));
+        (guard.path().to_path_buf(), guard)
     }
 
     #[test]
@@ -444,7 +446,7 @@ mod tests {
 
     #[test]
     fn test_file_sink_appends_json_lines_in_order() {
-        let dir = temp_dir("append");
+        let (dir, _guard) = temp_dir("append");
         let path = dir.join("events.jsonl");
         let sink = FileSink::open(path.clone(), DebugLevel::Trace);
         assert!(sink.is_open(), "the file opened");
@@ -463,7 +465,6 @@ mod tests {
         assert_eq!(first["fields"][0]["key"], crate::field::FIELD_BYTES);
         let second: serde_json::Value = serde_json::from_str(lines[1]).expect("parses");
         assert_eq!(second["channel"], "loop");
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -475,7 +476,7 @@ mod tests {
 
     #[test]
     fn test_file_sink_truncates_the_message() {
-        let dir = temp_dir("truncate");
+        let (dir, _guard) = temp_dir("truncate");
         let path = dir.join("events.jsonl");
         let sink = FileSink::open(path.clone(), DebugLevel::Trace);
         let long = "x".repeat(shadow_protocol::DEBUG_MESSAGE_MAX_CHARS * 2);
@@ -485,12 +486,11 @@ mod tests {
             body.contains("…[truncated]"),
             "an 80 KB request dump is bounded at the sink"
         );
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn test_file_sink_refuses_over_cap_fields() {
-        let dir = temp_dir("cap");
+        let (dir, _guard) = temp_dir("cap");
         let path = dir.join("events.jsonl");
         let sink = FileSink::open(path.clone(), DebugLevel::Trace);
         let over: Vec<DebugField> = (0..=shadow_protocol::DEBUG_FIELDS_MAX)
@@ -508,7 +508,6 @@ mod tests {
             "the over-cap row is refused, the next one still lands: {body}"
         );
         assert!(body.contains("kept"));
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -519,7 +518,7 @@ mod tests {
         // stopped existing, and the NEXT rotation renamed a fresh empty file
         // over the retained history. Driven by shrinking the cap instead of
         // writing 8 MiB.
-        let dir = temp_dir("rotate");
+        let (dir, _guard) = temp_dir("rotate");
         let path = dir.join("events.jsonl");
         let sink = FileSink::open(path.clone(), DebugLevel::Trace);
         // Fill past the cap with two rows, then force one rotation.
@@ -563,7 +562,6 @@ mod tests {
                 && !rotated.contains("after-second"),
             "the newest generation replaced the older one: {rotated:?}"
         );
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -576,7 +574,7 @@ mod tests {
         // branches assign `None`), but a write error cannot be produced
         // portably in a unit test: on unix a handle to an unlinked inode keeps
         // accepting writes.
-        let dir = temp_dir("heal");
+        let (dir, _guard) = temp_dir("heal");
         let path = dir.join("events.jsonl");
         std::fs::create_dir(&path).expect("directory squats on the path");
         let sink = FileSink::open(path.clone(), DebugLevel::Trace);
@@ -587,12 +585,11 @@ mod tests {
         let body = std::fs::read_to_string(&path).expect("log body");
         assert!(body.contains("healed"), "{body}");
         assert!(!body.contains("lost"), "{body}");
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn test_tail_at_reads_rotated_tail_first() {
-        let dir = temp_dir("tail");
+        let (dir, _guard) = temp_dir("tail");
         let path = dir.join("events.jsonl");
         std::fs::write(path.with_extension("jsonl.1"), "{\"a\":1}\n").expect("rotated tail");
         std::fs::write(&path, "{\"a\":2}\n{\"a\":3}\n").expect("live file");
@@ -601,7 +598,6 @@ mod tests {
         let rows = FileSink::tail_at(&path, 2);
         assert_eq!(rows.len(), 2, "the limit keeps the NEWEST rows");
         assert!(rows[1].contains("\"a\":3"), "newest last: {rows:?}");
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]
@@ -626,7 +622,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_tee_writes_both_sides() {
-        let dir = temp_dir("tee");
+        let (dir, _guard) = temp_dir("tee");
         let path = dir.join("events.jsonl");
         let file = std::sync::Arc::new(FileSink::open(path.clone(), DebugLevel::Trace));
         let broadcast = std::sync::Arc::new(BroadcastSink::new(DebugLevel::Trace, 8));
@@ -641,7 +637,6 @@ mod tests {
         );
         let received = rx.try_recv().expect("the broadcast side received the row");
         assert_eq!(received.message(), "prompt memory=0");
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

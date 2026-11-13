@@ -29,6 +29,7 @@ shadow-protocol = { path = "../shadow-protocol" }
 libc = "0.2"
 
 [dev-dependencies]
+shadow-testkit = { path = "../shadow-testkit" }
 tempfile = "3"
 
 [lints]

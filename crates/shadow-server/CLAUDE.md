@@ -66,9 +66,9 @@ tokio + axum。暴露会话 over WebSocket + JSON：
 ## 验证
 
 ```bash
-cargo test -p shadow-server                   # 全量 125 个（lib 内联 + serve + webui_e2e）
+cargo test -p shadow-server                   # 全量 128 个（lib 内联 + serve + webui_e2e）
 cargo test -p shadow-server --test serve      # 只跑传输/驱动面，快循环
-cargo test -p shadow-server --test webui_e2e  # 13 个 CDP 见证；需 chromium（SHADOW_WEBUI_BROWSER 可指路径）
+cargo test -p shadow-server --test webui_e2e  # 16 个 CDP 见证；需 chromium（SHADOW_WEBUI_BROWSER 可指路径）
 cargo clippy -p shadow-server --all-targets
 # 改本 crate 任何行为前：先在 specs/generated/shadow-server.spec.md 补场景，再改代码。
 agent-spec lifecycle --code . specs/generated/shadow-server.spec.md   # 跨 crate 一律 --code .

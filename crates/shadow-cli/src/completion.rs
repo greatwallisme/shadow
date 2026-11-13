@@ -549,12 +549,15 @@ mod tests {
         ))
     }
 
-    fn temp_root(tag: &str) -> (PathBuf, ()) {
-        let dir =
-            std::env::temp_dir().join(format!("shadow-completion-{tag}-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).expect("creates temp root");
-        (dir, ())
+    /// Creates a guarded fixture root for `tag`.
+    ///
+    /// The guard is a real one: cleanup happens in `Drop`, so a failing
+    /// assertion (which unwinds past the end-of-body delete) leaks nothing.
+    /// It used to return `(PathBuf, ())`, which read as a guard at every call
+    /// site while being nothing at all.
+    fn temp_root(tag: &str) -> (PathBuf, shadow_testkit::TempDir) {
+        let guard = shadow_testkit::TempDir::new(&format!("shadow-completion-{tag}"));
+        (guard.path().to_path_buf(), guard)
     }
 
     fn write(path: &Path, rel: &str) {
@@ -605,7 +608,6 @@ mod tests {
         let menu = refresh("@Re", "@Re".len(), &sources, &dir).expect("the @ token opens the menu");
         assert_eq!(menu.state.selected_label(), Some("README.md"));
         assert!(menu.kinds.iter().all(|kind| *kind == ItemKind::File));
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -624,7 +626,6 @@ mod tests {
             vec!["main.rs", "main.rs.bak", "my_main_helper.rs"],
             "exact > prefix > substring: {labels:?}"
         );
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -713,7 +714,6 @@ mod tests {
             Some("crates/shadow-cli/src/completion.rs")
         );
         assert!(menu.kinds.iter().all(|kind| *kind == ItemKind::File));
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -739,7 +739,6 @@ mod tests {
             "see @README.md ".len(),
             "caret lands after the insertion, before the preserved tail"
         );
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -759,7 +758,6 @@ mod tests {
             refresh(line, "see @RE".len(), &sources, &dir).is_some(),
             "caret inside the mention keeps it live"
         );
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -784,7 +782,6 @@ mod tests {
             vec!["aaa/".to_owned(), "doc/".to_owned(), "specs/".to_owned()],
             "every top-level entry listed, exactly one level deep: {scanned:?}"
         );
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -801,7 +798,6 @@ mod tests {
         assert_eq!(level2.state.selected_label(), Some("src/agent/"));
         let level3 = refresh("@src/agent/", "@src/agent/".len(), &sources, &dir).expect("level 3");
         assert_eq!(level3.state.selected_label(), Some("src/agent/loop.rs"));
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -869,7 +865,6 @@ mod tests {
             scanned.iter().all(|path| !path.starts_with('.')),
             "no skipped entry leaks into the listing: {scanned:?}"
         );
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -889,17 +884,54 @@ mod tests {
             "the failing directory is named: {error}"
         );
         assert!(error.to_string().contains("docss"), "{error}");
-        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_temp_root_guard_cleans_its_directory() {
+        // The helper returns a REAL guard, not the `(PathBuf, ())` it used to.
+        // That shape read as a guard at twelve call sites while doing nothing,
+        // so a failing assertion leaked the directory. A guard is only proven
+        // by dropping it and observing the removal — asserting that some
+        // cleanup call exists in the body would stay green even if the guard
+        // owned nothing.
+        let path = {
+            let (dir, guard) = temp_root("guard-witness");
+            write(&dir, "probe.txt");
+            assert!(dir.join("probe.txt").exists(), "fixture premise");
+            let path = dir.clone();
+            drop(guard);
+            path
+        };
+        assert!(
+            !path.exists(),
+            "the guard must remove its own directory on drop, not rely on an              end-of-body delete that unwinding skips"
+        );
+    }
+
+    #[test]
+    fn test_temp_root_guard_cleans_after_a_panic() {
+        // A failing assertion unwinds past any end-of-body delete, which is
+        // exactly the path that leaked. Cleanup has to ride `Drop`.
+        let leaked = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let capture = std::sync::Arc::clone(&leaked);
+        let result = std::panic::catch_unwind(move || {
+            let (dir, _guard) = temp_root("guard-panic");
+            write(&dir, "probe.txt");
+            *capture.lock().expect("lock") = Some(dir);
+            std::panic::panic_any("simulated assertion failure");
+        });
+        assert!(result.is_err(), "the simulated failure propagates");
+        let path = leaked.lock().expect("lock").clone().expect("path captured");
+        assert!(!path.exists(), "the guard cleaned up during unwind");
     }
 
     #[test]
     fn test_drill_prefix_cannot_escape_the_project_root() {
         // The base is typed text, so `../` must not walk the menu out of the
         // project (contract 142 revision 2026-10-29b).
-        let base = std::env::temp_dir().join(format!("shadow-escape-{}", std::process::id()));
+        let (base, _guard) = temp_root("escape");
         let project = base.join("proj");
         let outside = base.join("outside");
-        let _ = fs::remove_dir_all(&base);
         fs::create_dir_all(&project).expect("proj");
         fs::create_dir_all(&outside).expect("outside");
         fs::write(outside.join("SECRET.txt"), b"x").expect("writes probe");
@@ -909,7 +941,6 @@ mod tests {
             refresh(line, line.len(), &sources, &project).is_none(),
             "a ../ drill yields no menu"
         );
-        let _ = fs::remove_dir_all(&base);
     }
 
     #[test]
@@ -936,7 +967,6 @@ mod tests {
             )
             .is_none()
         );
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -966,7 +996,6 @@ mod tests {
             !scanned.contains(&"src/i.md".to_owned()),
             "the root listing stops at one level: {scanned:?}"
         );
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -986,7 +1015,6 @@ mod tests {
             refresh("@src/agent/lo", "@src/agent/lo".len(), &sources, &dir).expect("menu opens");
         assert_eq!(menu.state.selected_label(), Some("src/agent/loop.rs"));
         assert!(menu.kinds.iter().all(|kind| *kind == ItemKind::File));
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

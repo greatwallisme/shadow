@@ -633,9 +633,8 @@ mod tests {
     fn test_from_auth_file_malformed_errors() {
         // A malformed auth file surfaces as a configuration error at provider
         // build time instead of silently degrading to "no key" (contract 052).
-        let dir =
-            std::env::temp_dir().join(format!("shadow-auth-malformed-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).expect("dir creates");
+        let dir_guard = shadow_testkit::TempDir::new("shadow-auth-malformed");
+        let dir = dir_guard.path().to_path_buf();
         let wrong_type = dir.join("wrong-type.toml");
         std::fs::write(&wrong_type, "api_key = 123\n").expect("writes");
         let err =
@@ -653,7 +652,6 @@ mod tests {
             err.to_string().contains("lacks `api_key`"),
             "names the missing key: {err}"
         );
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]

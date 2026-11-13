@@ -961,3 +961,139 @@ fn test_webui_stale_profile_residue_is_reclaimed_within_bounds() {
         "the sweep must not touch a directory outside its own prefix: tmp is shared"
     );
 }
+
+#[test]
+#[cfg(target_os = "linux")]
+fn test_webui_stale_reclaim_terminates_processes_naming_the_profile() {
+    // Deleting the directory is only half the reclaim: a Chromium helper that
+    // outlived its run keeps writing into it (so the removal can fail) and
+    // keeps burning CPU forever, because nothing in the harness ever kills a
+    // process there. This pins the other half.
+    let root = tempfile::tempdir().expect("temp root");
+    let profile = root.path().join(format!(
+        "{}stale-with-live-helper",
+        webui_e2e::PROFILE_PREFIX
+    ));
+    std::fs::create_dir_all(&profile).expect("create profile");
+    let needle = profile.display().to_string();
+    // The needle has to be on the COMMAND LINE (`/proc/<pid>/cmdline`), which
+    // is what `processes_naming` reads.
+    let mut victim = std::process::Command::new("sh")
+        .arg("-c")
+        .arg(format!("sleep 300 # {needle}"))
+        .stdout(std::process::Stdio::null())
+        .spawn()
+        .expect("helper spawns");
+    let victim_pid = victim.id();
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while std::time::Instant::now() < deadline
+        && !webui_e2e::processes_naming(&profile)
+            .expect("process table readable")
+            .contains(&victim_pid)
+    {
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    assert!(
+        webui_e2e::processes_naming(&profile)
+            .expect("process table readable")
+            .contains(&victim_pid),
+        "fixture premise: the helper's command line names the profile"
+    );
+
+    let _removed = webui_e2e::reclaim_profile_residue(root.path(), std::time::Duration::ZERO);
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while std::time::Instant::now() < deadline
+        && webui_e2e::processes_naming(&profile)
+            .expect("process table readable")
+            .contains(&victim_pid)
+    {
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    assert!(
+        !webui_e2e::processes_naming(&profile)
+            .expect("process table readable")
+            .contains(&victim_pid),
+        "the sweep must kill a process that still names the stale profile, or          the orphan outlives every later run"
+    );
+    let _ = victim.wait();
+}
+
+#[test]
+fn test_webui_browser_tmp_entries_stay_inside_the_profile() {
+    // The singleton directory the browser creates is named by the browser, so
+    // a name-based sweep cannot claim it without also claiming everything else
+    // sharing `tmp`. Moving the child's temp root is the only covering remedy;
+    // this pins the effect, not the flag: asserting that the harness SET the
+    // variable would stay green even if the browser never honoured it, and
+    // reading the value back from `/proc/<pid>/environ` does not work either —
+    // Chromium overwrites that initial-environment region, so the read returns
+    // argv fragments.
+    let rt = runtime();
+    let shared_before = shared_browser_temp_dirs();
+    let browser = rt.block_on(Browser::launch()).expect("launch browser");
+    let tmp = browser.profile_tmp_path();
+    let entries: Vec<String> = std::fs::read_dir(&tmp)
+        .expect("read the profile's temp root")
+        .flatten()
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .collect();
+    assert!(
+        !entries.is_empty(),
+        "the browser must create its temp entries inside its private root {} \
+         (an empty root would pass this test while the entries leak into the \
+         shared one); got {entries:?}",
+        tmp.display()
+    );
+    let shared_after = shared_browser_temp_dirs();
+    assert_eq!(
+        shared_after, shared_before,
+        "the shared temp root must gain no browser singleton directory while \
+         the child's root is private: those names are outside this repo's \
+         `{{family}}-p{{pid}}-{{seq}}` convention, so nothing can sweep them \
+         after a SIGKILLed owner fails to"
+    );
+}
+
+#[test]
+fn test_webui_browser_tmp_entries_are_reclaimed_with_the_profile() {
+    // The entries live under the profile, so the guard that already reclaims
+    // the profile reclaims them too — no second mechanism, and nothing to name.
+    let rt = runtime();
+    let browser = rt.block_on(Browser::launch()).expect("launch browser");
+    let profile = browser.profile_path().to_path_buf();
+    let tmp = browser.profile_tmp_path();
+    assert!(
+        std::fs::read_dir(&tmp).is_ok_and(|mut entries| entries.next().is_some()),
+        "fixture premise: the browser created something in {}",
+        tmp.display()
+    );
+    drop(browser);
+    assert!(
+        !profile.exists(),
+        "releasing the browser must reclaim the private temp root with the \
+         profile: {} still exists",
+        profile.display()
+    );
+}
+
+/// Browser singleton directories currently sitting in the shared temp root.
+///
+/// Counted before and after a launch to prove the private temp root actually
+/// diverts them; an empty comparison would pass vacuously.
+fn shared_browser_temp_dirs() -> usize {
+    std::fs::read_dir(std::env::temp_dir())
+        .map(|entries| {
+            entries
+                .flatten()
+                .filter(|entry| {
+                    entry
+                        .file_name()
+                        .to_string_lossy()
+                        .starts_with("org.chromium.Chromium.")
+                })
+                .count()
+        })
+        .expect("read the shared temp root")
+}

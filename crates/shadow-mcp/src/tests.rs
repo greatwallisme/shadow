@@ -898,13 +898,9 @@ fn test_roots_uri_percent_encodes_special_characters() {
     // The file_uri builder (contract 226, 2026-10-01 review revision):
     // spaces and non-ASCII percent-encode into a legal RFC 8089 URI, and a
     // Windows drive path becomes `file:///C:/...`.
-    let tmp = std::env::temp_dir().join(format!(
-        "shadow-226-uri-{}-spacey dir 中文",
-        std::process::id()
-    ));
-    std::fs::create_dir_all(&tmp).expect("creates");
+    let tmp_guard = shadow_testkit::TempDir::new("shadow-226-uri-spacey dir 中文");
+    let tmp = tmp_guard.path().to_path_buf();
     let uri = crate::transport::file_uri(&tmp);
-    let _ = std::fs::remove_dir(&tmp);
     assert!(uri.starts_with("file:///"), "authority form: {uri}");
     assert!(uri.contains("%20"), "the space is encoded: {uri}");
     assert!(!uri.contains(' '), "no raw space survives: {uri}");

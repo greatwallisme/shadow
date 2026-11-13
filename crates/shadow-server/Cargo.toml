@@ -44,6 +44,7 @@ shadow-audit = { path = "../shadow-audit" }
 chrono = { workspace = true, features = ["serde"] }
 
 [dev-dependencies]
+shadow-testkit = { path = "../shadow-testkit" }
 futures = { workspace = true }
 reqwest = { workspace = true, default-features = false, features = ["json"] }
 tempfile = "3"

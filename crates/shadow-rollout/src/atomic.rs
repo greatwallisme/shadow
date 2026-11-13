@@ -59,15 +59,8 @@ mod tests {
 
     #[test]
     fn test_write_file_roundtrip_and_overwrite() {
-        let dir = std::env::temp_dir().join(format!(
-            "shadow-atomic-write-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .expect("clock reads")
-                .as_nanos()
-        ));
-        std::fs::create_dir_all(&dir).expect("dir creates");
+        let dir_guard = shadow_testkit::TempDir::new("shadow-atomic-write");
+        let dir = dir_guard.path().to_path_buf();
         let path = dir.join("target.json");
         write_file(&path, b"first").expect("writes");
         assert_eq!(std::fs::read(&path).expect("reads"), b"first");
@@ -80,20 +73,12 @@ mod tests {
             .filter(|entry| entry.file_name().to_string_lossy().contains(".tmp"))
             .collect();
         assert!(residue.is_empty(), "no staging residue: {residue:?}");
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn test_write_file_failure_reports_err_and_leaves_no_residue() {
-        let dir = std::env::temp_dir().join(format!(
-            "shadow-atomic-fail-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .expect("clock reads")
-                .as_nanos()
-        ));
-        std::fs::create_dir_all(&dir).expect("dir creates");
+        let dir_guard = shadow_testkit::TempDir::new("shadow-atomic-fail");
+        let dir = dir_guard.path().to_path_buf();
         // Failure injection without predicting the staging name (review
         // RO-7 — the name now carries a per-call sequence): the target path
         // is a DIRECTORY, so the final rename fails. The write reports the
@@ -113,6 +98,5 @@ mod tests {
             .collect();
         assert!(residue.is_empty(), "no staging residue: {residue:?}");
         assert!(path.is_dir(), "the target is untouched by the failed write");
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }

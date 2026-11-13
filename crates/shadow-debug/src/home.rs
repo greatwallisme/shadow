@@ -201,12 +201,14 @@ mod tests {
     use super::*;
     use shadow_protocol::DebugLevel;
 
-    fn temp_dir(tag: &str) -> PathBuf {
-        let dir =
-            std::env::temp_dir().join(format!("shadow-debug-home-{tag}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).expect("temp dir");
-        dir
+    /// Creates a guarded fixture directory.
+    ///
+    /// The guard owns the directory so an unwinding assertion still cleans
+    /// up; the helper used to return a bare `PathBuf`, leaving teardown to
+    /// each test body.
+    fn temp_dir(tag: &str) -> (PathBuf, shadow_testkit::TempDir) {
+        let guard = shadow_testkit::TempDir::new(&format!("shadow-debug-home-{tag}"));
+        (guard.path().to_path_buf(), guard)
     }
 
     #[test]
@@ -236,7 +238,7 @@ mod tests {
 
     #[test]
     fn test_ensure_creates_four_names_privately() {
-        let base = temp_dir("layout");
+        let (base, _guard) = temp_dir("layout");
         let root = debug_home(&base, Path::new(".shadow/debug"));
         ensure_debug_home(&root).expect("creates");
         assert!(root.is_dir(), "the root exists");
@@ -250,7 +252,6 @@ mod tests {
             .mode();
         #[cfg(unix)]
         assert_eq!(mode & 0o777, 0o700, "the root is private: {mode:o}");
-        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]
@@ -259,7 +260,7 @@ mod tests {
         // deterministically (unlike chmod, which root ignores): the probe must
         // report the degradation, hand out no events path, and leave the
         // project untouched.
-        let base = temp_dir("readonly");
+        let (base, _guard) = temp_dir("readonly");
         let root = debug_home(&base, Path::new(".shadow/debug"));
         std::fs::create_dir_all(root.parent().expect("shadow dir")).expect("parent");
         std::fs::write(&root, b"blocker").expect("file on the root path");
@@ -283,7 +284,6 @@ mod tests {
             degrade_notice(&resolved).is_none(),
             "the second assembly does not repeat the notice"
         );
-        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]
@@ -294,7 +294,7 @@ mod tests {
         // deterministically, and the old code swallowed that error while still
         // reporting the root writable — so the session wrote request bodies into
         // a root whose mode it never managed to set.
-        let base = temp_dir("layout-blocked");
+        let (base, _guard) = temp_dir("layout-blocked");
         let root = debug_home(&base, Path::new(".shadow/debug"));
         std::fs::create_dir_all(&root).expect("root");
         std::fs::write(root.join("metrics"), b"blocker").expect("file on metrics/");
@@ -309,7 +309,6 @@ mod tests {
             line.contains("cannot make the root private"),
             "the reason is named, not generalized to 'not writable': {line}"
         );
-        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]

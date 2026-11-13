@@ -1,7 +1,6 @@
 //! Tests for Agent Skills (contract 017).
 
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::{SkillLoader, parse_skill};
 
@@ -11,9 +10,8 @@ use crate::{SkillLoader, parse_skill};
 
 #[test]
 fn test_skill_body_renders_shadow_variables() {
-    let root = std::env::temp_dir().join("shadow-042-skill-render");
+    let (root, _guard) = temp_root();
     let dir = root.join(".shadow").join("skills").join("probe");
-    let _ = std::fs::remove_dir_all(&root);
     std::fs::create_dir_all(&dir).expect("skill dir");
     std::fs::write(
         dir.join("SKILL.md"),
@@ -30,14 +28,12 @@ fn test_skill_body_renders_shadow_variables() {
     );
     assert!(skill.body.contains(root.to_string_lossy().as_ref()));
     assert!(!skill.body.contains("${SHADOW_PROJECT_DIR}"));
-    let _ = std::fs::remove_dir_all(&root);
 }
 
 #[test]
 fn test_skill_allowed_tools_renders_variables() {
-    let root = std::env::temp_dir().join("shadow-042-skill-tools");
+    let (root, _guard) = temp_root();
     let dir = root.join(".shadow").join("skills").join("probe");
-    let _ = std::fs::remove_dir_all(&root);
     std::fs::create_dir_all(&dir).expect("skill dir");
     std::fs::write(
         dir.join("SKILL.md"),
@@ -51,14 +47,12 @@ fn test_skill_allowed_tools_renders_variables() {
         skill.allowed_tools,
         vec!["read".to_owned(), "write".to_owned()]
     );
-    let _ = std::fs::remove_dir_all(&root);
 }
 
 #[test]
 fn test_skill_body_undefined_variable_kept_verbatim() {
-    let root = std::env::temp_dir().join("shadow-042-skill-unknown");
+    let (root, _guard) = temp_root();
     let dir = root.join(".shadow").join("skills").join("probe");
-    let _ = std::fs::remove_dir_all(&root);
     std::fs::create_dir_all(&dir).expect("skill dir");
     std::fs::write(
         dir.join("SKILL.md"),
@@ -69,16 +63,14 @@ fn test_skill_body_undefined_variable_kept_verbatim() {
     assert!(errors.is_empty(), "{errors:?}");
     let skill = skills.iter().find(|s| s.name == "probe").expect("found");
     assert!(skill.body.contains("${NOT_A_SHADOW_VAR}"), "{}", skill.body);
-    let _ = std::fs::remove_dir_all(&root);
 }
 
 #[test]
 fn test_skill_render_session_forms_ride_verbatim() {
     // Discovery has no session: the session-id / effort forms are the REQ's
     // "no source" arm — verbatim, never emptied.
-    let root = std::env::temp_dir().join("shadow-042-skill-session");
+    let (root, _guard) = temp_root();
     let dir = root.join(".shadow").join("skills").join("probe");
-    let _ = std::fs::remove_dir_all(&root);
     std::fs::create_dir_all(&dir).expect("skill dir");
     std::fs::write(
         dir.join("SKILL.md"),
@@ -93,28 +85,17 @@ fn test_skill_render_session_forms_ride_verbatim() {
         "{}",
         skill.body
     );
-    let _ = std::fs::remove_dir_all(&root);
 }
 
-/// Creates a unique temp root with a `.git` marker and returns a guard.
-fn temp_root() -> (PathBuf, TempRootGuard) {
-    static COUNTER: AtomicU64 = AtomicU64::new(0);
-    let n = COUNTER.fetch_add(1, Ordering::Relaxed);
-    let dir = std::env::temp_dir().join(format!("shadow-skills-unit-{}-{n}", std::process::id()));
-    std::fs::create_dir_all(&dir).expect("dir creates");
+/// Creates a unique temp root with a `.git` marker and returns the guard.
+///
+/// The guard and the dead-run reaper are the workspace single source
+/// (`shadow-testkit`); this file used to carry its own copy.
+fn temp_root() -> (PathBuf, shadow_testkit::TempDir) {
+    let guard = shadow_testkit::TempDir::new("shadow-skills-unit");
+    let dir = guard.path().to_path_buf();
     std::fs::create_dir_all(dir.join(".git")).expect("git marker creates");
-    (dir.clone(), TempRootGuard { path: dir })
-}
-
-/// Removes a temp root on drop.
-struct TempRootGuard {
-    path: PathBuf,
-}
-
-impl Drop for TempRootGuard {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.path);
-    }
+    (dir, guard)
 }
 
 /// Writes a file, creating parent directories.

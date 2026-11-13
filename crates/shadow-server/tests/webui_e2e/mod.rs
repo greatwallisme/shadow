@@ -125,6 +125,11 @@ pub fn reclaim_profile_residue(root: &std::path::Path, max_age: Duration) -> usi
         {
             removed += 1;
         }
+        // A directory whose browser outlived its run is not enough to fix by
+        // deleting: the helpers keep writing into it, so the removal above
+        // can fail and the orphan keeps burning CPU across runs. Killing the
+        // processes that still name the directory is the other half.
+        let _ = shadow_testkit::terminate_processes_naming(&entry.path());
     }
     removed
 }
@@ -219,23 +224,11 @@ fn child_state(child: &mut Child) -> String {
 /// processes, and those keep writing into the profile directory after their
 /// parent is SIGKILLed (measured: 543 of 2,050 profiles survived a bounded
 /// reclaim retry across 25 runs). Each browser therefore leads its own process
-/// group and is killed with `killpg`.
+/// group and is killed through the single-source group kill.
 fn terminate(child: &mut Child) {
-    #[cfg(unix)]
-    {
-        let pid = child.id();
-        // The child was spawned with `process_group(0)`, so `pid` is also its
-        // group id; the conversion cannot lose a value because process ids are
-        // bounded well below `pid_t::MAX`.
-        if let Ok(pgid) = libc::pid_t::try_from(pid) {
-            //
-            // SAFETY: `killpg` is async-signal-safe, and the group named here
-            // is the one this harness created for its own child moments ago;
-            // it cannot name an unrelated group. A group that already exited
-            // yields ESRCH, which is ignored.
-            unsafe { libc::killpg(pgid, libc::SIGKILL) };
-        }
-    }
+    // The child was spawned with `process_group(0)`, so its pid IS its group
+    // id and one call reaches the zygote and every helper it forked.
+    shadow_protocol::process::kill_process_group_tree(child.id());
     let _ = child.kill();
     let _ = child.wait();
 }
@@ -281,12 +274,39 @@ impl Browser {
         tokio::fs::create_dir_all(&profile.0)
             .await
             .map_err(|e| format!("create profile dir: {e}"))?;
+        // The browser also names temp entries of its OWN choosing in `$TMPDIR`
+        // (one `org.chromium.Chromium.*` singleton directory per launch,
+        // holding a `SingletonSocket`). Those names are outside this repo's
+        // `{family}-p{pid}-{seq}` convention, so a name-based sweep cannot tell
+        // them apart from anything else sharing `tmp` — and the browser only
+        // removes them on its own orderly exit, which a `SIGKILL`ed owner never
+        // reaches. Measured 2026-11-13: 608 such directories accumulated in
+        // `/tmp`, and a single e2e test added 28. Pointing the child's temp root
+        // inside the profile directory puts them under the same guard that
+        // already reclaims the profile.
+        let tmp = profile.0.join("tmp");
+        tokio::fs::create_dir_all(&tmp)
+            .await
+            .map_err(|e| format!("create profile tmp dir: {e}"))?;
 
         let mut command = Command::new(&binary);
         // Lead its own process group so `terminate` can reach the zygote and
         // helper processes a direct-child kill leaves behind.
         #[cfg(unix)]
         command.process_group(0);
+        // The group kill only answers "how do I kill the tree"; it needs a
+        // living process to run. When the test binary is SIGKILLed (OOM, a
+        // harness timeout, SIGPIPE) `Drop` never runs and the whole tree
+        // survives as PPID-1 orphans. The parent-death signal covers exactly
+        // that case.
+        shadow_testkit::die_with_parent(&mut command);
+        // All three spellings, because the names differ per platform and an
+        // unset one silently falls back to the shared root this exists to
+        // avoid.
+        command
+            .env("TMPDIR", &tmp)
+            .env("TMP", &tmp)
+            .env("TEMP", &tmp);
         command
             .arg("--headless=new")
             .arg("--no-sandbox")
@@ -382,6 +402,16 @@ impl Browser {
     #[must_use]
     pub fn profile_path(&self) -> &std::path::Path {
         &self.profile.0
+    }
+
+    /// The private temp root handed to the browser as its temp directory.
+    ///
+    /// The browser names its own singleton directory in here. Exposed so a
+    /// witness can check the entries landed inside the profile rather than in
+    /// the shared `tmp`, and that they vanish with the profile on release.
+    #[must_use]
+    pub fn profile_tmp_path(&self) -> std::path::PathBuf {
+        self.profile.0.join("tmp")
     }
 
     async fn attach_target(&mut self) -> Result<(), String> {
@@ -731,35 +761,19 @@ impl Browser {
 /// Used to assert that releasing a browser left no process behind: the profile
 /// path is unique per launch, so any survivor names exactly this run.
 ///
-/// Linux only: it reads `/proc`. macOS and Windows lose only this extra
-/// assertion — the profile directory check stays, and it is stronger there
-/// (an open handle blocks the deletion).
-///
-/// # Errors
-///
-/// Returns the read error when the process table itself is unreadable.
-#[cfg(target_os = "linux")]
-pub fn processes_naming(needle: &std::path::Path) -> Result<Vec<u32>, String> {
-    let needle = needle.to_string_lossy();
-    let mut found = Vec::new();
-    let entries = std::fs::read_dir("/proc").map_err(|e| format!("read /proc: {e}"))?;
-    for entry in entries.flatten() {
-        let Some(pid) = entry
-            .file_name()
-            .to_str()
-            .and_then(|name| name.parse::<u32>().ok())
-        else {
-            continue;
-        };
-        let Ok(cmdline) = std::fs::read(entry.path().join("cmdline")) else {
-            continue;
-        };
-        if String::from_utf8_lossy(&cmdline).contains(needle.as_ref()) {
-            found.push(pid);
-        }
-    }
-    Ok(found)
-}
+/// The `/proc` walk is the workspace single source (`shadow-testkit`); this
+/// harness used to spell its own. Linux only; elsewhere the empty result
+/// leaves the profile-directory assertion, which is stronger there (an open
+/// handle blocks the deletion).
+// The four test binaries that include this file exercise different subsets of
+// the surface; the ones that assert on the process table use this, the others
+// link it unused. Same reason-carrying allowance as the module declaration in
+// each consumer.
+#[allow(
+    unused_imports,
+    reason = "shared by four test binaries; only some assert on the process table"
+)]
+pub use shadow_testkit::processes_naming;
 
 /// Waits for the browser's `DevToolsActivePort` file and returns the port.
 async fn wait_for_devtools_port(profile: &std::path::Path) -> Result<u16, String> {

@@ -34,6 +34,7 @@ tracing = { workspace = true }
 shadow-rollout = { path = "../shadow-rollout" }
 
 [dev-dependencies]
+shadow-testkit = { path = "../shadow-testkit" }
 tempfile = "3"
 
 [lints]

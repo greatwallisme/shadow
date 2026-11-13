@@ -847,12 +847,14 @@ mod capture_switch_tests {
         CAPTURE_STACKS.load(Ordering::Relaxed)
     }
 
-    fn temp_home(tag: &str) -> PathBuf {
-        let dir =
-            std::env::temp_dir().join(format!("shadow-debug-capture-{tag}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).expect("temp dir");
-        dir
+    /// Creates a guarded fixture directory.
+    ///
+    /// The guard owns the directory so an unwinding assertion still cleans
+    /// up; the helper used to return a bare `PathBuf`, leaving teardown to
+    /// each test body.
+    fn temp_home(tag: &str) -> (PathBuf, shadow_testkit::TempDir) {
+        let guard = shadow_testkit::TempDir::new(&format!("shadow-debug-capture-{tag}"));
+        (guard.path().to_path_buf(), guard)
     }
 
     #[test]
@@ -881,7 +883,7 @@ mod capture_switch_tests {
         // detector reads, and the handler install. This pins the flag half in
         // a binary that does not exercise `spin_e2e`'s armed path (separate
         // process), so a regression that ignores the switch shows up here.
-        let home = temp_home("off");
+        let (home, _guard) = temp_home("off");
         let config = DiagConfig::new(true, 1000, 50_000, 10, 50, 500, 20, 7, home)
             .with_capture_stacks(false);
         let handle = spawn_with_sink(
@@ -898,7 +900,7 @@ mod capture_switch_tests {
         );
         drop(handle);
 
-        let home = temp_home("on");
+        let (home, _guard) = temp_home("on");
         let config = DiagConfig::new(true, 1000, 50_000, 10, 50, 500, 20, 7, home);
         let handle = spawn_with_sink(
             config,

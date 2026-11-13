@@ -1108,12 +1108,14 @@ crate 一处，按 fail-closed 读法，并由工作区守卫挡住第五份拷�
   测试:
     过滤: test_group_id_above_i32_max_is_refused_not_flipped
     过滤: test_group_kill_is_single_source
+    过滤: test_group_kill_needle_set_covers_killpg
     层级: 单元
-  假设 越界组 id：`u32::MAX` 与 `i32::MAX` 两个边界值；四个消费方的生产源码
-  当 做 `u32 -> i32` 转换判定；扫描 `crates/` 下全部生产代码
+  假设 越界组 id：`u32::MAX` 与 `i32::MAX` 两个边界值；四个消费方的生产源码；组杀的拼写集合：`libc::kill(-`、`libc::killpg(`、取负组 id 的两种形态
+  当 做 `u32 -> i32` 转换判定；扫描 `crates/` 下全部生产代码；核对守卫自身的针脚集合
   那么 以下各条同时成立：
     - 越界 id 转换失败即什么都不杀（不得取负成正值去打无关进程）；边界值仍可转换且取负不溢出
-    - `libc::kill(-` 只出现在 `shadow-protocol/src/process.rs`；任何第四处自拼组杀都会让它变红
+    - 组杀的每一种拼写都只出现在 `shadow-protocol/src/process.rs`；任何第四处自拼组杀都会让它变红——只匹配一种拼写会把另一边当作干净，而 `killpg` 正是同一操作的另一个名字（本仓实测三处这样绕过守卫）
+    - 守卫的针脚集合必须同时含 `libc::kill(` 的取负形态与 `libc::killpg(`：把针脚收窄回单一拼写必须让 `test_group_kill_needle_set_covers_killpg` 变红
 
 场景: 会话秘密只从不清环境的面剥离 等 3 项见证
   标签: critical

@@ -28,6 +28,7 @@ toml = { workspace = true }
 bytes = "1.10"
 
 [dev-dependencies]
+shadow-testkit = { path = "../shadow-testkit" }
 tokio = { workspace = true, features = ["full"] }
 
 [features]

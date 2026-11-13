@@ -20,6 +20,7 @@ thiserror = { workspace = true }
 workspace = true
 
 [dev-dependencies]
+shadow-testkit = { path = "../shadow-testkit" }
 # The markdown renderer's behaviour (and its security properties) can only be
 # witnessed by EXECUTING it: a source-text assertion cannot show that a table
 # becomes a <table> or that <script> stays literal. These drive the real

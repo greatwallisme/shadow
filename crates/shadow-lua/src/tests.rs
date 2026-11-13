@@ -4200,17 +4200,59 @@ fn test_planning_inventory_is_byte_stable_across_turns() {
         first.contains("selected_by=active_plan"),
         "the fixture pins the selection so mtime cannot move it: {first}"
     );
-    // Touch both plan files (mtime moves, content does not) — the view must
-    // still be suppressed, which proves no time value reached the fingerprint.
+    // 2026-11-12: the inventory ROW ORDER must be content-derived too, not just
+    // its content. `list_slugs()` sorts by mtime (newest first), so the row
+    // order tracked which plan was written last — and two rewrites landing in
+    // the same microsecond fell back to slug order. Under load the rewrites
+    // cross a microsecond and the order flips, which changes the fingerprinted
+    // bytes and re-injects the whole block every turn. That is a cache-prefix
+    // defect, not flakiness. Assert the order DIRECTLY so the witness does not
+    // depend on a timing accident.
+    let order = |text: &str| -> Vec<String> {
+        // Only the inventory block carries rows shaped `<slug>: <counts>`; the
+        // SETUP skeleton has its own `- ` bullets, so slice from the header and
+        // stop at the first row that does not parse as a slug.
+        text.lines()
+            .skip_while(|line| !line.starts_with("plans under .planning/"))
+            .skip(1)
+            .take_while(|line| line.starts_with("  - "))
+            .filter_map(|line| line.trim().strip_prefix("- "))
+            .filter_map(|row| row.split(':').next())
+            .map(str::to_owned)
+            .collect()
+    };
+    assert_eq!(
+        order(&first),
+        vec![
+            "2026-10-24-probe".to_owned(),
+            "2026-10-20-older-done".to_owned()
+        ],
+        "the inventory order is slug-descending, independent of mtime: {first}"
+    );
+    // Touch both plan files (mtime moves, content does not) and then make the
+    // mtime order the exact OPPOSITE of the slug order: `2026-10-20-older-done`
+    // becomes the most recently written. An mtime-ordered inventory re-injects
+    // here; a content-ordered one stays quiet. The rewrites run FIRST because
+    // they would otherwise overwrite the pinned timestamps.
     for slug in ["2026-10-24-probe", "2026-10-20-older-done"] {
         let path = project.join(".planning").join(slug).join("task_plan.md");
         let body = std::fs::read_to_string(&path).expect("reads");
         std::fs::write(&path, body).expect("rewrites");
     }
+    let stamp = std::time::SystemTime::now() - std::time::Duration::from_hours(1);
+    for (slug, offset) in [("2026-10-24-probe", 0), ("2026-10-20-older-done", 1_800)] {
+        let path = project.join(".planning").join(slug).join("task_plan.md");
+        std::fs::File::options()
+            .write(true)
+            .open(&path)
+            .expect("plan opens for stamping")
+            .set_modified(stamp + std::time::Duration::from_secs(offset))
+            .expect("plan mtime pins");
+    }
     let second = call_hook(binding, &ctx);
     assert!(
         second.is_empty(),
-        "an mtime-only change must not re-inject: {second}"
+        "a change that only moves mtime must not re-inject: {second}"
     );
 }
 

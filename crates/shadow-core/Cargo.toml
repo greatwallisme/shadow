@@ -66,6 +66,7 @@ shadow-agents = { path = "../shadow-agents" }
 windows-sys = { workspace = true }
 
 [dev-dependencies]
+shadow-testkit = { path = "../shadow-testkit" }
 # Contract 234: the web-tool proxy wiring test drives a real reqwest client
 # against a loopback recording proxy.
 reqwest = { workspace = true }

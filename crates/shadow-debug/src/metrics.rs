@@ -235,16 +235,19 @@ mod tests {
         }
     }
 
-    fn temp_dir(tag: &str) -> PathBuf {
-        let dir =
-            std::env::temp_dir().join(format!("shadow-debug-test-{tag}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        dir
+    /// Creates a guarded fixture directory.
+    ///
+    /// The guard owns the directory so an unwinding assertion still cleans
+    /// up; the helper used to return a bare `PathBuf`, leaving teardown to
+    /// each test body.
+    fn temp_dir(tag: &str) -> (PathBuf, shadow_testkit::TempDir) {
+        let guard = shadow_testkit::TempDir::new(&format!("shadow-debug-test-{tag}"));
+        (guard.path().to_path_buf(), guard)
     }
 
     #[test]
     fn test_metrics_log_writer_roundtrip() {
-        let dir = temp_dir("roundtrip");
+        let (dir, _guard) = temp_dir("roundtrip");
         let mut writer = MetricsWriter::open(&dir, Some("session-x"), 7).expect("opens");
         for index in 0..5 {
             writer.maybe_append(&sample(index), true);
@@ -262,12 +265,11 @@ mod tests {
             .collect();
         assert_eq!(records.len(), 5);
         assert_eq!(records[0].rss_bytes, 42_000_000);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn test_metrics_log_throttle_flush() {
-        let dir = temp_dir("throttle");
+        let (dir, _guard) = temp_dir("throttle");
         let mut writer = MetricsWriter::open(&dir, Some("session-y"), 7).expect("opens");
         for index in 0..10 {
             writer.maybe_append(&sample(index), false);
@@ -284,12 +286,11 @@ mod tests {
             records, 5,
             "steady throttles, alert window flushes: {records}"
         );
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn test_metrics_log_rotation_cap() {
-        let dir = temp_dir("rotate");
+        let (dir, _guard) = temp_dir("rotate");
         let mut writer = MetricsWriter::open(&dir, Some("session-z"), 7).expect("opens");
         writer.written = MAX_FILE_BYTES;
         writer.maybe_append(&sample(0), true);
@@ -317,14 +318,13 @@ mod tests {
             serde_json::from_str::<MetricsLogHeader>(first).is_ok(),
             "a rotated-in generation starts with its header: {first}"
         );
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn test_metrics_revisited_session_keeps_one_header() {
         // review_tmp #6: A -> B -> A in one process re-opens A's file; the
         // format is one header line per file, every later line a sample.
-        let dir = temp_dir("revisit");
+        let (dir, _guard) = temp_dir("revisit");
         for session in ["session-a", "session-b", "session-a"] {
             let mut writer = MetricsWriter::open(&dir, Some(session), 7).expect("opens");
             writer.maybe_append(&sample(0), true);
@@ -341,7 +341,6 @@ mod tests {
             .filter(|line| serde_json::from_str::<MetricsSampleRecord>(line).is_ok())
             .count();
         assert_eq!(samples, 2, "both visits' samples land under the one header");
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -350,7 +349,7 @@ mod tests {
         // crash-truncated header as already present, so the next run appended
         // samples onto the fragment and the file's first line parsed as
         // neither header nor sample forever.
-        let dir = temp_dir("partial-header");
+        let (dir, _guard) = temp_dir("partial-header");
         std::fs::create_dir_all(&dir).expect("dir");
         let path = dir.join("session-p.jsonl");
         std::fs::write(&path, r#"{"format":"shadow-metrics-lo"#).expect("fragment");
@@ -366,7 +365,6 @@ mod tests {
             !body.contains("shadow-metrics-lo\""),
             "the partial fragment is gone: {body}"
         );
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -381,7 +379,7 @@ mod tests {
         // ENOSPC shape), which a test cannot stage portably, so this pins the
         // GUARD the fix introduced: once rotation is blocked, no further
         // cascade runs and every sample keeps landing.
-        let dir = temp_dir("blocked-rotation");
+        let (dir, _guard) = temp_dir("blocked-rotation");
         std::fs::create_dir_all(&dir).expect("dir");
         let mut writer = MetricsWriter::open(&dir, Some("session-r"), 7).expect("opens");
         writer.written = MAX_FILE_BYTES;
@@ -408,6 +406,5 @@ mod tests {
             samples, 4,
             "every later sample kept landing in the live inode: {body}"
         );
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }

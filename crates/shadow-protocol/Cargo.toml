@@ -42,5 +42,8 @@ libc = "0.2"
 default = []
 tokio-process = ["dep:tokio"]
 
+[dev-dependencies]
+shadow-testkit = { path = "../shadow-testkit" }
+
 [lints]
 workspace = true

@@ -29,6 +29,7 @@ members = [
     "crates/shadow-server",
     "crates/shadow-skills",
     "crates/shadow-ssh",
+    "crates/shadow-testkit",
     "crates/shadow-tui",
     "crates/shadow-vault",
     "crates/shadow-webui",

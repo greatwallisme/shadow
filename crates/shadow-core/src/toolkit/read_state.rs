@@ -798,18 +798,14 @@ impl ReadStateTracker {
 mod tests {
     use super::*;
 
-    fn temp_root(tag: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!(
-            "shadow-read-state-{tag}-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .expect("clock reads")
-                .as_nanos()
-        ));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).expect("dir creates");
-        dir
+    /// Creates a guarded fixture root.
+    ///
+    /// The guard owns the directory, so an assertion that unwinds past the
+    /// end-of-body delete still cleans up. The helper used to return a bare
+    /// `PathBuf`, which made every test responsible for its own teardown.
+    fn temp_root(tag: &str) -> (PathBuf, shadow_testkit::TempDir) {
+        let guard = shadow_testkit::TempDir::new(&format!("shadow-read-state-{tag}"));
+        (guard.path().to_path_buf(), guard)
     }
 
     fn write_file(path: &Path, content: &str) {
@@ -822,7 +818,7 @@ mod tests {
     // old equal-mtime fast path — the hole this test pins shut.
     #[test]
     fn test_equal_mtime_with_changed_content_is_refused() {
-        let dir = temp_root("equal-mtime");
+        let (dir, _guard) = temp_root("equal-mtime");
         let path = dir.join("f.txt");
         write_file(&path, "v1\n");
         let tracker = ReadStateTracker::default();
@@ -843,7 +839,6 @@ mod tests {
             error.contains("File has been modified since read"),
             "{error}"
         );
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     // The atomic-save window: `write temp → rename` leaves the target absent
@@ -852,7 +847,7 @@ mod tests {
     // the write; a tracked path that vanished must refuse instead.
     #[test]
     fn test_tracked_path_that_vanished_is_refused() {
-        let dir = temp_root("vanished");
+        let (dir, _guard) = temp_root("vanished");
         let path = dir.join("f.txt");
         write_file(&path, "model saw this\n");
         let tracker = ReadStateTracker::default();
@@ -869,7 +864,6 @@ mod tests {
         tracker
             .check_write(&dir.join("never-seen.txt"))
             .expect("create allowed");
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     // A windowed read records the hash of the lines it returned; the gate
@@ -877,7 +871,7 @@ mod tests {
     // read would be refused forever.
     #[test]
     fn test_windowed_observation_compares_its_own_window() {
-        let dir = temp_root("windowed");
+        let (dir, _guard) = temp_root("windowed");
         let path = dir.join("f.txt");
         write_file(&path, "alpha\nbeta\ngamma\n");
         let tracker = ReadStateTracker::default();
@@ -897,7 +891,6 @@ mod tests {
         // A re-read of the window admits the write again.
         tracker.record_read(&path, "alpha\nBETA\n", Some(1), Some(2));
         tracker.check_write(&path).expect("re-read window matches");
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     // A change BELOW an observed window still shifts nothing inside it, so a
@@ -906,7 +899,7 @@ mod tests {
     // must be caught.
     #[test]
     fn test_windowed_observation_catches_lines_shifted_above() {
-        let dir = temp_root("windowed-shift");
+        let (dir, _guard) = temp_root("windowed-shift");
         let path = dir.join("f.txt");
         write_file(&path, "alpha\nbeta\ngamma\n");
         let tracker = ReadStateTracker::default();
@@ -919,12 +912,11 @@ mod tests {
             error.contains("File has been modified since read"),
             "{error}"
         );
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn test_write_without_entry_is_rejected_and_create_is_allowed() {
-        let dir = temp_root("gate");
+        let (dir, _guard) = temp_root("gate");
         let existing = dir.join("existing.txt");
         write_file(&existing, "original");
         let tracker = ReadStateTracker::default();
@@ -941,12 +933,11 @@ mod tests {
         // Missing path: the create face passes.
         let fresh = dir.join("fresh.txt");
         tracker.check_write(&fresh).expect("create allowed");
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn test_read_then_write_passes_and_rejected_after_external_change() {
-        let dir = temp_root("flow");
+        let (dir, _guard) = temp_root("flow");
         let path = dir.join("f.txt");
         write_file(&path, "v1");
         let tracker = ReadStateTracker::default();
@@ -966,12 +957,11 @@ mod tests {
         // A fresh observation of the new content unblocks the write.
         tracker.record_read(&path, "external edit", None, None);
         tracker.check_write(&path).expect("re-read passes");
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn test_stale_mtime_with_unchanged_content_passes() {
-        let dir = temp_root("false-positive");
+        let (dir, _guard) = temp_root("false-positive");
         let path = dir.join("f.txt");
         write_file(&path, "same");
         let tracker = ReadStateTracker::default();
@@ -1005,12 +995,11 @@ mod tests {
         tracker
             .check_write(&big_path)
             .expect("hash-only entry passes");
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn test_record_write_refreshes_entry_for_consecutive_edits() {
-        let dir = temp_root("consecutive");
+        let (dir, _guard) = temp_root("consecutive");
         let path = dir.join("f.txt");
         write_file(&path, "v1");
         let tracker = ReadStateTracker::default();
@@ -1029,12 +1018,11 @@ mod tests {
         let entry = tracker.lock().entries.get(&path).cloned().expect("tracked");
         assert_eq!(entry.source, EntrySource::Write);
         assert_eq!(entry.content.as_deref(), Some("v3"));
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn test_dedup_same_window_only_for_read_entries() {
-        let dir = temp_root("dedup");
+        let (dir, _guard) = temp_root("dedup");
         let path = dir.join("f.txt");
         write_file(&path, "line1\nline2\nline3\n");
         let tracker = ReadStateTracker::default();
@@ -1065,12 +1053,11 @@ mod tests {
             !tracker.unchanged_since_last_read(&path, Some(1), Some(2)),
             "changed disk does not dedup"
         );
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn test_scan_changes_notices_diff_and_drains_once() {
-        let dir = temp_root("scan");
+        let (dir, _guard) = temp_root("scan");
         let path = dir.join("f.txt");
         write_file(&path, "alpha\nbeta\ngamma\n");
         let tracker = ReadStateTracker::default();
@@ -1135,12 +1122,11 @@ mod tests {
         tracker
             .check_write(&path)
             .expect("re-read admits the write");
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn test_reread_after_notice_returns_new_content() {
-        let dir = temp_root("notice-reread");
+        let (dir, _guard) = temp_root("notice-reread");
         let path = dir.join("f.txt");
         write_file(&path, "v1\n");
         let tracker = ReadStateTracker::default();
@@ -1167,12 +1153,11 @@ mod tests {
             !tracker.unchanged_since_last_read(&big_path, None, None),
             "the hash-only face re-reads real content too"
         );
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn test_notice_keeps_write_gate_refusing_until_reread() {
-        let dir = temp_root("notice-gate");
+        let (dir, _guard) = temp_root("notice-gate");
         let path = dir.join("f.txt");
         write_file(&path, "model saw this\n");
         let tracker = ReadStateTracker::default();
@@ -1189,12 +1174,11 @@ mod tests {
         );
         tracker.record_read(&path, "child or operator edit\n", None, None);
         tracker.check_write(&path).expect("re-read unblocks");
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn test_rollback_mtime_refused_when_content_differs() {
-        let dir = temp_root("rollback");
+        let (dir, _guard) = temp_root("rollback");
         let path = dir.join("f.txt");
         write_file(&path, "v1\n");
         let tracker = ReadStateTracker::default();
@@ -1220,12 +1204,11 @@ mod tests {
         tracker
             .check_write(&path2)
             .expect("same content under a rolled-back mtime passes");
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn test_ledger_keys_normalize_lexical_spelling() {
-        let dir = temp_root("lexical");
+        let (dir, _guard) = temp_root("lexical");
         let file = dir.join("src/a.rs");
         std::fs::create_dir_all(file.parent().expect("parent")).expect("dir");
         write_file(&file, "fn main() {}\n");
@@ -1241,7 +1224,6 @@ mod tests {
             tracker.test_entry(&dotted).is_some(),
             "the dotted spelling resolves onto the recorded entry"
         );
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -1266,7 +1248,7 @@ mod tests {
 
     #[test]
     fn test_invisible_diff_notice_not_labeled_oversize() {
-        let dir = temp_root("invisible");
+        let (dir, _guard) = temp_root("invisible");
         let path = dir.join("f.txt");
         // The literal replacement character in the stored text: when the
         // disk bytes carry the RAW invalid sequence at that spot, lossy
@@ -1288,12 +1270,11 @@ mod tests {
             notice.contains("not visible as a text difference"),
             "the honest face: {notice}"
         );
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn test_oversize_verify_target_refused_conservatively() {
-        let dir = temp_root("verify-cap");
+        let (dir, _guard) = temp_root("verify-cap");
         let path = dir.join("huge.bin");
         let big = vec![b'x'; MAX_VERIFY_BYTES as usize + 1];
         std::fs::write(&path, &big).expect("oversize target written");
@@ -1309,12 +1290,11 @@ mod tests {
             error.contains("File has been modified since read"),
             "{error}"
         );
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn test_scan_evicts_only_deleted_files() {
-        let dir = temp_root("evict");
+        let (dir, _guard) = temp_root("evict");
         let path = dir.join("f.txt");
         write_file(&path, "v1");
         let tracker = ReadStateTracker::default();
@@ -1329,12 +1309,11 @@ mod tests {
         write_file(&path, "recreated");
         let error = tracker.check_write(&path).expect_err("refused");
         assert!(error.contains("File has not been read yet"), "{error}");
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn test_scan_is_deterministic_and_hash_only_entries_notice_without_snippet() {
-        let dir = temp_root("hash-only");
+        let (dir, _guard) = temp_root("hash-only");
         let big = "y".repeat(PER_FILE_CONTENT_CAP_BYTES + 1);
         let big_path = dir.join("big.txt");
         write_file(&big_path, &big);
@@ -1365,12 +1344,11 @@ mod tests {
             changed[1].notice.contains("TWO"),
             "full-text entry carries the diff"
         );
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn test_snapshot_isolation_between_parent_and_child() {
-        let dir = temp_root("snapshot");
+        let (dir, _guard) = temp_root("snapshot");
         let path = dir.join("f.txt");
         write_file(&path, "v1");
         let parent = ReadStateTracker::default();
@@ -1403,12 +1381,11 @@ mod tests {
             error.contains("File has been modified since read"),
             "{error}"
         );
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn test_clear_and_lru_caps() {
-        let dir = temp_root("caps");
+        let (dir, _guard) = temp_root("caps");
         let tracker = ReadStateTracker::default();
         // Entry-count cap.
         let mut paths = Vec::new();
@@ -1437,7 +1414,6 @@ mod tests {
         );
         tracker.clear();
         assert!(tracker.lock().entries.is_empty(), "clear drops every entry");
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
