@@ -470,77 +470,333 @@ async fn test_file_state_preserved() {
 #[tokio::test]
 async fn test_time_based_micro_compaction() {
     let compactor = compactor();
-    let messages = long_conversation(3);
-    // Last assistant message far in the past: the time-based stage fires and
-    // short-circuits the remaining stages.
+    // Six complete tool rounds: the newest MICRO_KEEP_TOOL_ROUNDS (5) keep
+    // their bodies, the oldest is aged and gets elided.
+    let messages = tool_rounds(6, AGED_BODY);
     let stale = Some(Utc::now() - Duration::hours(2));
     let outcome = compactor
-        .micro_compact(&messages, stale, None)
+        .micro_compact(&messages, stale)
         .await
         .expect("micro compaction succeeds")
         .expect("time-based stage applies");
     assert_eq!(outcome.strategy, CompactionStrategy::Micro);
     assert!(outcome.tokens_after < outcome.tokens_before);
-    // The kept tail is the LATEST exchange, never the stale prefix: the
-    // leading system message and the most recent user/assistant pair survive
-    // while the stale middle is dropped.
-    let last_user = messages
-        .iter()
-        .rev()
-        .find(|m| m.role == "user")
-        .expect("user turn present");
-    assert!(
-        outcome
-            .messages
-            .iter()
-            .any(|m| { m.role == "user" && m.content == last_user.content }),
-        "the most recent user turn survives micro-compaction"
+    // The load-bearing shape change: NO message is dropped. Count, roles and
+    // order are exactly what they were; only tool bodies were rewritten.
+    assert_eq!(
+        outcome.messages.len(),
+        messages.len(),
+        "micro-compaction must not drop a single message"
+    );
+    let roles_before: Vec<&str> = messages.iter().map(|m| m.role.as_str()).collect();
+    let roles_after: Vec<&str> = outcome.messages.iter().map(|m| m.role.as_str()).collect();
+    assert_eq!(roles_after, roles_before, "roles and order are preserved");
+    // The oldest round's body is gone; the newest rounds' bodies remain.
+    // Each round contributes [user, announcer, tool], so the oldest tool
+    // body sits at index 2 with the system message ahead of it.
+    assert_eq!(
+        outcome.messages[3].content.as_deref(),
+        Some(crate::prompt::texts::MICRO_ELIDED_TOOL_OUTPUT),
+        "the aged tool body is elided: {:?}",
+        outcome.messages[3]
     );
     assert!(
-        outcome.messages.iter().any(|m| m.role == "system"),
-        "the system message survives micro-compaction"
+        outcome.messages.iter().any(|m| m
+            .content
+            .as_deref()
+            .is_some_and(|content| content.contains(AGED_BODY))),
+        "recent tool bodies stay verbatim"
     );
-    // Recent assistant message: no micro-compaction fires.
+    // Inside the idle window nothing fires at all.
     let fresh = Some(Utc::now());
     let none = compactor
-        .micro_compact(&messages, fresh, None)
+        .micro_compact(&messages, fresh)
         .await
         .expect("micro compaction succeeds");
     assert!(none.is_none());
 }
 
-#[tokio::test]
-async fn test_micro_compaction_never_orphans_tool_results() {
-    // A tool exchange at the tail boundary: keeping the tool result while
-    // dropping the assistant tool_calls message would send an orphaned tool
-    // message to the provider (an API 400). The tail start advances past the
-    // tool run so the pair survives together or is dropped together.
-    let compactor = compactor();
-    let messages = vec![
-        ChatMessage::text("system", "You are shadow."),
-        ChatMessage::text("user", "read the file"),
-        ChatMessage::assistant_tool_calls(
+/// Builds `rounds` complete tool rounds: `[user, announcer, tool...]` each,
+/// with `body` as every tool result's payload.
+/// A tool body comfortably larger than the elision placeholder, so eliding
+/// it actually releases tokens (a shorter body would GROW the store and is
+/// deliberately left verbatim by `elision_saves_tokens`).
+const AGED_BODY: &str = "line of tool output that the model has finished with";
+
+fn tool_rounds(rounds: usize, body: &str) -> Vec<ChatMessage> {
+    let mut messages = vec![ChatMessage::text("system", "You are shadow.")];
+    for round in 0..rounds {
+        let call_id = format!("call-{round}");
+        messages.push(ChatMessage::text("user", format!("question {round}")));
+        messages.push(ChatMessage::assistant_tool_calls(
             None,
             vec![shadow_provider::ToolCall {
-                id: "call-1".to_owned(),
+                id: call_id.clone(),
                 r#type: "function".to_owned(),
                 function: shadow_provider::ToolCallFunction {
                     name: "read".to_owned(),
                     arguments: "{}".to_owned(),
                 },
             }],
-        ),
-        ChatMessage::tool_result("call-1", "file contents"),
-        ChatMessage::text("assistant", "done reading"),
-    ];
+        ));
+        messages.push(ChatMessage::tool_result(call_id, format!("{body} {round}")));
+    }
+    messages
+}
+
+#[tokio::test]
+async fn test_micro_compaction_elides_old_tool_output() {
+    // PRD §7.6 item 7: the time-based stage replaces AGED tool-result bodies
+    // with placeholder text. Six complete rounds with a keep window of five
+    // means exactly the oldest round's result is rewritten.
+    let compactor = compactor();
+    let messages = tool_rounds(super::MICRO_KEEP_TOOL_ROUNDS + 1, AGED_BODY);
     let stale = Some(Utc::now() - Duration::hours(2));
     let outcome = compactor
-        .micro_compact(&messages, stale, None)
+        .micro_compact(&messages, stale)
         .await
         .expect("micro compaction succeeds")
         .expect("time-based stage applies");
-    // No kept tool message may lack a preceding assistant tool_calls message.
+    let elided: Vec<&ChatMessage> = outcome
+        .messages
+        .iter()
+        .filter(|m| m.content.as_deref() == Some(crate::prompt::texts::MICRO_ELIDED_TOOL_OUTPUT))
+        .collect();
+    assert_eq!(
+        elided.len(),
+        1,
+        "exactly the oldest round's tool body is elided: {:?}",
+        outcome.messages
+    );
+    assert_eq!(
+        elided[0].role, "tool",
+        "the placeholder lands on a tool message"
+    );
+    assert_eq!(
+        elided[0].tool_call_id.as_deref(),
+        Some("call-0"),
+        "the call id survives so the wire pairing stays intact"
+    );
+    // The cleared record describes exactly that rewrite.
+    let cleared = outcome
+        .cleared
+        .expect("a micro round reports what it cleared");
+    assert_eq!(cleared.messages, 1);
+    assert_eq!(cleared.tool_results, 1);
+    assert!(
+        cleared.tokens > 0,
+        "eliding a body must release tokens: {cleared:?}"
+    );
+}
+
+#[tokio::test]
+async fn test_micro_compaction_keeps_operator_instructions_verbatim() {
+    // The defect this rule exists to prevent: the old round deleted the whole
+    // stale middle, silently taking every instruction with it. Every user and
+    // assistant message must come out byte-identical.
+    let compactor = compactor();
+    let mut messages = tool_rounds(super::MICRO_KEEP_TOOL_ROUNDS + 2, AGED_BODY);
+    // Sprinkle instructions through the aged region (indices 1..cutoff), the
+    // exact span the old implementation deleted.
+    messages.insert(2, ChatMessage::text("user", "do not modify any code"));
+    messages.insert(6, ChatMessage::text("user", "only write documentation"));
+    let stale = Some(Utc::now() - Duration::hours(2));
+    let outcome = compactor
+        .micro_compact(&messages, stale)
+        .await
+        .expect("micro compaction succeeds")
+        .expect("time-based stage applies");
+    assert_eq!(
+        outcome.messages.len(),
+        messages.len(),
+        "no message is dropped"
+    );
+    for (before, after) in messages.iter().zip(outcome.messages.iter()) {
+        assert_eq!(before.role, after.role, "roles align one-to-one");
+        if before.role != "tool" {
+            assert_eq!(
+                before.content, after.content,
+                "a non-tool message was rewritten; only tool bodies may change"
+            );
+            assert_eq!(before.tool_calls, after.tool_calls);
+            assert_eq!(before.reasoning_content, after.reasoning_content);
+        }
+    }
+    for instruction in ["do not modify any code", "only write documentation"] {
+        assert!(
+            outcome
+                .messages
+                .iter()
+                .any(|m| m.content.as_deref() == Some(instruction)),
+            "the operator's instruction {instruction:?} must survive verbatim"
+        );
+    }
+}
+
+#[tokio::test]
+async fn test_micro_compaction_elides_image_tool_parts() {
+    // An image tool result carries its payload in `content_parts`, which is
+    // priced HIGHER than text (IMAGE_TOKEN_ESTIMATE). Eliding only `content`
+    // would leave the expensive half in the aged round.
+    let compactor = compactor();
+    let mut messages = tool_rounds(super::MICRO_KEEP_TOOL_ROUNDS, AGED_BODY);
+    messages.push(ChatMessage::assistant_tool_calls(
+        None,
+        vec![shadow_provider::ToolCall {
+            id: "call-img".to_owned(),
+            r#type: "function".to_owned(),
+            function: shadow_provider::ToolCallFunction {
+                name: "read".to_owned(),
+                arguments: "{}".to_owned(),
+            },
+        }],
+    ));
+    messages.push(ChatMessage::tool_result_parts(
+        "call-img",
+        vec![shadow_provider::ContentPart::Image {
+            media_type: "image/png".to_owned(),
+            data: "aGVsbG8=".to_owned(),
+            width: None,
+            height: None,
+        }],
+    ));
+    // The image round is the LAST round appended but sits before the keep
+    // window only if enough rounds follow it; append the window again so the
+    // image round ages out.
+    let tail = tool_rounds(super::MICRO_KEEP_TOOL_ROUNDS, "fresh body");
+    messages.extend(tail.into_iter().skip(1));
+    let stale = Some(Utc::now() - Duration::hours(2));
+    let outcome = compactor
+        .micro_compact(&messages, stale)
+        .await
+        .expect("micro compaction succeeds")
+        .expect("time-based stage applies");
+    let image_result = outcome
+        .messages
+        .iter()
+        .find(|m| m.tool_call_id.as_deref() == Some("call-img"))
+        .expect("the aged image result still occupies its slot");
+    assert!(
+        image_result.content_parts.is_none(),
+        "the aged image payload must be cleared: {:?}",
+        image_result.content_parts
+    );
+    assert_eq!(
+        image_result.content.as_deref(),
+        Some(crate::prompt::texts::MICRO_ELIDED_TOOL_OUTPUT),
+        "the slot carries the placeholder"
+    );
+}
+
+#[tokio::test]
+async fn test_micro_compaction_keeps_recent_tool_rounds_verbatim() {
+    // The keep window is the whole point: a round inside it must not be
+    // touched, or the model would lose the results it is still working with.
+    let compactor = compactor();
+    let rounds = super::MICRO_KEEP_TOOL_ROUNDS + 3;
+    let messages = tool_rounds(rounds, AGED_BODY);
+    let stale = Some(Utc::now() - Duration::hours(2));
+    let outcome = compactor
+        .micro_compact(&messages, stale)
+        .await
+        .expect("micro compaction succeeds")
+        .expect("time-based stage applies");
+    for kept_round in (rounds - super::MICRO_KEEP_TOOL_ROUNDS)..rounds {
+        let expected = format!("{AGED_BODY} {kept_round}");
+        assert!(
+            outcome
+                .messages
+                .iter()
+                .any(|m| m.content.as_deref() == Some(expected.as_str())),
+            "round {kept_round} is inside the keep window and must stay verbatim"
+        );
+    }
+}
+
+#[tokio::test]
+async fn test_micro_compaction_second_idle_round_is_noop() {
+    // Idempotence: a second idle round finds every aged body already elided
+    // and must report the IDENTITY. Reporting a round would emit an event,
+    // mark post-compact and reset the idle anchor on every idle tick.
+    let compactor = compactor();
+    let messages = tool_rounds(super::MICRO_KEEP_TOOL_ROUNDS + 1, AGED_BODY);
+    let stale = Some(Utc::now() - Duration::hours(2));
+    let first = compactor
+        .micro_compact(&messages, stale)
+        .await
+        .expect("micro compaction succeeds")
+        .expect("the first round fires");
+    let second = compactor
+        .micro_compact(&first.messages, stale)
+        .await
+        .expect("micro compaction succeeds");
+    assert!(
+        second.is_none(),
+        "a second idle round over an already-elided store is the identity: {:?}",
+        second.map(|o| o.cleared)
+    );
+}
+
+#[tokio::test]
+async fn test_micro_compaction_never_orphans_tool_results() {
+    // The elision stage rewrites CONTENT only: it never moves a boundary, so
+    // a kept tool result can never lose its announcer. This pins the
+    // invariant on the shape that used to break it — a tool exchange at the
+    // very end of the store, with an aged group ahead of it.
+    let compactor = compactor();
+    let calls: Vec<shadow_provider::ToolCall> = ["call-1"]
+        .iter()
+        .map(|id| shadow_provider::ToolCall {
+            id: (*id).to_owned(),
+            r#type: "function".to_owned(),
+            function: shadow_provider::ToolCallFunction {
+                name: "read".to_owned(),
+                arguments: "{}".to_owned(),
+            },
+        })
+        .collect();
+    let mut messages = vec![ChatMessage::text("system", "You are shadow.")];
+    // One aged round whose body is big enough to be worth eliding.
+    for round in 0..=super::MICRO_KEEP_TOOL_ROUNDS {
+        let id = format!("aged-{round}");
+        messages.push(ChatMessage::text("user", format!("aged question {round}")));
+        messages.push(ChatMessage::assistant_tool_calls(
+            None,
+            vec![shadow_provider::ToolCall {
+                id: id.clone(),
+                r#type: "function".to_owned(),
+                function: shadow_provider::ToolCallFunction {
+                    name: "read".to_owned(),
+                    arguments: "{}".to_owned(),
+                },
+            }],
+        ));
+        messages.push(ChatMessage::tool_result(id, AGED_BODY));
+    }
+    // The trailing exchange that must keep its announcer.
+    messages.push(ChatMessage::text("user", "read the file"));
+    messages.push(ChatMessage::assistant_tool_calls(None, calls));
+    messages.push(ChatMessage::tool_result("call-1", "file contents"));
+    messages.push(ChatMessage::text("assistant", "done reading"));
+    let stale = Some(Utc::now() - Duration::hours(2));
+    let outcome = compactor
+        .micro_compact(&messages, stale)
+        .await
+        .expect("micro compaction succeeds")
+        .expect("time-based stage applies");
     assert_no_orphan_tool_results(&outcome.messages);
+    assert_eq!(
+        outcome.messages.len(),
+        messages.len(),
+        "the round rewrites bodies, never the message count"
+    );
+    assert!(
+        outcome.messages.iter().any(|message| message
+            .content
+            .as_deref()
+            .is_some_and(|content| content == "file contents")),
+        "the trailing exchange's payload is inside the keep window and stays verbatim"
+    );
 }
 
 /// Asserts every tool result in `messages` is preceded by its announcer —
@@ -558,140 +814,72 @@ fn assert_no_orphan_tool_results(messages: &[ChatMessage]) {
 
 #[tokio::test]
 async fn test_micro_compaction_keeps_trailing_tool_run() {
-    // The conversation ENDS with a tool run: [system, user, a(tool_calls),
-    // t1, t2]. Walking forward past the tool messages would empty the tail
-    // and delete the newest exchange; the tail start must instead move back
-    // to the announcer so the whole exchange survives.
+    // A conversation that ENDS with a tool run: the trailing round is inside
+    // the keep window, so every one of its messages — announcer, results and
+    // their bodies — must survive byte-identical while the aged rounds ahead
+    // of it are elided.
     let compactor = compactor();
-    let calls = vec![shadow_provider::ToolCall {
-        id: "call-1".to_owned(),
+    let trailing_call = |id: &str| shadow_provider::ToolCall {
+        id: id.to_owned(),
         r#type: "function".to_owned(),
         function: shadow_provider::ToolCallFunction {
             name: "read".to_owned(),
             arguments: "{}".to_owned(),
         },
-    }];
-    let messages = vec![
-        ChatMessage::text("system", "You are shadow."),
-        ChatMessage::text("user", "read both files"),
-        ChatMessage::assistant_tool_calls(None, calls.clone()),
-        ChatMessage::tool_result("call-1", "first file contents"),
-        ChatMessage::text("assistant", "interim summary"),
-        ChatMessage::assistant_tool_calls(None, calls),
-        ChatMessage::tool_result("call-1", "second file contents"),
-        ChatMessage::tool_result("call-1", "third file contents"),
-    ];
+    };
+    let mut messages = vec![ChatMessage::text("system", "You are shadow.")];
+    for round in 0..=super::MICRO_KEEP_TOOL_ROUNDS {
+        let id = format!("aged-{round}");
+        messages.push(ChatMessage::text("user", format!("aged question {round}")));
+        messages.push(ChatMessage::assistant_tool_calls(
+            None,
+            vec![trailing_call(&id)],
+        ));
+        messages.push(ChatMessage::tool_result(id, AGED_BODY));
+    }
+    // The newest exchange: an announcer with TWO results.
+    messages.push(ChatMessage::text("user", "read both files"));
+    messages.push(ChatMessage::assistant_tool_calls(
+        None,
+        vec![trailing_call("call-1"), trailing_call("call-2")],
+    ));
+    messages.push(ChatMessage::tool_result("call-1", "first file contents"));
+    messages.push(ChatMessage::tool_result("call-2", "second file contents"));
+    messages.push(ChatMessage::text("assistant", "done reading"));
     let stale = Some(Utc::now() - Duration::hours(2));
     let outcome = compactor
-        .micro_compact(&messages, stale, None)
+        .micro_compact(&messages, stale)
         .await
         .expect("micro compaction succeeds")
         .expect("time-based stage applies");
-    // The latest exchange — announcer plus its whole tool run — survives.
+    // The trailing round survives in full, verbatim.
+    for expected in ["first file contents", "second file contents"] {
+        assert!(
+            outcome
+                .messages
+                .iter()
+                .any(|m| m.content.as_deref() == Some(expected)),
+            "the newest tool payload {expected:?} must survive: {:?}",
+            outcome.messages
+        );
+    }
     assert!(
         outcome
             .messages
             .iter()
             .any(|m| m.role == "assistant" && m.tool_calls.is_some()),
-        "the assistant tool_calls announcer must survive: {:?}",
-        outcome.messages
+        "the assistant announcer survives"
     );
+    // And an aged round ahead of it WAS elided — the round is not a no-op.
     assert!(
         outcome
             .messages
             .iter()
-            .any(|m| m.role == "tool" && m.content.as_deref() == Some("third file contents")),
-        "the newest tool result must survive: {:?}",
+            .any(|m| m.content.as_deref() == Some(crate::prompt::texts::MICRO_ELIDED_TOOL_OUTPUT)),
+        "an aged body ahead of the keep window is elided: {:?}",
         outcome.messages
     );
-    // The stale middle (first user turn and first tool exchange) is dropped.
-    assert!(
-        !outcome
-            .messages
-            .iter()
-            .any(|m| m.content.as_deref() == Some("read both files")),
-        "the stale user turn must be dropped: {:?}",
-        outcome.messages
-    );
-    // And no orphaned tool result can appear.
     assert_no_orphan_tool_results(&outcome.messages);
-}
-
-#[tokio::test]
-async fn test_micro_compaction_snaps_head_off_split_tool_run() {
-    // Production 400 (2026-10-15, BytePlus session): a drifted head boundary
-    // sliced a 4-call announcer mid-results at the head seam — the kept head
-    // carried two unanswered call ids and the provider rejected the request.
-    // Whatever drift produces a boundary, the reshape must snap it back
-    // before the announcer so a kept head NEVER ends inside a tool run.
-    let compactor = compactor();
-    let calls: Vec<shadow_provider::ToolCall> = ["call-1", "call-2", "call-3", "call-4"]
-        .iter()
-        .map(|id| shadow_provider::ToolCall {
-            id: (*id).to_owned(),
-            r#type: "function".to_owned(),
-            function: shadow_provider::ToolCallFunction {
-                name: "read".to_owned(),
-                arguments: "{}".to_owned(),
-            },
-        })
-        .collect();
-    let messages = vec![
-        ChatMessage::text("system", "You are shadow."),
-        ChatMessage::assistant_tool_calls(None, calls), // idx1: the 4-call announcer
-        ChatMessage::tool_result("call-1", "r1"),       // idx2
-        ChatMessage::tool_result("call-2", "r2"),       // idx3: the drifted boundary lands here
-        ChatMessage::text("user", "mid"),               // idx4: culled middle
-        ChatMessage::text("assistant", "interim"),      // idx5: culled middle
-        ChatMessage::text("user", "latest"),            // idx6: tail window (len-2)
-        ChatMessage::text("assistant", "final"),        // idx7
-    ];
-    let stale = Some(Utc::now() - Duration::hours(2));
-    // Shape 1: the boundary lands INSIDE the run (announcer + 2 of 4
-    // results kept). The guard snaps the head back to the announcer's own
-    // index, dropping the split run whole from the head block.
-    let outcome = compactor
-        .micro_compact(&messages, stale, Some(4))
-        .await
-        .expect("micro compaction succeeds")
-        .expect("time-based stage applies");
-    let split_run_kept = outcome
-        .messages
-        .iter()
-        .any(|m| m.role == "assistant" && m.tool_calls.is_some());
-    assert!(
-        !split_run_kept,
-        "the split announcer must leave the kept head whole: {:?}",
-        outcome.messages
-    );
-    assert!(
-        outcome
-            .messages
-            .iter()
-            .any(|m| m.content.as_deref() == Some("latest")),
-        "the tail window survives: {:?}",
-        outcome.messages
-    );
-    // Shape 2: the boundary lands ON the announcer itself (all results
-    // culled) — the same drop-whole rule applies.
-    let outcome2 = compactor
-        .micro_compact(&messages, stale, Some(2))
-        .await
-        .expect("micro compaction succeeds")
-        .expect("time-based stage applies");
-    let announcer_kept = outcome2
-        .messages
-        .iter()
-        .any(|m| m.role == "assistant" && m.tool_calls.is_some());
-    assert!(
-        !announcer_kept,
-        "an announcer whose results were culled must leave the head: {:?}",
-        outcome2.messages
-    );
-    // Both shapes keep the conversation well-formed for the wire.
-    for outcome in [&outcome, &outcome2] {
-        assert_no_orphan_tool_results(&outcome.messages);
-    }
 }
 
 #[tokio::test]
@@ -1349,7 +1537,7 @@ fn test_fixed_clock_determinism() {
     let at_boundary =
         Some(base - chrono::Duration::from_std(super::TIME_BASED_IDLE).expect("duration"));
     let messages = long_conversation(1);
-    let none = futures::executor::block_on(compactor.micro_compact(&messages, at_boundary, None))
+    let none = futures::executor::block_on(compactor.micro_compact(&messages, at_boundary))
         .expect("micro compaction succeeds");
     assert!(none.is_none());
     let _ = SystemClock;
@@ -2039,51 +2227,6 @@ async fn test_summary_input_excludes_ineligible_messages() {
         !summary.contains("marker-xyz"),
         "harness wrapper content must not reach the generator: {summary:?}"
     );
-}
-
-#[test]
-fn test_head_end_stops_at_role_repeat_after_marker() {
-    // Contract 173 review fix: micro-compaction's head boundary comes from
-    // the loop-RECORDED rebuild length (primary source) — the lexical
-    // alternation guess is ambiguous (the first kept message may share the
-    // summary's role), so the exact producer-side length is carried instead.
-    // The recorded path culls post-rebuild stale middle again, ending idle
-    // micro-compaction's whole-store no-op degeneration. The lexical walk is
-    // only the resume/lost-provenance FALLBACK and stays conservative (its
-    // over-protection is bounded by the record when present).
-    let store = vec![
-        // Rebuilt head: file state + summary + alternating keeps.
-        ChatMessage::text("system", "[file state] read: a.rs"),
-        ChatMessage::text("user", "[compacted session summary]\nlead:body"),
-        ChatMessage::text("assistant", "kept answer one"),
-        ChatMessage::text("user", "kept question two"),
-        // Post-rebuild ordinary turns.
-        ChatMessage::text("assistant", "live answer one"),
-        ChatMessage::text("user", "stale middle question"),
-        ChatMessage::text("assistant", "stale middle answer"),
-        // The newest exchange (the tail window).
-        ChatMessage::text("user", "newest question"),
-        ChatMessage::text("assistant", "newest answer"),
-    ];
-    let head_len = 4usize;
-    let outcome = Compactor::drop_stale_tails(&store, Some(head_len)).expect("a real cull");
-    let kept_texts: Vec<_> = outcome
-        .messages
-        .iter()
-        .filter_map(|m| m.content.as_deref())
-        .collect();
-    assert!(
-        !kept_texts.iter().any(|t| t.contains("stale middle")),
-        "recorded boundary: post-rebuild stale middle is culled: {kept_texts:?}"
-    );
-    assert!(
-        kept_texts.iter().any(|t| t.contains("newest question")),
-        "the latest exchange survives in the tail window"
-    );
-    // Fallback arm: a store with the marker but NO recording (resume) still
-    // protects at least [system]+[summary]+opposite-role keeps.
-    let fallback = Compactor::drop_stale_tails(&store, None).expect("a real cull");
-    assert!(fallback.messages.len() >= 4);
 }
 
 // --- Contract 027 revision: the provider-backed (LLM) summary generator ---
@@ -2905,8 +3048,7 @@ async fn test_micro_compact_noop_emits_no_event() {
     // exactly the tail-window length of new messages leaves NO cullable
     // middle. micro_compact reports None — the caller emits no
     // Compaction(Micro) event, marks nothing post-compact and resets no
-    // idle anchor — and drop_stale_tails returns the IDENTITY (the old
-    // shape silently dropped the newest exchange beyond the head boundary).
+    // idle anchor — and elide_stale_tool_results returns the IDENTITY.
     let compactor = Compactor::new(
         ContextBudget::new(200_000, ContextBudget::TEST_MAX_OUTPUT_TOKENS),
         Arc::new(TruncatingGenerator),
@@ -2926,23 +3068,18 @@ async fn test_micro_compact_noop_emits_no_event() {
         ChatMessage::text("user", "newest question"),
         ChatMessage::text("assistant", "newest answer"),
     ];
-    let head_len = store.len() - 2;
     let idle_at: DateTime<Utc> = "2026-08-14T00:10:00Z".parse().expect("ts");
     let outcome = compactor
-        .micro_compact(&store, Some(idle_at), Some(head_len))
+        .micro_compact(&store, Some(idle_at))
         .await
         .expect("micro round runs");
+    // The store carries no tool rounds at all, so nothing is aged and the
+    // round reports the IDENTITY: no event, no post-compact mark, no idle
+    // anchor reset.
     assert!(
         outcome.is_none(),
-        "an identity-shaped store is a no-op round: {:?}",
+        "a store with no tool rounds is a no-op round: {:?}",
         outcome.map(|o| o.messages.len())
-    );
-    // The identity face: drop_stale_tails itself reports None — nothing is
-    // dropped (the old shape returned a truncated head that silently lost
-    // the tail window beyond it).
-    assert!(
-        Compactor::drop_stale_tails(&store, Some(head_len)).is_none(),
-        "no cullable middle means the round is the identity"
     );
 }
 

@@ -9538,6 +9538,7 @@ mod tests {
                     summary: None,
                     mode: None,
                     pivot_seq: None,
+                    cleared: None,
                 },
             ),
             (
@@ -10997,6 +10998,7 @@ mod tests {
                 summary: None,
                 mode: None,
                 pivot_seq: None,
+                cleared: None,
             },
             origin: None,
         };
@@ -18179,6 +18181,7 @@ mod tests {
                     summary: Some("body".to_owned()),
                     mode: Some("up_to".to_owned()),
                     pivot_seq: Some(1),
+                    cleared: None,
                 },
                 origin: None,
             },
@@ -18279,6 +18282,7 @@ mod tests {
                     summary: Some("body".to_owned()),
                     mode: mode.map(str::to_owned),
                     pivot_seq: pivot,
+                    cleared: None,
                 },
                 origin: None,
             })

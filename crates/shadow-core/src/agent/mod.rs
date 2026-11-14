@@ -1353,7 +1353,7 @@ impl AgentLoop {
         // (contract 200 single finalization; 178 anchor rule) — the reset
         // arm of the shared tail: staged spans, request memo, head boundary
         // and priced anchor all die with the replaced store.
-        self.finish_store_replacement(None, true);
+        self.finish_store_replacement(false, true);
         // Contract 204: the LSP diagnostics state (pending pushes, the
         // delivered dedup set and the document-open records) clears with
         // the conversation, so post-clear edits inject afresh.

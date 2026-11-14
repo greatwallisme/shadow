@@ -1254,6 +1254,7 @@ fn audit_family_cases() -> Vec<(&'static str, EventKind, &'static str, WitnessEx
                 summary: Some("summary api_key=sk-cp005".to_owned()),
                 mode: None,
                 pivot_seq: None,
+                cleared: None,
             },
             "sk-cp005",
             WitnessExpect::Absent,

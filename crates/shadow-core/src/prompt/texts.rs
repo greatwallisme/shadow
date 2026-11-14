@@ -90,6 +90,19 @@ pub const PARTIAL_COMPACT_UP_TO_PROMPT: &str = include_str!("assets/partial-comp
 /// projection site.
 pub const COLLAPSE_MARKER: &str = "[collapsed context]";
 
+/// The placeholder a time-based micro-compaction round writes over an aged
+/// tool result's body (PRD §7.6 item 7: "replace old tool_result content
+/// with placeholder text"). Model-visible, so it lives here — never inline
+/// at the elision site.
+///
+/// The wording carries the three facts the model needs to act correctly:
+/// content EXISTED (not an empty result), it was removed by CONTEXT
+/// COMPACTION (not by the tool), and re-running the tool recovers it. It
+/// deliberately carries no counts, timestamps or thresholds: those are
+/// internal bookkeeping, and the event stream — not the conversation —
+/// is where they belong.
+pub const MICRO_ELIDED_TOOL_OUTPUT: &str = "[tool output elided by context compaction]";
+
 /// The instruction appended to a span's staging summary request (contract
 /// 200): a small synchronous one-shot at the turn boundary. Model-visible —
 /// constant here, never inline at the staging site.
@@ -659,6 +672,7 @@ mod tests {
                 "SELECT_MEMORIES_SYSTEM_PROMPT",
                 SELECT_MEMORIES_SYSTEM_PROMPT,
             ),
+            ("MICRO_ELIDED_TOOL_OUTPUT", MICRO_ELIDED_TOOL_OUTPUT),
         ] {
             assert!(!has_cjk(text), "{name} is English-only");
         }

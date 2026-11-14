@@ -41,16 +41,16 @@ pub use debug::{
 };
 pub use event::interrupt_marker;
 pub use event::{
-    CHILD_OUTPUT_CAP_BYTES, CLOSE_REASON_HANGUP, CLOSE_REASON_QUIT, DEBUG_CATEGORIES,
-    DEBUG_CATEGORY_CACHE_USAGE, DEBUG_CATEGORY_CONFIG_RELOAD, DEBUG_CATEGORY_PROVIDER_REQUEST,
-    DEBUG_CATEGORY_PROVIDER_RESPONSE, DEBUG_CATEGORY_PROVIDER_WARMUP,
-    DEBUG_CATEGORY_RESOURCE_ALERT, DEBUG_CATEGORY_RETRY_BACKOFF, Event, EventKind, EventOrigin,
-    FileCheckpointEntry, FileCheckpointSource, ImageRefKind, POST_CAP_GRACE, TITLE_SOURCE_AUTO,
-    TITLE_SOURCE_USER, TITLE_SOURCES, TRUNCATION_MARKER, TaskSnapshot, ToolResultNotice,
-    ToolResultRef, TurnPrefixFingerprint, TurnUsageReport, UserImagePart, abandoned_stream_indices,
-    closed_run_prefix, consolidate_deltas, consolidate_deltas_for_version,
-    consolidate_deltas_for_version_owned, consolidate_deltas_owned, retained_streamed_text,
-    subagent_record_key,
+    CHILD_OUTPUT_CAP_BYTES, CLOSE_REASON_HANGUP, CLOSE_REASON_QUIT, CompactionCleared,
+    DEBUG_CATEGORIES, DEBUG_CATEGORY_CACHE_USAGE, DEBUG_CATEGORY_CONFIG_RELOAD,
+    DEBUG_CATEGORY_PROVIDER_REQUEST, DEBUG_CATEGORY_PROVIDER_RESPONSE,
+    DEBUG_CATEGORY_PROVIDER_WARMUP, DEBUG_CATEGORY_RESOURCE_ALERT, DEBUG_CATEGORY_RETRY_BACKOFF,
+    Event, EventKind, EventOrigin, FileCheckpointEntry, FileCheckpointSource, ImageRefKind,
+    POST_CAP_GRACE, TITLE_SOURCE_AUTO, TITLE_SOURCE_USER, TITLE_SOURCES, TRUNCATION_MARKER,
+    TaskSnapshot, ToolResultNotice, ToolResultRef, TurnPrefixFingerprint, TurnUsageReport,
+    UserImagePart, abandoned_stream_indices, closed_run_prefix, consolidate_deltas,
+    consolidate_deltas_for_version, consolidate_deltas_for_version_owned, consolidate_deltas_owned,
+    retained_streamed_text, subagent_record_key,
 };
 pub use event::{FILE_CHECKPOINT_SOURCE_RESTORE, FILE_CHECKPOINT_SOURCE_TURN};
 pub use gitprobe::git_repository_root;
@@ -334,7 +334,15 @@ pub use uri::{file_path, file_url};
 /// an older reader parses the line and ignores the key instead of failing
 /// (nothing is lost, and no projection pass is owed). The step is an
 /// identity on the header.
-pub const CURRENT_SESSION_VERSION: u32 = 35;
+///
+/// v35 -> v36 is an ADDITIVE FIELD on one event kind: `compaction` gains the
+/// optional `cleared` record carrying what a micro round actually rewrote
+/// (message count, tool-result count, released tokens). It is skip-
+/// serializing, so every non-micro round and every pre-v36 line serializes
+/// byte-identically to its old shape — a v36 writer appends the key only when
+/// the round cleared something, and an older reader ignores it (`Event` has no
+/// `deny_unknown_fields`). The step is an identity on the header.
+pub const CURRENT_SESSION_VERSION: u32 = 36;
 
 /// The wire version that introduced the IDE digest fields (REQ-SHADOW-049-PILL):
 /// `user_prompt.ide_summary` — the one-line dim digest the timeline renders

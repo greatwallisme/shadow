@@ -455,20 +455,27 @@ remote control、SDK 全是它的**投影**——所以这个 crate 里不能有
 
 ### Rule: micro-compaction — 微压缩
 
-场景: 时间基微压缩短路 等 4 项见证
+场景: 时间基微压缩占位旧工具输出 等 7 项见证
+  标签: critical
   测试:
     过滤: test_time_based_micro_compaction
+    过滤: test_micro_compaction_elides_old_tool_output
+    过滤: test_micro_compaction_keeps_operator_instructions_verbatim
+    过滤: test_micro_compaction_elides_image_tool_parts
+    过滤: test_micro_compaction_keeps_recent_tool_rounds_verbatim
+    过滤: test_micro_compaction_second_idle_round_is_noop
     过滤: test_compaction_failure_fallback
-    过滤: test_micro_round_records_head_segment_not_full_output
-    过滤: test_micro_compaction_snaps_head_off_split_tool_run
     层级: 单元
-  假设 时间基微压缩短路：距上次助手消息超过阈值；压缩失败回退全量：session-memory 压缩失败；微压缩产物只记头段为重建边界：微压缩产物为头块加尾窗；头接缝劈开工具组时回退边界：头边界落点多call announcer 与其结果之间（任何来源的漂移）
-  当 时间基微压缩短路：触发微压缩；压缩失败回退全量：处理；微压缩产物只记头段为重建边界：应用压缩结果；头接缝劈开工具组时回退边界：组装保留区
+  假设 时间基微压缩占位旧工具输出：距上次助手消息超过 `TIME_BASED_IDLE`；消息条数与角色序不变：会话含 8 个完整工具轮组且组间夹有操作者指令；操作者指令逐字存活：操作者的 user 消息位于被占位的工具轮之间；图像工具结果整体占位：旧工具轮的结果消息携带 `content_parts` 图像部件；最近工具轮原文保留：会话末尾有 3 个完整工具轮组；重复空闲轮幂等：同一会话连续两轮越过空闲阈值；压缩失败回退全量：session-memory 压缩失败
+  当 时间基微压缩占位旧工具输出：触发微压缩；消息条数与角色序不变：应用微压缩结果；操作者指令逐字存活：应用微压缩结果；图像工具结果整体占位：应用微压缩结果；最近工具轮原文保留：应用微压缩结果；重复空闲轮幂等：第二轮触发微压缩；压缩失败回退全量：处理
   那么 以下各条同时成立：
-    - 时间基微压缩短路：时间基微压缩优先短路后续 `cache_edits` / API 层阶段
+    - 时间基微压缩占位旧工具输出：时间基微压缩优先短路后续 `cache_edits` / API 层阶段，且不发起任何 provider 请求（纯本地）
+    - 消息条数与角色序不变：产物消息条数、逐条角色与被处理前完全一致，只有 `role: "tool"` 消息的内容被替换为占位符——删除任何一条消息都是本规则禁止的形状
+    - 操作者指令逐字存活：每条被占位工具轮之间的 user 消息内容与被处理前逐字节相同，`assistant` 文本消息同样逐字节相同——唯一允许变形的角色是 `tool`
+    - 图像工具结果整体占位：被占位工具结果的 `content_parts` 一并清空，产物中不存在任何残留的旧图像部件（只清 `content` 会留下更贵的图像载荷）
+    - 最近工具轮原文保留：最近 `MICRO_KEEP_TOOL_ROUNDS` 个完整工具轮组的内容逐字节不变，未被误占位
+    - 重复空闲轮幂等：第二轮不产生任何深拷贝以外的改变并返回 `None`——调用方因此不 emit 事件、不标记 post-compact、不重置空闲锚；重复占位会让每次空闲都制造一个假事件
     - 压缩失败回退全量：回退全量压缩且无异常中断
-    - 微压缩产物只记头段为重建边界：重建头边界记录头段长度而非整个产物（尾窗不是头保护语义）
-    - 头接缝劈开工具组时回退边界：边界回退到 announcer 之前整组剔除，kept 头块绝不以不完整工具组结尾
 
 ### Rule: permission-events — 权限决策事件
 
@@ -1295,17 +1302,17 @@ remote control、SDK 全是它的**投影**——所以这个 crate 里不能有
     过滤: test_micro_compaction_fires_in_turn
     过滤: test_micro_compaction_short_circuits_auto
     过滤: test_micro_compaction_never_orphans_tool_results
-    过滤: test_alternation_head_shift_counts_only_fillers_below_head
+    过滤: test_micro_compaction_event_carries_cleared_overview
     过滤: test_alternation_filler_drift_never_dangles_across_micro_rounds
     层级: 集成
-  假设 空闲超时微压缩触发：最后 assistant 消息在 TIME_BASED_IDLE 之前且注入的 Compactor；角色修复只按头下插入平移重建边界：头界之上有 `[user, user]` 相邻对被插 filler 修复；修复与微压缩多轮组合后 wire 良构：头块保护多call工具组且追加轮含注入提醒 user 簇
-  当 空闲超时微压缩触发：run_turn 起始驱动；微压缩短路自动压缩：微压缩已触发（返回 Some）；微压缩孤儿工具结果守卫：时间基微压缩在工具交换边界触发；角色修复只按头下插入平移重建边界：修复应用；修复与微压缩多轮组合后 wire 良构：反复角色修复与两轮空闲微压缩
+  假设 空闲超时微压缩触发：最后 assistant 消息在 TIME_BASED_IDLE 之前且注入的 Compactor；微压缩事件携带清理概览：生产回合触发时间基微压缩；修复与微压缩多轮组合后 wire 良构：头块保护多call工具组且追加轮含注入提醒 user 簇
+  当 空闲超时微压缩触发：run_turn 起始驱动；微压缩短路自动压缩：微压缩已触发（返回 Some）；微压缩孤儿工具结果守卫：时间基微压缩在工具交换边界触发；微压缩事件携带清理概览：读取该回合的 Compaction 事件；修复与微压缩多轮组合后 wire 良构：反复角色修复与两轮空闲微压缩
   那么 以下各条同时成立：
-    - 空闲超时微压缩触发：先跑 micro_compact 用其 messages 替换会话并标记 post-compact；丢弃陈旧轮尾、保留最新交换（027 语义）
+    - 空闲超时微压缩触发：先跑 micro_compact 用其 messages 替换会话并标记 post-compact；消息条数与角色序不变，被占位区间外的内容逐字节存活（本规则不删任何消息）
     - 微压缩短路自动压缩：同轮不再跑自动压缩（顺序：微压缩先行并短路）
-    - 微压缩孤儿工具结果守卫：不产生孤儿 tool_result（027 既有守卫在生产驱动下同样成立）
-    - 角色修复只按头下插入平移重建边界：重建头边界只按头边界之下的插入数平移（全店净增计账已废除）
-    - 修复与微压缩多轮组合后 wire 良构：每个 announcer 的全部 call id 均被紧随 tool 消息应答且头边界保持头段语义
+    - 微压缩孤儿工具结果守卫：不产生孤儿 tool_result —— 本规则不删除任何消息，因此该守卫由构造保证（占位只改内容，不移动边界）
+    - 微压缩事件携带清理概览：事件的 `cleared` 字段携带被占位工具消息条数、其余消息条数与释放的 token 数，且 `summary` 保持 `None`（概览不得复用 `summary`：TUI 见到 `summary` 就会折叠时间线）
+    - 修复与微压缩多轮组合后 wire 良构：每个 announcer 的全部 call id 均被紧随 tool 消息应答
 ### Rule: validate-before-dial — 拨号前完成参数校验
 
 场景: 未知动作零拨号 等 2 项见证
@@ -1982,22 +1989,20 @@ remote control、SDK 全是它的**投影**——所以这个 crate 里不能有
     - lazy 注入消息不占保留预算：保留区不含该消息（预算全部留给真实对话）
     - 含标签字面的用户正文照常保留：该消息逐字进入保留区（字面子串不触发排除，防误杀）
 
-场景: 多轮压缩旧摘要不回流保留区 等 6 项见证
+场景: 多轮压缩旧摘要不回流保留区 等 5 项见证
   测试:
     过滤: test_previous_summary_excluded_from_keep_region
     过滤: test_auto_compaction_base_over_budget_emits_error_event
     过滤: test_file_state_from_events_caps_read_paths
-    过滤: test_head_end_stops_at_role_repeat_after_marker
     过滤: test_partial_summary_request_filters_ineligible
     过滤: test_session_memory_gate_token_and_segments
     层级: 单元
-  假设 多轮压缩旧摘要不回流保留区：store 内已含上一轮 `[compacted session summary]` user 消息且其落在 预算窗口内；基座断言失败可观测：file_state 文本足以把重建基座推过 COMPACT_BASE_MAX_TOKENS 且 auto 触发成立；file state 路径数上限：会话事件累计 spilled 读超过 FILE_STATE_MAX_PATHS 条不同路径；head 边界以角色交替收束：重建形态 store 的摘要 user 消息之后跟保留区交替序列、再后是普通 对话段（user,user 连续或纯文本轮次）
-  当 多轮压缩旧摘要不回流保留区：二次压缩重建选取；基座断言失败可观测：compact_for_turn 收到 BaseOverBudget；file state 路径数上限：file_state_from_events 产出；head 边界以角色交替收束：drop_stale_tails 计算保护头；partial 摘要请求过滤不合格消息：片段压缩视图中含工具消息、系统记录与旧 marker 时发起摘要请求；保真门按 token 与消息分段计数：磁盘摘要仅 5 行标题（token 量低于门）时走 session-memory 策略
+  假设 多轮压缩旧摘要不回流保留区：store 内已含上一轮 `[compacted session summary]` user 消息且其落在 预算窗口内；基座断言失败可观测：file_state 文本足以把重建基座推过 COMPACT_BASE_MAX_TOKENS 且 auto 触发成立；file state 路径数上限：会话事件累计 spilled 读超过 FILE_STATE_MAX_PATHS 条不同路径
+  当 多轮压缩旧摘要不回流保留区：二次压缩重建选取；基座断言失败可观测：compact_for_turn 收到 BaseOverBudget；file state 路径数上限：file_state_from_events 产出；partial 摘要请求过滤不合格消息：片段压缩视图中含工具消息、系统记录与旧 marker 时发起摘要请求；保真门按 token 与消息分段计数：磁盘摘要仅 5 行标题（token 量低于门）时走 session-memory 策略
   那么 以下各条同时成立：
     - 多轮压缩旧摘要不回流保留区：该消息不进保留区也不消耗预算（新摘要覆盖旧摘要，零自我复制）
     - 基座断言失败可观测：回合事件流出现 EventKind::Error kind="compaction_failed" 且存储保持 压缩前形态、回合本身不中断
     - file state 路径数上限：read 列表恰好截取前 FILE_STATE_MAX_PATHS 条（排序序）且文档标注该帽 （无上限的路径列表会把基座总帽断言推入永久失败）
-    - head 边界以角色交替收束：head 保护恰在首个相邻重复角色处收束、其后陈旧对话段照常参与剔除 （idle 微压缩对重建后会话仍能清除中段、不再全店克隆 no-op）
     - partial 摘要请求过滤不合格消息：请求视图仅含过 keep_eligible 的合格消息（与 full 路径同一单源）
     - 保真门按 token 与消息分段计数：保真门拒绝、回退全量策略（行数不再冒充消息数）
 
@@ -2641,7 +2646,7 @@ remote control、SDK 全是它的**投影**——所以这个 crate 里不能有
     - up_to 方向压缩枢轴之前：seq>pivot 的消息原样保留且其前（含枢轴）被摘要替换
     - up_to 剥除保留段旧边界：保留段不含旧边界/旧摘要且反向扫描定位到新摘要
     - from 的 kept 前缀请求字节不变：请求中 kept 前缀部分与压缩前请求的对应前缀逐字节一致
-    - partial 应用压缩后文件恢复：restore_messages 产出恢复段且计入 head_len（manual 同权口径）
+    - partial 应用压缩后文件恢复：restore_messages 产出恢复段并进入重建后的会话（manual 同权口径）
     - 枢轴位于端点被拒绝：报错呈现、无压缩执行、无事件写入
 
 场景: 压缩失败原子回退 等 2 项见证
@@ -2678,17 +2683,17 @@ remote control、SDK 全是它的**投影**——所以这个 crate 里不能有
     过滤: test_staged_summary_computed_at_turn_boundary
     过滤: test_repeated_boundaries_stage_span_once
     过滤: test_manual_compact_resets_collapse_store
-    过滤: test_collapse_drain_invalidates_rebuild_head_bound
+    过滤: test_collapse_drain_drops_priced_anchor_and_spans
     层级: 单元
-  假设 span 资格要求回合组完整且老化：存在含未收束 tool_result 的段、以及尾后不足 2 个回合组的新段；span 永不跨越最近保留区：keep_region 边界内存在老化回合组；staging 在回合边界同步生成摘要：回合收束时存在资格 span 且估算过 collapse_stage_tokens；重复边界不重复 stage 同一区间：同一资格 span 连续经历 3 个回合边界；手动压缩重置 collapse store：store 存在 staged span 且执行手动 `/compact`（`compact_session`）；收缩 drain 失效头边界与锚：`rebuild_head_len` 已记录且 store 存在 staged span
-  当 span 资格要求回合组完整且老化：评估 staging 资格；span 永不跨越最近保留区：评估 staging 资格；staging 在回合边界同步生成摘要：回合边界处理；重复边界不重复 stage 同一区间：每个边界执行 staging 评估；手动压缩重置 collapse store：会话以压缩结果重建；收缩 drain 失效头边界与锚：`collapse_drain` 以 marker 整体替换收缩 store
+  假设 span 资格要求回合组完整且老化：存在含未收束 tool_result 的段、以及尾后不足 2 个回合组的新段；span 永不跨越最近保留区：keep_region 边界内存在老化回合组；staging 在回合边界同步生成摘要：回合收束时存在资格 span 且估算过 collapse_stage_tokens；重复边界不重复 stage 同一区间：同一资格 span 连续经历 3 个回合边界；手动压缩重置 collapse store：store 存在 staged span 且执行手动 `/compact`（`compact_session`）；收缩 drain 失效派生计量：已记录 priced anchor 且 store 存在 staged span
+  当 span 资格要求回合组完整且老化：评估 staging 资格；span 永不跨越最近保留区：评估 staging 资格；staging 在回合边界同步生成摘要：回合边界处理；重复边界不重复 stage 同一区间：每个边界执行 staging 评估；手动压缩重置 collapse store：会话以压缩结果重建；收缩 drain 失效派生计量：`collapse_drain` 以 marker 整体替换收缩 store
   那么 以下各条同时成立：
     - span 资格要求回合组完整且老化：两者均不入资格集，仅完整且老化的回合组段构成 span
     - span 永不跨越最近保留区：边界内消息不进入任何 span
     - staging 在回合边界同步生成摘要：collapse store 新增该 span 的 summary 且无后台任务创建
     - 重复边界不重复 stage 同一区间：store 中该区间仅 1 份 span、摘要请求仅发起 1 次且 savings 按区间计 1 次 （[2026-09-25 AG-4] 原实现 3 边界产出 3 份重复 span）
-    - 手动压缩重置 collapse store：collapse store 清空、派生计量（usage_anchor/request_cache/rebuild_head_len） 经单一收尾 helper 丢弃，下一请求视图无陈旧 span（与 `clear_session` 同型； [2026-09-25 AG-3] 原路径漏 clear 致静默丢内容或投影越界 panic）
-    - 收缩 drain 失效头边界与锚：头边界失效为 None、`usage_anchor` 丢弃、store 无陈旧 span（微压缩不再接受 陈旧边界错分 drain 后形状；None 清场臂与 `clear_session`/`restore_messages` 同型）
+    - 手动压缩重置 collapse store：collapse store 清空、派生计量（usage_anchor/request_cache） 经单一收尾 helper 丢弃，下一请求视图无陈旧 span（与 `clear_session` 同型； [2026-09-25 AG-3] 原路径漏 clear 致静默丢内容或投影越界 panic）
+    - 收缩 drain 失效派生计量：`usage_anchor` 丢弃、store 无陈旧 span（与 `clear_session`/`restore_messages` 同型）
 
 场景: 原地增删平移 span 坐标 等 6 项见证
   测试:
@@ -2700,7 +2705,7 @@ remote control、SDK 全是它的**投影**——所以这个 crate 里不能有
     过滤: test_drain_adds_no_rollout_events
     层级: 单元
   假设 原地增删平移 span 坐标：store 存在 staged span 且回合开头发生角色交替 filler 插入（右移 k） 或孤儿 tool_call 删除（左移 k）；投影跳过越界 span 并留诊断：store 存在坐标越过当前消息数的失效 span；投影不改写存储与时间线：collapse store 存在已就绪 span；投影计入预算估算：span 已被投影为摘要；真实溢出触发一次性 drain：主请求返回类型化 PromptTooLong 且 store 存在 staged span；drain 不新增 rollout 事件：drain 已执行
-  当 原地增删平移 span 坐标：位移经单点上报；投影跳过越界 span 并留诊断：构建请求视图；投影不改写存储与时间线：构建请求视图；投影计入预算估算：计算 head_len 与双帽预算；真实溢出触发一次性 drain：错误臂前置触发点处理；drain 不新增 rollout 事件：检查事件流
+  当 原地增删平移 span 坐标：位移经单点上报；投影跳过越界 span 并留诊断：构建请求视图；投影不改写存储与时间线：构建请求视图；投影计入预算估算：估算带 span 节省的用量；真实溢出触发一次性 drain：错误臂前置触发点处理；drain 不新增 rollout 事件：检查事件流
   那么 以下各条同时成立：
     - 原地增删平移 span 坐标：全部 span 坐标随动平移、跨变更点 span 裁边，投影替换区间与原内容对齐 （[2026-09-25 AG-5] 原实现不维护坐标致 marker 错位静默换错内容）
     - 投影跳过越界 span 并留诊断：该 span 被跳过且留诊断，请求构建不 panic（[2026-09-25 AG-3 防御臂]）

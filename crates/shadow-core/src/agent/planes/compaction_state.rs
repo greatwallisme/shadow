@@ -6,12 +6,11 @@
 //!
 //! 1. **The round's inputs** — the driver, the file ledger and the summary
 //!    path: what a round is executed against.
-//! 2. **The head boundary and the priced anchor** — `rebuild_head_len`,
-//!    `usage_anchor` and `anchor_savings_baseline`: produced where the shape
-//!    is known exactly, consumed by micro-compaction's idle check and the ctx
-//!    metering. They are dropped TOGETHER by [`CompactionState::drop_pricing`]
-//!    because an anchor without its boundary prices the wrong face, which is
-//!    exactly the double-count the 181 revision set out to kill.
+//! 2. **The priced anchor** — `usage_anchor` and `anchor_savings_baseline`:
+//!    produced where the shape is known exactly, consumed by the ctx metering.
+//!    They are dropped TOGETHER by [`CompactionState::drop_pricing`] because an
+//!    anchor without its baseline prices the wrong face, which is exactly the
+//!    double-count the 181 revision set out to kill.
 //! 3. **The conversation node** — the sticky prefix fingerprint (contract 190
 //!    batch 3b).
 //! 4. **The collapse face** — the staged spans and their staging gates
@@ -49,9 +48,6 @@ pub(crate) struct CompactionState {
     file_state: FileState,
     /// The session summary path the session-memory strategy consults.
     session_summary_path: Option<std::path::PathBuf>,
-    /// The head-protected block length the last rebuild installed (contract
-    /// 173 review fix) — PRIMARY source for micro-compaction's boundary.
-    rebuild_head_len: Option<usize>,
     /// The durable usage anchor (contract 181 revision).
     usage_anchor: Option<UsageAnchor>,
     /// The collapse savings priced into the anchor when it was set (contract
@@ -102,7 +98,6 @@ impl CompactionState {
             compactor: None,
             file_state: FileState::default(),
             session_summary_path: None,
-            rebuild_head_len: None,
             usage_anchor: None,
             anchor_savings_baseline: 0,
             conversation_node: 0,
@@ -174,16 +169,6 @@ impl CompactionState {
     /// A clone of the session summary path (the plan builders own theirs).
     pub(crate) fn session_summary_path_cloned(&self) -> Option<std::path::PathBuf> {
         self.session_summary_path.clone()
-    }
-
-    /// The recorded head boundary (contract 173 review fix).
-    pub(crate) fn rebuild_head_len(&self) -> Option<usize> {
-        self.rebuild_head_len
-    }
-
-    /// Records (or clears) the head boundary.
-    pub(crate) fn set_rebuild_head_len(&mut self, head_len: Option<usize>) {
-        self.rebuild_head_len = head_len;
     }
 
     /// The durable usage anchor.
@@ -293,13 +278,6 @@ impl CompactionState {
     #[cfg(test)]
     pub(crate) fn set_auto_compact_failures(&mut self, failures: u32) {
         self.auto_compact_failures = failures;
-    }
-
-    /// Seeds the head boundary directly (tests that pin micro-compaction's
-    /// boundary handling without running a full rebuild).
-    #[cfg(test)]
-    pub(crate) fn set_rebuild_head_len_test(&mut self, head_len: Option<usize>) {
-        self.rebuild_head_len = head_len;
     }
 
     /// Seeds the usage anchor directly (tests that pin the projected-view
@@ -436,14 +414,12 @@ impl CompactionState {
     /// The store-replacement tail's PLANE HALF, called by
     /// [`AgentLoop::finish_store_replacement`] (the B1 pipeline's single
     /// finalizer): every compaction face ends there, and this is the part of
-    /// it this plane owns — the staged spans, the priced anchor with its
-    /// baseline, and the head boundary all die with the replaced
-    /// conversation. The loop-side half adds the sent boundary, the request
-    /// memo and the read-ledger clear, which reach planes this one must not
-    /// know about.
-    pub(crate) fn forget_replaced_conversation(&mut self, head_len: Option<usize>) {
+    /// it this plane owns — the staged spans and the priced anchor with its
+    /// baseline both die with the replaced conversation. The loop-side half
+    /// adds the sent boundary, the request memo and the read-ledger clear,
+    /// which reach planes this one must not know about.
+    pub(crate) fn forget_replaced_conversation(&mut self) {
         self.collapse.clear();
         self.drop_pricing();
-        self.rebuild_head_len = head_len;
     }
 }

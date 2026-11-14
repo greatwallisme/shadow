@@ -490,6 +490,21 @@ pub enum EventKind {
         /// full rounds and pre-v16 lines.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pivot_seq: Option<u64>,
+        /// What a micro round actually cleared (`session v36`). Absent on
+        /// every pre-v36 line and on every round that drops nothing (all
+        /// rebuild rounds), which is why the field is skip-serializing.
+        ///
+        /// It exists because a micro round persists `summary: None`: the
+        /// only trace of a whole-context rewrite used to be the collapsed
+        /// `tokens_after`, so no surface could report 「the context was
+        /// rewritten」 without guessing from that number.
+        ///
+        /// Deliberately NOT folded into `summary`: the TUI treats any
+        /// summary-bearing compaction as a timeline fold
+        /// (`clear_timeline_for_compaction`), so an overview riding that
+        /// field would silently wipe the transcript on every idle round.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cleared: Option<CompactionCleared>,
     },
     /// A memory sink operation.
     MemoryUpdated { action: String, memory_path: String },
@@ -1047,6 +1062,27 @@ impl TaskSnapshot {
     }
 }
 
+/// What a micro-compaction round actually cleared (`session v36`).
+///
+/// A micro round rewrites the conversation in place instead of rebuilding it
+/// from a summary, so it persists `summary: None` — and before this record
+/// the only trace of that rewrite was the collapsed `tokens_after`. This
+/// struct is the honest description of what happened: how many messages were
+/// rewritten, how many of them were tool payloads, and how many tokens the
+/// round released.
+///
+/// The counts are the round's OWN observation of the store it rewrote; they
+/// are never recomputed on resume (the pre-round store is gone by then).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct CompactionCleared {
+    /// Messages whose content this round replaced.
+    pub messages: usize,
+    /// How many of `messages` carried `role: "tool"`.
+    pub tool_results: usize,
+    /// Tokens released: `tokens_before - tokens_after`, floored at zero.
+    pub tokens: u64,
+}
+
 /// The prefix fingerprint of one turn's request (contract 190): the four
 /// FNV-1a section hashes plus the model name — the wire mirror of core's
 /// diagnostics fingerprint, shared by the [`EventKind::TurnUsage`] event
@@ -1194,6 +1230,14 @@ impl EventKind {
     pub fn min_session_version(&self) -> u32 {
         match self {
             Self::ReasoningText { .. } | Self::AssistantText { .. } => 6,
+            // A cleared-overview record is v36 vocabulary: the field is
+            // skip-serializing, so every other Compaction shape serializes
+            // byte-identically to its pre-v36 form and must NOT gate here.
+            // Ordered FIRST among the Compaction arms so a v36 micro round
+            // carries the highest gate of the fields it actually writes.
+            Self::Compaction {
+                cleared: Some(_), ..
+            } => 36,
             // A partial round is v16 vocabulary (contract 199): its
             // mode/pivot fields ride the skip-serializing-if Option pair,
             // so a full round serializes exactly like the v7 shape. Only
@@ -1409,6 +1453,19 @@ impl EventKind {
                 summary: Some(text),
                 ..
             } => Some(text),
+            _ => None,
+        }
+    }
+
+    /// What a micro-compaction round cleared (session v36): the single
+    /// accessor for the record's counts. `None` on every non-micro round,
+    /// every round that dropped nothing, and every pre-v36 line — the three
+    /// cases are intentionally indistinguishable at the read face, because
+    /// all three mean "this round has nothing to report about clearing".
+    #[must_use]
+    pub fn compaction_cleared(&self) -> Option<&CompactionCleared> {
+        match self {
+            Self::Compaction { cleared, .. } => cleared.as_ref(),
             _ => None,
         }
     }
@@ -3407,6 +3464,7 @@ mod tests {
                 summary: Some(String::new()),
                 mode: None,
                 pivot_seq: None,
+                cleared: None,
             }
             .min_session_version(),
             7
@@ -3501,7 +3559,7 @@ mod tests {
         // through serde snake_case tagging. The migration registry lives
         // in shadow-contract (checked there — protocol has no internal
         // dependencies).
-        assert_eq!(crate::CURRENT_SESSION_VERSION, 35);
+        assert_eq!(crate::CURRENT_SESSION_VERSION, 36);
         // The IDE-digest constant names the vintage that introduced the
         // additive `user_prompt` `ide_summary` field (REQ-SHADOW-049-PILL)
         // and must never drift from this bump.
@@ -3626,6 +3684,7 @@ mod tests {
             summary: Some("the conversation".to_owned()),
             mode: None,
             pivot_seq: None,
+            cleared: None,
         };
         let without_body = EventKind::Compaction {
             reason: "time".to_owned(),
@@ -3635,6 +3694,7 @@ mod tests {
             summary: None,
             mode: None,
             pivot_seq: None,
+            cleared: None,
         };
         assert_eq!(with_body.min_session_version(), 7);
         assert_eq!(without_body.min_session_version(), 1);
@@ -3675,6 +3735,7 @@ mod tests {
             summary: Some("kept prefix + tail summary".to_owned()),
             mode: Some("from".to_owned()),
             pivot_seq: Some(37),
+            cleared: None,
         };
         let partial_up_to = EventKind::Compaction {
             reason: "manual".to_owned(),
@@ -3684,6 +3745,7 @@ mod tests {
             summary: Some("head summary + kept tail".to_owned()),
             mode: Some("up_to".to_owned()),
             pivot_seq: Some(37),
+            cleared: None,
         };
         let full = EventKind::Compaction {
             reason: "manual".to_owned(),
@@ -3693,6 +3755,7 @@ mod tests {
             summary: Some("the conversation".to_owned()),
             mode: None,
             pivot_seq: None,
+            cleared: None,
         };
         assert_eq!(partial_from.min_session_version(), 16);
         assert_eq!(partial_up_to.min_session_version(), 16);
@@ -3778,7 +3841,7 @@ mod tests {
         };
         assert_eq!(blocking.min_session_version(), 30);
         assert_eq!(crate::SESSION_VERSION_HOOK_REWAKE, 30);
-        assert_eq!(crate::CURRENT_SESSION_VERSION, 35);
+        assert_eq!(crate::CURRENT_SESSION_VERSION, 36);
         assert_eq!(blocking.type_name(), "hook_rewake");
         assert!(blocking.is_audit_event());
         // A silent (non-blocking) completion is the same vocabulary — the
@@ -4880,7 +4943,7 @@ mod tests {
         assert_eq!(kind.type_name(), "resource_alert");
         assert_eq!(kind.min_session_version(), 32);
         assert_eq!(crate::SESSION_VERSION_RESOURCE_ALERT, 32);
-        assert_eq!(crate::CURRENT_SESSION_VERSION, 35);
+        assert_eq!(crate::CURRENT_SESSION_VERSION, 36);
         assert!(!kind.is_audit_event(), "self-observation is not audited");
         assert!(kind.persists_mid_turn(None), "a parent alert persists");
         let EventKind::ResourceAlert { alert, .. } = &kind else {

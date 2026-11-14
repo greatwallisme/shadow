@@ -4298,6 +4298,17 @@ impl Model {
                 };
                 let message = if summary {
                     format!("Compacted {tokens_before} → {tokens_after} tokens")
+                } else if let Some(cleared) = event.kind.compaction_cleared() {
+                    // A micro round rewrites tool bodies in place, so the
+                    // operator-visible fact is WHAT was cleared, not just the
+                    // token delta. The timeline is NOT folded: the
+                    // conversation is still there, only its oldest tool
+                    // payloads were replaced.
+                    format!(
+                        "Idle compaction: {} tool results elided, {} tokens released \
+                         ({tokens_before} → {tokens_after})",
+                        cleared.tool_results, cleared.tokens
+                    )
                 } else {
                     format!(
                         "Compaction ({reason}/{strategy}): {tokens_before} → {tokens_after} tokens"
@@ -13259,6 +13270,37 @@ mod tests {
     }
 
     #[test]
+    fn test_micro_compaction_renders_cleared_overview_without_folding() {
+        // A micro round rewrote tool bodies in place: the conversation is
+        // STILL THERE, so the timeline must not fold — but the operator must
+        // be able to see WHAT was cleared instead of inferring it from a
+        // collapsed token count.
+        let mut model = Model::new();
+        model.apply(text_delta(0, "kept conversation"));
+        model.flush_text();
+        let before_blocks = model.blocks.len();
+        model.apply(event(
+            1,
+            r#"{"type":"compaction","reason":"time","strategy":"micro","tokens_before":235861,"tokens_after":98700,"cleared":{"messages":180,"tool_results":180,"tokens":137161}}"#,
+        ));
+        assert!(
+            !model.blocks.is_empty(),
+            "a micro round never folds the timeline"
+        );
+        let lines = render_lines(&mut model, 80, 24);
+        let joined = lines.join("\n");
+        assert!(
+            joined.contains("Idle compaction: 180 tool results elided, 137161 tokens released"),
+            "the cleared overview renders: {joined}"
+        );
+        assert!(
+            joined.contains("kept conversation"),
+            "the conversation survives a micro round: {joined}"
+        );
+        let _ = before_blocks;
+    }
+
+    #[test]
     fn test_partial_compaction_keeps_timeline_and_skips_fold_notice() {
         // Contract 199: a PARTIAL round (mode from/up_to) never folds the
         // timeline — `from` folding would hide the kept prefix that is its
@@ -13282,6 +13324,7 @@ mod tests {
                 summary: Some("the summary body".to_owned()),
                 mode: Some("from".to_owned()),
                 pivot_seq: Some(2),
+                cleared: None,
             },
             origin: None,
         });

@@ -596,6 +596,7 @@ async fn partial_compact_round(
             tokens_before,
             tokens_after,
             summary,
+            cleared,
             ..
         } => shadow_protocol::EventKind::Compaction {
             reason,
@@ -605,6 +606,10 @@ async fn partial_compact_round(
             summary,
             mode: Some(direction.as_str().to_owned()),
             pivot_seq: Some(child_pivot),
+            // The child inherits the parent round's cleared record verbatim:
+            // the fork IS the partial round, so a dropped field would make
+            // the child's audit trail disagree with the parent's.
+            cleared,
         },
         other => other,
     };

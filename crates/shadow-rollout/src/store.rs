@@ -4044,6 +4044,7 @@ fn redact_event(event: &Event) -> Event {
             summary,
             mode,
             pivot_seq,
+            cleared,
         } => EventKind::Compaction {
             reason: reason.clone(),
             strategy: strategy.clone(),
@@ -4061,6 +4062,10 @@ fn redact_event(event: &Event) -> Event {
             // content: it passes through verbatim.
             mode: mode.clone(),
             pivot_seq: *pivot_seq,
+            // The cleared record is pure arithmetic (counts plus a token
+            // delta): no conversation content to redact, so it passes
+            // through verbatim like the partial pair above.
+            cleared: *cleared,
         },
         EventKind::MemoryRecallInjected { topics, content } => {
             EventKind::MemoryRecallInjected {
@@ -6180,6 +6185,7 @@ mod tests {
             summary: Some("decided the key is api_key = sk-live-secret-value".to_owned()),
             mode: None,
             pivot_seq: None,
+            cleared: None,
         };
         store.append(&id, &summary_event).expect("appends");
         let exported = store
@@ -7613,6 +7619,7 @@ mod tests {
                     summary: Some("summary api_key=sk-cp005".to_owned()),
                     mode: None,
                     pivot_seq: None,
+                    cleared: None,
                 },
                 "sk-cp005",
                 true,
@@ -9516,9 +9523,9 @@ mod tests {
             loaded.migrated,
             vec![
                 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34,
-                35
+                35, 36
             ],
-            "exactly the v14..v34 steps apply (v33 rewrites the retired skill_tool_denied rows, v34 is the additive end boundary)"
+            "exactly the v14..v36 steps apply (v33 rewrites the retired skill_tool_denied rows, v34..v36 are additive)"
         );
         assert_eq!(loaded.raw_version, 13, "the on-disk vintage is preserved");
         assert_eq!(loaded.events.len(), 1, "nothing dropped");
@@ -9558,7 +9565,7 @@ mod tests {
         assert_eq!(
             loaded.migrated,
             vec![
-                17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35
+                17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36
             ],
             "exactly the v17 + v18 + v19 + v20 + v21 + v22 + v23 + v24 + v25 + v26 + v27 + v28 + v29 + v30 + v31 + v32 identity steps apply"
         );
@@ -9611,7 +9618,7 @@ mod tests {
         assert_eq!(
             loaded.migrated,
             vec![
-                18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35
+                18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36
             ],
             "exactly the v18 + v19 + v20 + v21 + v22 + v23 + v24 + v25 + v26 + v27 + v28 + v29 + v30 + v31 + v32 identity steps apply"
         );
@@ -9690,9 +9697,10 @@ mod tests {
         assert_eq!(
             loaded.migrated,
             vec![
-                15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35
+                15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35,
+                36
             ],
-            "exactly the v15..v35 steps apply (v33 rewrites the retired skill_tool_denied rows, v34/v35 are additive)"
+            "exactly the v15..v36 steps apply (v33 rewrites the retired skill_tool_denied rows, v34..v36 are additive)"
         );
         assert_eq!(
             loaded.header.version.0,
@@ -10370,6 +10378,7 @@ mod tests {
                 summary: Some("kept prefix + tail summary".to_owned()),
                 mode: Some("from".to_owned()),
                 pivot_seq: Some(37),
+                cleared: None,
             },
             origin: None,
         };
@@ -10385,6 +10394,7 @@ mod tests {
                 summary: Some("head summary + kept tail".to_owned()),
                 mode: Some("up_to".to_owned()),
                 pivot_seq: Some(41),
+                cleared: None,
             },
             origin: None,
         };

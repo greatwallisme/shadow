@@ -458,6 +458,17 @@ pub fn session_migrations() -> Vec<MigrationStep> {
             "ide selection digest: user_prompt ide_summary field",
             "header unchanged; user_prompt events gain the additive ide_summary field",
         ),
+        // v35 -> v36 is purely additive (the micro-compaction cleared
+        // record): `compaction` gains the optional `cleared` field carrying
+        // what a micro round rewrote (message count, tool-result count,
+        // released tokens). skip-serializing, so every non-micro round and
+        // every pre-v36 line serializes byte-identically to its old shape —
+        // the HEADER is untouched and the step is an identity on it.
+        step(
+            36,
+            "micro-compaction cleared record: compaction cleared field",
+            "header unchanged; compaction events gain the additive cleared record",
+        ),
     ]
 }
 

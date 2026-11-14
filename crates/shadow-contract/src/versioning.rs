@@ -855,6 +855,19 @@ pub fn shipped_changelog() -> ChangeLog {
         "session: additive field only — header identity, no data migration",
     )
     .expect("shipped session v35 migration registers");
+    // Micro-compaction cleared record: `compaction` gains the optional
+    // `cleared` field describing what a micro round rewrote. Purely
+    // additive (skip-serializing), so a pre-v36 line and every non-micro
+    // round serialize exactly as before.
+    log.register(
+        BreakingChange {
+            version: 36,
+            surface: Surface::Session,
+            description: "micro-compaction cleared record: compaction cleared field".to_owned(),
+        },
+        "session: additive field only — header identity, no data migration",
+    )
+    .expect("shipped session v36 migration registers");
     // Contract 205: the CLI surface gains the `--minimal` global flag (the
     // folded startup profile, accepted on every mode including serve).
     // Additive flag only — no data migration.

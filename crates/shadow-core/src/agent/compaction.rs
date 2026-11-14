@@ -42,11 +42,10 @@ pub const AUDITED_SHARED_SURFACES: [&str; 10] = [
 /// DIFFERENT enumeration from [`AUDITED_SHARED_SURFACES`]: these are the
 /// loop's own state faces the compact paths (auto / manual / partial)
 /// replace, never a shared-state inventory.
-pub const MAIN_COMPACT_RESET_SURFACES: [&str; 9] = [
+pub const MAIN_COMPACT_RESET_SURFACES: [&str; 8] = [
     "message-store",
     "request-cache",
     "usage-anchor",
-    "rebuild-head-len",
     "file-state",
     "cache-diagnostics-baseline",
     "lazy-injected-set",
@@ -657,9 +656,9 @@ impl AgentLoop {
     /// Application is ATOMIC (contract 199): the engine runs to completion
     /// before any state mutates; a failed or cancelled round leaves the
     /// store, the counters and the rollout untouched. A completed round
-    /// applies the manual-grade bookkeeping (179 file restore included,
-    /// head_len counted after it) and returns the wire event — the caller
-    /// persists it into the forked child session. No session-summary path
+    /// applies the manual-grade bookkeeping (179 file restore included) and
+    /// returns the wire event — the caller persists it into the forked child
+    /// session. No session-summary path
     /// exists here: the on-disk session summary is a WHOLE-conversation
     /// artifact, never valid for a direction-bounded half-range round.
     ///
@@ -729,7 +728,9 @@ impl AgentLoop {
             strategy: crate::compaction::CompactionStrategy::Full,
             tokens_before: outcome.tokens_before,
             tokens_after: outcome.tokens_after,
-            head_len: outcome.messages.len(),
+            // A partial round rebuilds instead of clearing: see the event
+            // construction site above for why it reports nothing cleared.
+            cleared: None,
             messages: outcome.messages.clone(),
             file_state: file_state.clone(),
         };
@@ -762,6 +763,9 @@ impl AgentLoop {
                 summary: Some(outcome.summary),
                 mode: Some(direction.as_str().to_owned()),
                 pivot_seq: Some(pivot_seq),
+                // A partial round rebuilds one side from a summary: it both
+                // drops and replaces, so it reports nothing as「cleared」.
+                cleared: None,
             },
             origin: None,
         }])
@@ -806,13 +810,7 @@ impl AgentLoop {
         let micro_fired = {
             let compactor = self.compaction.compactor_cloned()?;
             let sent = &self.prefix.conversation()[..self.prefix.messages().sent_count()];
-            compactor
-                .micro_compact(
-                    sent,
-                    self.last_assistant_at,
-                    self.compaction.rebuild_head_len(),
-                )
-                .await
+            compactor.micro_compact(sent, self.last_assistant_at).await
         };
         // An identity round (nothing cullable) and a Busy skip both fall through
         // to the threshold probe — the micro stage neither consumed the round
@@ -869,11 +867,7 @@ impl AgentLoop {
                 // caller could build the plan directly.
                 let sent = &self.prefix.conversation()[..self.prefix.messages().sent_count()];
                 compactor
-                    .micro_compact(
-                        sent,
-                        self.last_assistant_at,
-                        self.compaction.rebuild_head_len(),
-                    )
+                    .micro_compact(sent, self.last_assistant_at)
                     .await?
                     .ok_or(crate::compaction::CompactionError::Busy)?
             }
@@ -1437,7 +1431,7 @@ impl AgentLoop {
         // would keep pricing a prefix that no longer exists. `None` selects
         // the reset arm of the shared tail; `mark_prefix_sent` above stays
         // the drain's own sent-boundary semantics.
-        self.finish_store_replacement(None, false);
+        self.finish_store_replacement(false, false);
         self.publish_ctx_snapshot();
     }
 
@@ -1738,13 +1732,13 @@ impl AgentLoop {
     /// publication.
     pub(super) fn finish_store_replacement(
         &mut self,
-        head_len: Option<usize>,
+        freeze_store: bool,
         voids_read_observations: bool,
     ) {
-        if head_len.is_some() {
+        if freeze_store {
             self.prefix.messages_mut().mark_sent();
         }
-        self.compaction.forget_replaced_conversation(head_len);
+        self.compaction.forget_replaced_conversation();
         self.budget.drop_request_cache();
         // Contract 225 (2026-09-30b): a conversation whose read results are
         // gone must not keep a freshness ledger that vouches for them —
@@ -1801,7 +1795,6 @@ impl AgentLoop {
         //    The messages are collected BEFORE pushing: `restore` may borrow
         //    `self.file_state`, which the push loop would otherwise conflict
         //    with.
-        let mut restored = 0usize;
         if plan.restore_files && outcome.strategy != crate::compaction::CompactionStrategy::Micro {
             let records: &crate::compaction::FileState = match restore {
                 RestoreFrom::Loop => self.compaction.file_state(),
@@ -1811,20 +1804,16 @@ impl AgentLoop {
                 Arc::new(crate::compaction::restore::FsRestoreReader);
             let restored_messages: Vec<ChatMessage> =
                 crate::compaction::restore::restore_messages(records, &reader);
-            restored = restored_messages.len();
             for message in restored_messages {
                 self.prefix.messages_mut().push(message);
             }
         }
-        // 3) Record the head boundary the outcome carries: the head SEGMENT of
-        //    the output (contract 173 review fix). The whole output is the head
-        //    only for rebuild rounds — a micro round's output is head block +
-        //    tail window, and recording its full length used to strip the
-        //    boundary of head semantics so the alternation shift could drag it
-        //    into appended territory (production 400). Restored bodies extend
-        //    the protected head by the same rule.
-        let head_len = outcome.head_len + restored;
-        self.finish_store_replacement(Some(head_len), true);
+        // 3) Freeze the replaced store and drop its derived state. Every
+        //    compaction face ends here: the round's output is the new
+        //    conversation, so its messages become the sent prefix and the
+        //    staged spans, the priced anchor and the request memo all die
+        //    with the old store.
+        self.finish_store_replacement(true, true);
         // 4) Merge the round's file state (contract 114) — see
         //    [`FileStateMerge`] for why the two shapes stay distinct.
         match merge {

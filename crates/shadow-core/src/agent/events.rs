@@ -809,7 +809,7 @@ impl AgentLoop {
         // (contract 200 single finalization; 178 anchor rule) — the reset
         // arm of the shared tail; the loaded history owns its sent
         // discipline through `mark_sent` below.
-        self.finish_store_replacement(None, true);
+        self.finish_store_replacement(false, true);
         self.prefix.messages_mut().mark_sent();
         self.publish_ctx_snapshot();
     }

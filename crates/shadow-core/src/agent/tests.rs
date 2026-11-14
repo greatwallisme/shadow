@@ -567,106 +567,6 @@ async fn test_alternation_repair_drops_usage_anchor() {
     );
 }
 
-#[tokio::test]
-async fn test_alternation_head_shift_counts_only_fillers_below_head() {
-    // Production 400 root cause (2026-10-15, BytePlus session): the
-    // repair used to shift the recorded head boundary by the WHOLE-STORE
-    // net growth, so fillers inserted ABOVE the boundary dragged the
-    // head into appended territory and the next micro-compaction sliced
-    // a tool run mid-results (a dangling tool_calls announcer → sticky
-    // provider 400). The shift must count ONLY fillers that land below
-    // the recorded boundary.
-    let (cwd, _guard) = temp_cwd();
-    let mut loop_ = vision_loop(&cwd, vec![vec![text_chunk("ok")]]);
-    loop_
-        .prefix
-        .replace_store(std::iter::empty::<ChatMessage>());
-    for text in ["u1", "a1", "u2", "u3", "u4", "u5"] {
-        let role = if text.starts_with('u') {
-            "user"
-        } else {
-            "assistant"
-        };
-        loop_
-            .prefix
-            .messages_test_mut()
-            .push(shadow_provider::ChatMessage::text(role, text));
-    }
-    loop_.prefix.messages_test_mut().mark_prefix_sent(6);
-    loop_.compaction.set_rebuild_head_len_test(Some(3)); // head block = [u1 a1 u2]
-    loop_.ensure_role_alternation();
-    // Fillers: after u2 (original index 2 < head 3 → counts), after u3
-    // and u4 (indexes 3, 4 ≥ head → must NOT count). The old whole-store
-    // arithmetic shifted by 3; the correct shift is exactly 1.
-    assert_eq!(
-        loop_.compaction.rebuild_head_len(),
-        Some(4),
-        "head shifts ONLY by the below-boundary filler: {:?}",
-        loop_.compaction.rebuild_head_len()
-    );
-    let head = loop_.compaction.rebuild_head_len().expect("head recorded");
-    let roles: Vec<&str> = loop_.prefix.conversation()[..head]
-        .iter()
-        .map(|m| m.role.as_str())
-        .collect();
-    assert_eq!(
-        roles,
-        ["user", "assistant", "user", "assistant"],
-        "head block = the original head content plus the one interleaved filler: {roles:?}"
-    );
-}
-
-#[tokio::test]
-async fn test_micro_round_records_head_segment_not_full_output() {
-    // Production 400 root cause (2026-10-15): apply_compaction_outcome
-    // used to record the WHOLE micro output (head block + tail window)
-    // as the head-protected length — a length with no head semantics
-    // that the alternation shift then dragged into appended territory.
-    // The recorded boundary must be the outcome's head SEGMENT, so the
-    // next round's `store[..head]` still means the same protected block.
-    let (cwd, _guard) = temp_cwd();
-    let compactor = Arc::new(crate::compaction::Compactor::truncating_with_window(
-        1,
-        crate::context::ContextBudget::TEST_MAX_OUTPUT_TOKENS,
-    ));
-    let mut loop_ = vision_loop(&cwd, vec![vec![text_chunk("ok")]]).with_compactor(
-        compactor,
-        crate::compaction::FileState::default(),
-        None,
-    );
-    loop_
-        .prefix
-        .replace_store(std::iter::empty::<ChatMessage>());
-    for text in ["h1", "h2", "h3", "m1", "m2", "t1", "t2"] {
-        loop_
-            .prefix
-            .messages_test_mut()
-            .push(shadow_provider::ChatMessage::text("user", text));
-    }
-    loop_.prefix.messages_test_mut().mark_prefix_sent(7);
-    loop_.compaction.set_rebuild_head_len_test(Some(3));
-    loop_.last_assistant_at = Some(chrono::Utc::now() - chrono::Duration::hours(2));
-    let mut events = Vec::new();
-    loop_.compact_for_turn(&mut events).await;
-    let contents: Vec<String> = loop_
-        .prefix
-        .conversation()
-        .iter()
-        .filter_map(|m| m.content.clone())
-        .collect();
-    assert_eq!(
-        contents,
-        ["h1", "h2", "h3", "t1", "t2"],
-        "micro round kept the head block + the tail window: {contents:?}"
-    );
-    assert_eq!(
-        loop_.compaction.rebuild_head_len(),
-        Some(3),
-        "the recorded boundary is the head SEGMENT, not the whole output: {:?}",
-        loop_.compaction.rebuild_head_len()
-    );
-}
-
 /// Builds a multi-call announcer's `tool_calls` array (read, `{}` args).
 fn exchange_calls(ids: &[&str]) -> Vec<shadow_provider::ToolCall> {
     ids.iter()
@@ -700,6 +600,41 @@ fn append_exchange(loop_: &mut AgentLoop, prompt: &str, ids: &[&str]) {
             .prefix
             .messages_test_mut()
             .push(shadow_provider::ChatMessage::tool_result(*id, "body"));
+    }
+}
+
+/// A tool body comfortably larger than the elision placeholder, so a
+/// time-based micro round has something worth eliding. A shorter body is
+/// deliberately left verbatim (`elision_saves_tokens`), so a fixture built
+/// on tiny payloads can never fire the stage at all.
+const AGED_TOOL_BODY: &str = "line of tool output the model has finished with";
+
+/// Appends `rounds` complete tool rounds whose bodies are big enough to be
+/// elided, so a time-based micro round has real work to do.
+fn append_aged_tool_rounds(loop_: &mut AgentLoop, rounds: usize, tag: &str) {
+    for round in 0..rounds {
+        let id = format!("{tag}-{round}");
+        loop_
+            .prefix
+            .messages_test_mut()
+            .push(shadow_provider::ChatMessage::text(
+                "user",
+                format!("aged question {round}"),
+            ));
+        loop_
+            .prefix
+            .messages_test_mut()
+            .push(shadow_provider::ChatMessage::assistant_tool_calls(
+                None,
+                exchange_calls(&[id.as_str()]),
+            ));
+        loop_
+            .prefix
+            .messages_test_mut()
+            .push(shadow_provider::ChatMessage::tool_result(
+                id,
+                AGED_TOOL_BODY,
+            ));
     }
 }
 
@@ -771,7 +706,14 @@ async fn test_alternation_filler_drift_never_dangles_across_micro_rounds() {
         crate::compaction::FileState::default(),
         None,
     );
-    // Seeded resume state: the head block protects a complete 4-call run.
+    // Seeded resume state: aged tool rounds ahead of the keep window (the
+    // elision stage needs more COMPLETE groups than MICRO_KEEP_TOOL_ROUNDS
+    // before anything ages), then a complete 4-call run.
+    append_aged_tool_rounds(
+        &mut loop_,
+        crate::compaction::MICRO_KEEP_TOOL_ROUNDS + 1,
+        "seeded",
+    );
     loop_
         .prefix
         .messages_test_mut()
@@ -783,10 +725,15 @@ async fn test_alternation_filler_drift_never_dangles_across_micro_rounds() {
         loop_
             .prefix
             .messages_test_mut()
-            .push(shadow_provider::ChatMessage::tool_result(id, "body"));
+            .push(shadow_provider::ChatMessage::tool_result(
+                id,
+                AGED_TOOL_BODY,
+            ));
     }
-    loop_.prefix.messages_test_mut().mark_prefix_sent(5);
-    loop_.compaction.set_rebuild_head_len_test(Some(5));
+    loop_
+        .prefix
+        .messages_test_mut()
+        .mark_prefix_sent(usize::MAX);
 
     let mut events = Vec::new();
     for turn in 0..2 {
@@ -811,24 +758,35 @@ async fn test_alternation_filler_drift_never_dangles_across_micro_rounds() {
         let before = loop_.prefix.conversation().len();
         loop_.last_assistant_at = Some(chrono::Utc::now() - chrono::Duration::hours(2));
         loop_.compact_for_turn(&mut events).await;
-        let after = loop_.prefix.conversation().len();
-        assert!(
-            after < before,
-            "round {} culled the stale middle: {before} -> {after}",
-            turn + 1
+        // The round rewrites tool bodies in place: the message count is
+        // untouched, and the elision happened inside it.
+        assert_eq!(
+            loop_.prefix.conversation().len(),
+            before,
+            "round {} must not drop a message: {before} -> {}",
+            turn + 1,
+            loop_.prefix.conversation().len()
         );
     }
-    // The head boundary keeps its segment semantics across the whole
-    // chain: it still names the preserved head block, never the whole
-    // store, and never a position inside an appended tool run.
-    let head = loop_
-        .compaction
-        .rebuild_head_len()
-        .expect("head recorded after round 2");
     assert!(
-        head < loop_.prefix.conversation().len(),
-        "the boundary protects a prefix, not the whole store: {head}"
+        loop_.prefix.conversation().iter().any(|message| message
+            .content
+            .as_deref()
+            .is_some_and(|content| content == AGED_TOOL_BODY)),
+        "the seeded tool bodies are the aged spans this chain elides"
     );
+    assert!(
+        loop_
+            .prefix
+            .conversation()
+            .iter()
+            .filter(|message| message.role == "tool")
+            .any(|message| message.content.as_deref()
+                == Some(crate::prompt::texts::MICRO_ELIDED_TOOL_OUTPUT)),
+        "an aged tool body was elided somewhere in the chain"
+    );
+    // The wire shape survives the whole chain: every announcer still has all
+    // of its call ids answered, so no round left a dangling call behind.
     assert_every_announcer_answered(&loop_);
 }
 
@@ -11209,7 +11167,6 @@ async fn test_auto_compact_summary_failure_leaves_the_store_untouched() {
     // Snapshot AFTER the inject so the unsent prompt is part of the baseline.
     let before = loop_.prefix.conversation().to_vec();
     let revision_before = loop_.prefix.messages().revision();
-    let head_before = loop_.compaction.rebuild_head_len();
     let anchor_before = loop_.compaction.usage_anchor();
     let events = loop_.run_turn().await.expect("the turn still completes");
     assert!(
@@ -11236,11 +11193,6 @@ async fn test_auto_compact_summary_failure_leaves_the_store_untouched() {
     assert!(
         loop_.prefix.messages().revision() >= revision_before,
         "the retry revision only advances with the turn's own writes"
-    );
-    assert_eq!(
-        loop_.compaction.rebuild_head_len(),
-        head_before,
-        "a failed round records no rebuild boundary"
     );
     assert_eq!(
         loop_
@@ -11819,6 +11771,17 @@ async fn test_micro_compaction_fires_in_turn() {
     let clock = Arc::new(AdjustableClock::new(base));
     let clock_trait: Arc<dyn super::Clock> = Arc::clone(&clock) as Arc<dyn super::Clock>;
     let mut loop_ = loop_with_compactor(cwd, 200_000, clock_trait);
+    // Seed aged tool rounds so the time-based stage has real work: it elides
+    // tool bodies past the keep window and never touches messages.
+    append_aged_tool_rounds(
+        &mut loop_,
+        crate::compaction::MICRO_KEEP_TOOL_ROUNDS + 1,
+        "aged",
+    );
+    loop_
+        .prefix
+        .messages_test_mut()
+        .mark_prefix_sent(usize::MAX);
     // One exchange lands an assistant timestamp at `base`.
     loop_.inject("hello").expect("injects");
     let _ = loop_.run_turn().await.expect("first turn");
@@ -11846,9 +11809,13 @@ async fn test_micro_compaction_fires_in_turn() {
         )),
         "time-based micro-compaction fired at the turn start: {events:?}"
     );
-    // Micro-compaction dropped stale tails; the store did not grow by the
-    // full un-compacted amount.
-    assert!(loop_.messages().len() <= before + 2);
+    // The round rewrote tool bodies in place: it removes nothing, so the
+    // store only grows with the turns that ran.
+    assert!(
+        loop_.messages().len() > before,
+        "micro-compaction never removes a message (before={before}, after={})",
+        loop_.messages().len()
+    );
 }
 
 #[tokio::test]
@@ -11876,6 +11843,19 @@ async fn test_micro_compaction_short_circuits_auto() {
     for _ in 0..3 {
         let _ = loop_.run_turn().await.expect("a turn");
     }
+    // Aged tool rounds give the time-based stage real work to do: after the
+    // threshold rounds above the store is a rebuilt shape with no tool
+    // groups, and a round with nothing elidable is the IDENTITY (no event,
+    // no short-circuit).
+    append_aged_tool_rounds(
+        &mut loop_,
+        crate::compaction::MICRO_KEEP_TOOL_ROUNDS + 1,
+        "aged",
+    );
+    loop_
+        .prefix
+        .messages_test_mut()
+        .mark_prefix_sent(usize::MAX);
     clock.advance(
         chrono::Duration::from_std(crate::compaction::TIME_BASED_IDLE).expect("dur")
             + chrono::Duration::minutes(1),
@@ -12418,6 +12398,7 @@ async fn test_resume_seeds_compact_counter() {
             summary: None,
             mode: None,
             pivot_seq: None,
+            cleared: None,
         },
         origin: None,
     }];
@@ -12507,6 +12488,15 @@ async fn test_micro_compaction_resets_idle_clock() {
     let mut loop_ = AgentLoop::new(provider, registry, context)
         .with_clock(Arc::clone(&clock) as Arc<dyn super::Clock>)
         .with_compactor(compactor, crate::compaction::FileState::default(), None);
+    append_aged_tool_rounds(
+        &mut loop_,
+        crate::compaction::MICRO_KEEP_TOOL_ROUNDS + 1,
+        "aged",
+    );
+    loop_
+        .prefix
+        .messages_test_mut()
+        .mark_prefix_sent(usize::MAX);
     loop_.inject("hello").expect("injects");
     let _ = loop_.run_turn().await.expect("first turn");
     loop_.inject("second question").expect("injects");
@@ -12764,10 +12754,19 @@ async fn test_micro_compaction_keeps_unsent_user() {
     let clock = Arc::new(AdjustableClock::new(base));
     let clock_trait: Arc<dyn super::Clock> = Arc::clone(&clock) as Arc<dyn super::Clock>;
     let (mut loop_, _provider) = loop_with_capture(cwd, 200_000, clock_trait);
+    // Aged tool rounds give the idle round real work: an identity store
+    // reports a no-op and emits no event.
+    append_aged_tool_rounds(
+        &mut loop_,
+        crate::compaction::MICRO_KEEP_TOOL_ROUNDS + 1,
+        "aged",
+    );
+    loop_
+        .prefix
+        .messages_test_mut()
+        .mark_prefix_sent(usize::MAX);
     loop_.inject("hello").expect("injects");
     let _ = loop_.run_turn().await.expect("first turn");
-    // A second exchange gives the idle round a real cullable middle
-    // (contract 104 批3b修订 C-13: identity stores are no-ops).
     loop_.inject("second question").expect("injects");
     let _ = loop_.run_turn().await.expect("second turn");
     clock.advance(
@@ -12951,8 +12950,18 @@ async fn test_post_compact_restore_not_on_micro_round() {
     // threshold (a saturated 0 threshold would fire full rounds during
     // the seed and pollute the head with restore text).
     let mut loop_ = loop_with_compactor_and_file_state(cwd, 200_000, clock_trait, file_state);
-    // Seed enough turns, then advance past TIME_BASED_IDLE so the NEXT
-    // turn's micro trigger fires.
+    // Aged tool rounds give the micro trigger real work (an identity store
+    // emits no round at all), then seed a few turns and advance past
+    // TIME_BASED_IDLE so the NEXT turn's micro trigger fires.
+    append_aged_tool_rounds(
+        &mut loop_,
+        crate::compaction::MICRO_KEEP_TOOL_ROUNDS + 1,
+        "aged",
+    );
+    loop_
+        .prefix
+        .messages_test_mut()
+        .mark_prefix_sent(usize::MAX);
     for i in 0..3 {
         loop_.inject(&format!("turn {i}")).expect("injects");
         let _ = loop_.run_turn().await.expect("turn succeeds");
@@ -13008,6 +13017,17 @@ async fn test_micro_compaction_preserves_file_state_announcement() {
         file_state_announcement(loop_.messages()).is_some(),
         "a prior compaction round placed the announcement"
     );
+    // The rebuild left a summary-shaped store with no tool groups: without
+    // aged rounds the idle stage would be the IDENTITY and emit no event.
+    append_aged_tool_rounds(
+        &mut loop_,
+        crate::compaction::MICRO_KEEP_TOOL_ROUNDS + 1,
+        "aged",
+    );
+    loop_
+        .prefix
+        .messages_test_mut()
+        .mark_prefix_sent(usize::MAX);
     clock.advance(
         chrono::Duration::from_std(crate::compaction::TIME_BASED_IDLE).expect("dur")
             + chrono::Duration::minutes(1),
@@ -13044,6 +13064,17 @@ async fn test_micro_compaction_keeps_self_file_state() {
     };
     let mut loop_ = loop_with_compactor_and_file_state(cwd, 25_000, clock_trait, file_state);
     session_with_file_state_announcement(&mut loop_).await;
+    // The rebuild left a summary-shaped store with no tool groups: without
+    // aged rounds the idle stage would be the IDENTITY and emit no event.
+    append_aged_tool_rounds(
+        &mut loop_,
+        crate::compaction::MICRO_KEEP_TOOL_ROUNDS + 1,
+        "aged",
+    );
+    loop_
+        .prefix
+        .messages_test_mut()
+        .mark_prefix_sent(usize::MAX);
     clock.advance(
         chrono::Duration::from_std(crate::compaction::TIME_BASED_IDLE).expect("dur")
             + chrono::Duration::minutes(1),
@@ -13241,12 +13272,20 @@ async fn test_micro_compaction_event_reason_time() {
     let clock = Arc::new(AdjustableClock::new(base));
     let clock_trait: Arc<dyn super::Clock> = Arc::clone(&clock) as Arc<dyn super::Clock>;
     let (mut loop_, _provider) = loop_with_capture(cwd, 200_000, clock_trait);
+    // Aged tool rounds give the idle round a real elidable span: an
+    // identity-shaped store reports a no-op — no event — so the
+    // reason/reason-family assertions below need actual work to fire.
+    append_aged_tool_rounds(
+        &mut loop_,
+        crate::compaction::MICRO_KEEP_TOOL_ROUNDS + 1,
+        "aged",
+    );
+    loop_
+        .prefix
+        .messages_test_mut()
+        .mark_prefix_sent(usize::MAX);
     loop_.inject("hello").expect("injects");
     let _ = loop_.run_turn().await.expect("first turn");
-    // A second exchange gives the idle round a real cullable middle
-    // (contract 104 批3b修订 C-13: an identity-shaped store reports a
-    // no-op — no event — so the reason/reason-family assertions below
-    // need an actual cull to fire).
     loop_.inject("second question").expect("injects");
     let _ = loop_.run_turn().await.expect("second turn");
     clock.advance(
@@ -13268,6 +13307,53 @@ async fn test_micro_compaction_event_reason_time() {
         "micro round is strategy=micro reason=time: {compaction:?}"
     );
     assert!(compaction.turn_id.starts_with("compact-"));
+}
+
+#[tokio::test]
+async fn test_micro_compaction_event_carries_cleared_overview() {
+    // A micro round is the only face that rewrites the store without
+    // replacing it, so it is the only face that reports what it cleared.
+    // The overview rides its OWN field: `summary` must stay `None`, because
+    // the TUI folds the timeline for any summary-bearing compaction.
+    let (cwd, _guard) = temp_cwd();
+    let base: DateTime<Utc> = "2026-08-14T00:00:00Z".parse().expect("timestamp");
+    let clock = Arc::new(AdjustableClock::new(base));
+    let clock_trait: Arc<dyn super::Clock> = Arc::clone(&clock) as Arc<dyn super::Clock>;
+    let mut loop_ = loop_with_compactor(cwd, 200_000, clock_trait);
+    append_aged_tool_rounds(
+        &mut loop_,
+        crate::compaction::MICRO_KEEP_TOOL_ROUNDS + 1,
+        "aged",
+    );
+    loop_
+        .prefix
+        .messages_test_mut()
+        .mark_prefix_sent(usize::MAX);
+    loop_.inject("hello").expect("injects");
+    let _ = loop_.run_turn().await.expect("first turn");
+    clock.advance(
+        chrono::Duration::from_std(crate::compaction::TIME_BASED_IDLE).expect("dur")
+            + chrono::Duration::minutes(1),
+    );
+    loop_.inject("after idle").expect("injects");
+    let events = loop_.run_turn().await.expect("the idle turn runs");
+    let compaction = events
+        .iter()
+        .find(|e| matches!(&e.kind, EventKind::Compaction { .. }))
+        .expect("a compaction event");
+    let cleared = compaction
+        .kind
+        .compaction_cleared()
+        .expect("a micro round reports what it cleared");
+    assert!(
+        cleared.messages >= 1 && cleared.tool_results >= 1,
+        "the overview names the rewritten messages: {cleared:?}"
+    );
+    assert!(cleared.tokens > 0, "the round released tokens: {cleared:?}");
+    assert!(
+        compaction.kind.compaction_summary().is_none(),
+        "the overview never rides `summary` (the TUI folds on that field)"
+    );
 }
 
 #[tokio::test]
@@ -14279,7 +14365,7 @@ fn test_versioning_registers_permission_granted() {
     // provider_adapted kind at v31, the resource_alert kind at v32, the
     // destructive skill_tool_denied retirement at v33 / contract 234, and
     // the tool_call_finished end boundary at v34 / contract 236).
-    assert_eq!(shadow_protocol::CURRENT_SESSION_VERSION, 35);
+    assert_eq!(shadow_protocol::CURRENT_SESSION_VERSION, 36);
     let event = Event {
         seq: 2,
         ts: chrono::Utc::now(),
@@ -14454,7 +14540,7 @@ fn test_versioning_registers_turn_usage_event() {
     // hook_rewake completion kind at v30 / REQ-SHADOW-041, and the
     // tool_call_finished end boundary at v34 / contract 236). The kind
     // roundtrips through serde snake_case.
-    assert_eq!(shadow_protocol::CURRENT_SESSION_VERSION, 35);
+    assert_eq!(shadow_protocol::CURRENT_SESSION_VERSION, 36);
     let event = Event {
         seq: 1,
         ts: chrono::Utc::now(),
@@ -18002,6 +18088,7 @@ fn test_hook_event_unreachable_set_matches_rejection() {
                     tokens_after: 0,
                     mode: None,
                     pivot_seq: None,
+                    cleared: None,
                 },
                 shadow_hooks::HookEvent::SubagentStart => EventKind::SubagentStart {
                     agent_name: "a".to_owned(),
@@ -18962,11 +19049,6 @@ async fn test_partial_runs_post_compact_restore() {
             .is_some_and(|content| content.contains("restored body"))),
         "the restore segment is present"
     );
-    assert_eq!(
-        loop_.compaction.rebuild_head_len(),
-        Some(loop_.prefix.conversation().len()),
-        "head_len counts the restore segment"
-    );
 }
 
 /// Builds the loop/compactor pair the cancel-race tests share: two injected
@@ -19480,28 +19562,17 @@ async fn test_manual_compact_resets_collapse_store() {
 }
 
 #[tokio::test]
-async fn test_collapse_drain_invalidates_rebuild_head_bound() {
+async fn test_collapse_drain_drops_priced_anchor_and_spans() {
     // 2026-09-26 review fix (AG-3 single-finalization completion): the
-    // drain is a store replacement — the recorded head boundary and the
-    // priced anchor die with it. A surviving head length would either
-    // sit inside the shortened store and missegment the idle
-    // micro-compaction boundary (contract 173's exact-length face), or
-    // overshoot the store and throw the boundary back onto the lexical
-    // walk with a stale value still on the books; a surviving anchor
-    // would keep pricing a prefix that no longer exists.
+    // drain is a store replacement, so every derived metric priced against
+    // the old store dies with it. A surviving anchor would keep pricing a
+    // prefix that no longer exists.
     let (cwd, _guard) = temp_cwd();
     let (mut loop_, provider) = collapse_probe_loop(cwd, Arc::new(SystemClock));
     stage_seed_conversation(&mut loop_);
-    loop_
-        .compaction
-        .set_rebuild_head_len_test(Some(loop_.prefix.conversation().len() + 50));
     loop_.collapse_stage_at_boundary().await;
     assert!(loop_.compaction.collapse().has_spans(), "a span is staged");
     loop_.collapse_drain();
-    assert!(
-        loop_.compaction.rebuild_head_len().is_none(),
-        "the stale head boundary dies with the replaced store"
-    );
     assert!(
         loop_.compaction.usage_anchor().is_none(),
         "the priced anchor dies with the replaced store"
@@ -20237,10 +20308,6 @@ async fn test_main_compact_resets_only_enumerated_state() {
         )
         .await
         .expect("compact runs");
-    assert!(
-        loop_.compaction.rebuild_head_len().is_some(),
-        "head boundary recorded"
-    );
     assert!(loop_.compaction.usage_anchor().is_none(), "anchor dropped");
     assert!(
         loop_.budget.request_cache().is_none(),
@@ -20256,7 +20323,7 @@ async fn test_main_compact_resets_only_enumerated_state() {
         provider_before,
         "not a compact face"
     );
-    assert_eq!(MAIN_COMPACT_RESET_SURFACES.len(), 9);
+    assert_eq!(MAIN_COMPACT_RESET_SURFACES.len(), 8);
     assert_eq!(AUDITED_SHARED_SURFACES.len(), 10);
 }
 
@@ -20281,7 +20348,7 @@ struct ResetSurfaceProbe {
 ///
 /// Adding a surface to the constant without a probe here (or vice versa) is a
 /// compile-error-free but guard-red condition: the lengths diverge.
-const RESET_SURFACE_PROBES: [ResetSurfaceProbe; 9] = [
+const RESET_SURFACE_PROBES: [ResetSurfaceProbe; 8] = [
     ResetSurfaceProbe {
         surface: "message-store",
         // A stale store keeps the pre-round conversation verbatim.
@@ -20311,17 +20378,6 @@ const RESET_SURFACE_PROBES: [ResetSurfaceProbe; 9] = [
         surface: "usage-anchor",
         dirty: |loop_| loop_.compaction.usage_anchor().is_some(),
         clean: |loop_| loop_.compaction.usage_anchor().is_none(),
-    },
-    ResetSurfaceProbe {
-        surface: "rebuild-head-len",
-        // The pre-round boundary describes the OLD store's shape.
-        dirty: |loop_| loop_.compaction.rebuild_head_len() == Some(usize::MAX),
-        clean: |loop_| {
-            loop_
-                .compaction
-                .rebuild_head_len()
-                .is_some_and(|head| head != usize::MAX)
-        },
     },
     ResetSurfaceProbe {
         surface: "file-state",
@@ -20469,9 +20525,8 @@ async fn test_every_enumerated_reset_surface_has_a_probe_and_clears() {
     let _ = loop_.run_turn().await.expect("first turn");
     loop_.inject("second question").expect("injects");
     let _ = loop_.run_turn().await.expect("second turn");
-    // The head boundary and the collapse store are armed directly: they are
-    // the two faces a turn alone does not necessarily leave set.
-    loop_.compaction.set_rebuild_head_len_test(Some(usize::MAX));
+    // The collapse store is armed directly: it is the face a turn alone does
+    // not necessarily leave set.
     loop_
         .compaction
         .collapse_mut()

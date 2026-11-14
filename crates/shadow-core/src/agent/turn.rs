@@ -1063,10 +1063,6 @@ impl AgentLoop {
         if !needs_repair {
             return;
         }
-        // The repair only ever INSERTS messages (never removes a rebuild's
-        // head block), so the recorded head length shifts by the number of
-        // insertions below the old boundary (contract 173 review fix).
-        let prior_head = self.compaction.rebuild_head_len();
         let original = self.prefix.conversation().to_vec();
         // 2026-09-25 review revision AG-5: staged collapse spans are message
         // INDICES, so the rebuild must report where every survivor landed —
@@ -1085,16 +1081,6 @@ impl AgentLoop {
         };
         let mut rebuilt = Vec::with_capacity(original.len() + 1);
         let mut new_sent = 0usize;
-        // Head-shift accounting counts ONLY fillers that land below the
-        // recorded boundary. The former whole-store net growth
-        // (`rebuilt.len() - original.len()`) let fillers inserted ABOVE the
-        // boundary drag `rebuild_head_len` into appended territory, and the
-        // next micro-compaction then sliced a tool run mid-results at the
-        // head seam — a dangling tool_calls announcer, a sticky provider 400
-        // (production 2026-10-15, BytePlus session). Culls never move the
-        // boundary: they only remove members at or beyond the sent edge,
-        // which is never below the head.
-        let mut head_shift = 0usize;
         let mut index = 0usize;
         while index < original.len() {
             let is_same_role_pair = index + 1 < original.len()
@@ -1136,9 +1122,6 @@ impl AgentLoop {
                 ));
                 if index < sent {
                     new_sent += 1;
-                }
-                if prior_head.is_some_and(|head| index < head) {
-                    head_shift += 1;
                 }
                 index += 1;
                 continue;
@@ -1194,12 +1177,6 @@ impl AgentLoop {
         // until the next usage report re-anchors (the same rule as the
         // compaction rebuild points).
         self.compaction.drop_pricing();
-        // Insertions below the recorded boundary moved it: shift by exactly
-        // the below-boundary filler count (see the accounting note above).
-        if let Some(head) = prior_head {
-            self.compaction
-                .set_rebuild_head_len(Some(head + head_shift));
-        }
         self.publish_ctx_snapshot();
     }
 

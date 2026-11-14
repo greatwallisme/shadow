@@ -16,7 +16,7 @@
 ## 结论总览
 
 shadow 的子代理压缩触点全部收敛在 `AgentLoop` 实例自有字段上：压缩路径的全部写操作
-为 `messages` / `file_state` / `usage_anchor` / `rebuild_head_len` / `request_cache` /
+为 `messages` / `file_state` / `usage_anchor` / `request_cache` /
 `auto_compact_failures` / `compact_counter` / `cache_diagnostics`（经
 `end_session_compact`）与 collapse store——这些是 `AgentLoop` 结构体的私有字段
 （crates/shadow-core/src/agent/mod.rs:282 起），子代理与主循环各自持有一份。十面中
@@ -116,7 +116,7 @@ verdict: immune
 装配点 subagent/mod.rs:946-949（`AgentLoop::new` + `with_compactor(truncating_with_window)`）。
 从该装配可达的压缩写面全部为子代理自有实例字段：messages 重建
 （apply_compaction_outcome / compact_session / compact_partial_session）、file_state
-合并、usage_anchor 置空、rebuild_head_len 记录、request_cache 置空、
+合并、usage_anchor 置空、request_cache 置空、
 auto_compact_failures 计数、compact_counter 递增、cache_diagnostics baseline、
 collapse store 清理。无一写入父循环或任何 Arc 共享结构。
 

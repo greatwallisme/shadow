@@ -6599,6 +6599,7 @@ mod tests {
                     summary: Some("the folded summary body".to_owned()),
                     mode: None,
                     pivot_seq: None,
+                    cleared: None,
                 },
             ),
             event(
@@ -13639,6 +13640,7 @@ shadow.register_tool(
                 summary: Some("the summary body".to_owned()),
                 mode: mode.map(str::to_owned),
                 pivot_seq: pivot,
+                cleared: None,
             },
         )
     }

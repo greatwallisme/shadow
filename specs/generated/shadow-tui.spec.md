@@ -1646,11 +1646,12 @@ satisfies: [REQ-SHADOW-004, REQ-SHADOW-009, REQ-SHADOW-033-TUI, REQ-SHADOW-036-T
     - never 模式的颜色：仍用警告色（182 的颜色语义在 212 的重排下存活）
     - 计数与用量重置：`turn N` 每个 TurnStarted 折一步；compact 把令牌流清零而 turn 计数与 ctx 显示保留； usage 未知与零是两种不同的面（provider 的 usage 帧是回合终态事件，运行中的首个回合不能读成零）
 
-场景: 清空与折叠 等 3 项见证
+场景: 清空与折叠 等 4 项见证
   测试:
     过滤: test_clear_timeline_and_reset_counters
     过滤: test_compaction_with_summary_clears_timeline_single_notice
     过滤: test_compaction_without_summary_keeps_detailed_notice
+    过滤: test_micro_compaction_renders_cleared_overview_without_folding
     过滤: test_partial_compaction_keeps_timeline_and_skips_fold_notice
     过滤: test_header_drops_model_footer_keeps_151
     过滤: test_lag_notice_coalesces
@@ -1663,10 +1664,10 @@ satisfies: [REQ-SHADOW-004, REQ-SHADOW-009, REQ-SHADOW-033-TUI, REQ-SHADOW-036-T
     过滤: test_tui_renders_cache_break_alert
     过滤: test_tui_renders_lua_run_report
     过滤: test_skill_activation_events_on_wire
-  假设 清空与折叠：`/clear`；一次带摘要的压缩；一次不带摘要的压缩；一次部分压缩（mode from/up_to）；头部只管品牌：一次正常渲染；常驻通知：各类通知事件：lag、外部改动文件、流重试、记忆陈旧、provider 参数适配、钩子失败、一条 debug 追踪、缓存断裂告警、lua 运行报告、技能激活
+  假设 清空与折叠：`/clear`；一次带摘要的压缩；一次不带摘要的压缩；一次部分压缩（mode from/up_to）；一次空闲微压缩（携带 cleared 概览）；头部只管品牌：一次正常渲染；常驻通知：各类通知事件：lag、外部改动文件、流重试、记忆陈旧、provider 参数适配、钩子失败、一条 debug 追踪、缓存断裂告警、lua 运行报告、技能激活
   当 清空与折叠：处理；头部只管品牌：看头部与页脚；常驻通知：渲染
   那么 以下各条同时成立：
-    - 清空与折叠：`/clear` 折叠时间线并清零会话计数；带摘要的压缩折叠时间线并只留一条压缩 notice（旧块与 文本归档清空）；不带摘要的保留时间线并给出详细 reason/strategy 行；部分压缩从不折叠时间线
+    - 清空与折叠：`/clear` 折叠时间线并清零会话计数；带摘要的压缩折叠时间线并只留一条压缩 notice（旧块与 文本归档清空）；不带摘要的保留时间线并给出详细 reason/strategy 行；部分压缩从不折叠时间线； 空闲微压缩保留时间线并渲染 `Idle compaction: N tool results elided, N tokens released`（会话没有被替换，丢的只是旧工具载荷）
     - 头部只管品牌：头部只有品牌行，模型身份只出现在页脚
     - 常驻通知：各自渲染成对应级别的 notice 行：lag 合并、文件改动折叠成一条暗色 meta 行、流重试通知隔开 两次尝试的文本、技能激活按 wire 形态作为记录渲染并点名技能与入口、debug 追踪不产生任何时间线块（调试面已移到项目事件日志与 `/debug` 面板）、缓存断裂 带命中率与令牌数、插件运行报告渲染为 `plugin run <tool>: ok (wall <n>ms · cpu <n>ms)`（只显示成本形状，不把 terminal 文本当时间线内容；`wall` 标签不可省——缺了它，一行里的两个裸 `ms` 会读成「1ms cpu 1ms」这种没有主语的话）
 

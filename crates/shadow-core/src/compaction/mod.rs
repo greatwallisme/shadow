@@ -76,6 +76,19 @@ pub const IMAGE_TOKEN_ESTIMATE: u16 = 2000;
 /// Time-based micro-compaction threshold: idle time after the last assistant
 /// message beyond which stale turn tails are dropped.
 pub const TIME_BASED_IDLE: std::time::Duration = std::time::Duration::from_mins(30);
+/// Complete tool round groups whose result bodies a time-based micro round
+/// leaves VERBATIM.
+///
+/// Five matches the claude-code cached-microcompact keep window
+/// (`cachedMicrocompact.ts:88-123`: clear the oldest, keep the newest 5) —
+/// the same number, chosen for the same reason: the model actively works
+/// with the most recent tool results, and those are exactly the ones a
+/// blanket elision would damage. Everything older than the window is
+/// history the model can re-read from disk if it needs it.
+///
+/// Raising this makes idle compaction weaker; lowering it makes the model
+/// re-run tools it just used. Both are behavior changes, not tuning knobs.
+pub const MICRO_KEEP_TOOL_ROUNDS: usize = 5;
 /// Consecutive failed AUTO-compaction rounds after which the turn-start
 /// trigger stops dispatching provider calls for the session (contract 027
 /// revision 2026-09-02). claude-code's `MAX_CONSECUTIVE_AUTOCOMPACT_FAILURES`
@@ -201,13 +214,14 @@ pub struct CompactionOutcome {
     pub tokens_after: u64,
     /// The rebuilt message list (summary + preserved file state).
     pub messages: Vec<ChatMessage>,
-    /// The length of the output's head-protected prefix segment: the whole
-    /// output for a rebuild round ([file state] + summary + keeps ARE the
-    /// head), the preserved head block for a micro round (its tail window is
-    /// ordinary conversation, not head). The loop records exactly this as
-    /// `rebuild_head_len` — recording the full micro output used to leave
-    /// the boundary without head semantics (production 400, 2026-10-15).
-    pub head_len: usize,
+    /// What this round cleared, when it cleared anything (`session v36`).
+    ///
+    /// `None` on every rebuild round: a round that rebuilds from a summary
+    /// drops the old bytes AND replaces them with the summary, so 「cleared」
+    /// would be a half-truth. Micro rounds report the exact rewrite so the
+    /// event can explain a collapsed context instead of leaving the token
+    /// delta as the only clue.
+    pub cleared: Option<shadow_protocol::CompactionCleared>,
     /// The preserved file state.
     pub file_state: FileState,
 }
@@ -477,11 +491,21 @@ impl Compactor {
     }
 
     /// Runs micro-compaction (time-based first, short-circuiting the
-    /// `cache_edits` and API layers). `rebuild_head_len` is the recorded
-    /// length of a rebuild round's head-protected block (contract 173 review
-    /// fix): the PRIMARY head boundary source — produced where the shape is
-    /// known exactly. `None` falls back to the lexical
-    /// [`rebuild_head_end`] walk (resume/lost-provenance stores).
+    /// `cache_edits` and API layers).
+    ///
+    /// The time-based stage is PRD §7.6 item 7's "precise pruning that calls
+    /// no LLM": it replaces the BODY of aged tool results with
+    /// [`crate::prompt::texts::MICRO_ELIDED_TOOL_OUTPUT`] and changes nothing
+    /// else. Message count, roles and order are preserved exactly, so the
+    /// operator's instructions, the assistant's own words and the wire shape
+    /// all survive a round — the shape this replaced deleted whole message
+    /// ranges, which silently dropped every instruction in the culled middle
+    /// while persisting `summary: None`.
+    ///
+    /// Returns `None` for an IDENTITY round (nothing aged enough to elide, or
+    /// every candidate already elided): the caller then neither emits a
+    /// Compaction event nor marks post-compact nor resets the idle anchor, so
+    /// a quiet session cannot manufacture a fake round on every idle tick.
     ///
     /// # Errors
     ///
@@ -494,19 +518,12 @@ impl Compactor {
         &self,
         messages: &[ChatMessage],
         last_assistant_at: Option<DateTime<Utc>>,
-        rebuild_head_len: Option<usize>,
     ) -> Result<Option<CompactionOutcome>, CompactionError> {
         let _guard = self.try_lock()?;
         // Time-based micro-compaction runs first and short-circuits the
         // remaining stages when it fires.
         if self.time_based_applies(last_assistant_at) {
-            // Contract 104 批3b修订 (C-13): an IDENTITY round (nothing was
-            // cullable) comes back as None — the caller neither emits
-            // Compaction(Micro) nor marks post-compact nor resets the idle
-            // anchor, so an equal-shape store no longer disturbs the cache
-            // steady-state window and the lazy dedup set with a fake event.
-            let outcome = Self::drop_stale_tails(messages, rebuild_head_len);
-            return Ok(outcome);
+            return Ok(Self::elide_stale_tool_results(messages));
         }
         // cache_edits and API-layer stages: no-op in v1 (documented stage
         // order; later contracts fill them in).
@@ -525,51 +542,85 @@ impl Compactor {
         }
     }
 
-    /// Drops stale turn tails older than the idle threshold. The head
-    /// boundary comes from `rebuild_head_len` when the loop recorded it (the
-    /// exact producer-side length), falling back to the lexical
-    /// [`rebuild_head_end`] walk otherwise.
-    fn drop_stale_tails(
-        messages: &[ChatMessage],
-        rebuild_head_len: Option<usize>,
-    ) -> Option<CompactionOutcome> {
-        // Identity guard FIRST (contract 104 批3b修订, third-party review
-        // C-13; review round 2 efficiency): when the cullable span is EMPTY
-        // — the tail window reaches back into the rebuilt head, e.g. a
-        // rebuild followed by fewer new messages than the window length —
-        // the round IS the identity and `None` saves the whole-store
-        // tokenization and clones the old shape paid before being discarded
-        // by the caller's length check. (The pre-批3b shape kept only
-        // `[..head_end]` here and silently dropped the tail window beyond
-        // it, losing the newest exchange.)
-        let head_end = rebuild_head_len
-            .filter(|len| *len <= messages.len())
-            .unwrap_or_else(|| rebuild_head_end(messages));
-        // The recorded boundary may have drifted (or may be arbitrary provenance
-        // from a resumed store): whatever its origin, a kept head that ends
-        // inside a tool run would leave unanswered call ids on the wire.
-        let head_end = snap_head_to_run_boundary(messages, head_end);
-        let tail_start = tail_start(messages, head_end);
-        if tail_start <= head_end {
+    /// Elides aged tool-result bodies (PRD §7.6 item 7).
+    ///
+    /// "Aged" is measured in COMPLETE TOOL ROUNDS, not in messages: the
+    /// newest [`MICRO_KEEP_TOOL_ROUNDS`] groups keep their bodies verbatim,
+    /// and every earlier group's `role: "tool"` messages are replaced by the
+    /// placeholder. Round-group boundaries come from
+    /// [`complete_round_groups`] — the same single source context collapse
+    /// uses (contract 200) — so an unclosed call never splits a group and the
+    /// two mechanisms cannot disagree about what a "round" is.
+    ///
+    /// Only `role: "tool"` messages are touched. The assistant announcer that
+    /// requested the call is NEVER rewritten: it carries the DeepSeek thinking
+    /// mode `reasoning_content` replay obligation (contract 136), and dropping
+    /// or altering it is a hard 400 — which is also why this round cannot
+    /// simply "trim the tool exchange" as a unit.
+    ///
+    /// Returns `None` when nothing changed. That identity answer is load
+    /// bearing: it is what keeps a long idle session from emitting one fake
+    /// Compaction event per idle tick (each would also reset the idle anchor
+    /// and disturb the cache steady-state window).
+    fn elide_stale_tool_results(messages: &[ChatMessage]) -> Option<CompactionOutcome> {
+        let groups = collapse::complete_round_groups(messages);
+        let keep_from = groups.len().saturating_sub(MICRO_KEEP_TOOL_ROUNDS);
+        // The message index at which the newest kept groups begin. Every
+        // complete group before it is a candidate; groups are disjoint and
+        // ordered, so this is a single boundary.
+        let Some(cutoff) = groups.get(keep_from).map(|(start, _)| *start) else {
+            // Fewer groups than the keep window: nothing is aged yet.
+            return None;
+        };
+        let mut rewritten = 0usize;
+        let mut rewritten_tools = 0usize;
+        let mut elided: Vec<ChatMessage> = Vec::with_capacity(messages.len());
+        for (index, message) in messages.iter().enumerate() {
+            // `index < cutoff` covers every aged group's messages; a tool
+            // message outside any group (an orphan the provider would reject
+            // anyway) is left alone rather than guessed at.
+            let in_aged_group = index < cutoff
+                && groups
+                    .iter()
+                    .any(|(start, end)| index >= *start && index < *end);
+            if !in_aged_group
+                || message.role != "tool"
+                || is_already_elided(message)
+                || !elision_saves_tokens(message)
+            {
+                elided.push(message.clone());
+                continue;
+            }
+            rewritten += 1;
+            rewritten_tools += 1;
+            elided.push(ChatMessage {
+                role: message.role.clone(),
+                content: Some(crate::prompt::texts::MICRO_ELIDED_TOOL_OUTPUT.to_owned()),
+                // An aged image payload costs MORE than its text twin
+                // (`IMAGE_TOKEN_ESTIMATE`), so eliding only `content` would
+                // leave the expensive half in place.
+                content_parts: None,
+                tool_call_id: message.tool_call_id.clone(),
+                tool_calls: None,
+                reasoning_content: None,
+            });
+        }
+        if rewritten == 0 {
+            // Every candidate was already elided: the round is the identity.
             return None;
         }
-        // Keep EVERY leading system message AND every rebuilt-round message
-        // ahead of the conversation body (contract 173): a rebuild round
-        // places [system file state][user summary][verbatim keeps...] and
-        // the idle stage must cull only the STALE conversation middle, never
-        // the summary/file records. The latest exchange itself is kept via
-        // the unchanged tail window — idle sessions drop the stale middle
-        // only.
         let tokens_before = estimate_tokens_messages(messages);
-        let mut kept: Vec<ChatMessage> = messages[..head_end].to_vec();
-        kept.extend_from_slice(&messages[tail_start..]);
-        let tokens_after = estimate_tokens_messages(&kept);
+        let tokens_after = estimate_tokens_messages(&elided);
         Some(CompactionOutcome {
             strategy: CompactionStrategy::Micro,
             tokens_before,
             tokens_after,
-            head_len: head_end,
-            messages: kept,
+            messages: elided,
+            cleared: Some(shadow_protocol::CompactionCleared {
+                messages: rewritten,
+                tool_results: rewritten_tools,
+                tokens: tokens_before.saturating_sub(tokens_after),
+            }),
             // The micro round carries no file records of its own: the caller
             // keeps the loop's current state when the outcome is empty
             // (contract 114 merge rule).
@@ -1036,6 +1087,37 @@ pub fn summary_message(summary: &str) -> ChatMessage {
 /// never a shape-exact lazy `<system-reminder>` wrapper (contract 172
 /// harness message; re-acquired by a later read). Shared by both consumers
 /// so the keep selection and the summary input can never drift apart.
+/// True when replacing this tool message's body with the placeholder would
+/// actually RELEASE tokens.
+///
+/// Elision is only worth its wire churn when it shrinks the store: a tool
+/// result smaller than the placeholder itself (a one-word "ok", an empty
+/// listing) would GROW the context while reporting a round. Those bodies stay
+/// verbatim — they cost almost nothing, and rewriting them would make
+/// `tokens_after > tokens_before`, the exact opposite of the round's purpose.
+fn elision_saves_tokens(message: &ChatMessage) -> bool {
+    let body_cost: u64 = estimate_tokens(&message.content_text())
+        + message
+            .content_parts
+            .as_ref()
+            .into_iter()
+            .flatten()
+            .map(image_token_estimate)
+            .sum::<u64>();
+    body_cost > estimate_tokens(crate::prompt::texts::MICRO_ELIDED_TOOL_OUTPUT)
+}
+
+/// True when a tool message already carries the elision placeholder.
+///
+/// The idempotence primitive of the time-based micro round: a second idle
+/// round must find nothing to rewrite and report the IDENTITY, or every idle
+/// tick would emit a Compaction event, reset the idle anchor and disturb the
+/// cache steady-state window with a round that changed no bytes.
+fn is_already_elided(message: &ChatMessage) -> bool {
+    message.content.as_deref() == Some(crate::prompt::texts::MICRO_ELIDED_TOOL_OUTPUT)
+        && message.content_parts.is_none()
+}
+
 fn keep_eligible(message: &ChatMessage) -> bool {
     if message.tool_call_id.is_some() || message.tool_calls.is_some() {
         return false;
@@ -1134,9 +1216,9 @@ impl Compactor {
             strategy,
             tokens_before,
             tokens_after,
-            // The whole rebuild output IS the head ([file state] + summary +
-            // keeps): the boundary covers every message of the output.
-            head_len: messages.len(),
+            // A rebuild round drops and replaces in one act: reporting a
+            // 「cleared」 count would describe only half of it.
+            cleared: None,
             messages,
             file_state: file_state.clone(),
         }
@@ -1182,6 +1264,7 @@ pub fn compaction_events(
             summary,
             mode: None,
             pivot_seq: None,
+            cleared: outcome.cleared,
         },
         origin: None,
     }]
@@ -1200,60 +1283,6 @@ fn summary_body_of(message: &ChatMessage) -> Option<String> {
     Some(body.to_owned())
 }
 
-/// The index after any leading system messages.
-fn system_end(messages: &[ChatMessage]) -> usize {
-    messages.iter().take_while(|m| m.role == "system").count()
-}
-
-/// The FALLBACK end index (exclusive) of a rebuild round's head-protected
-/// block (contract 173): the leading system run (the `[file state]` record),
-/// the following `[compacted session summary]` user message, and its
-/// contiguous verbatim keep region — everything the idle stage must never
-/// cull. The PRIMARY source is the loop-recorded length; this lexical walk
-/// covers stores whose provenance was lost (resume).
-///
-/// The keep region ends at the first non-alternating boundary: the rebuild
-/// fills it from alternating conversation history, so it is user/assistant
-/// alternating relative to the SUMMARY — i.e. every kept message keeps the
-/// OPPOSITE role of the summary (the first element of any alternating fill
-/// sequence shares the summary's parity only when the fill starts on one
-/// specific phase). The exact producer-side length cannot be re-derived here;
-/// this walk therefore stops at the first tool payload / tool-call boundary
-/// and is conservative by design. Without SOME stop rule the walk would
-/// swallow every subsequent text-only turn, reaching len() and degenerating
-/// idle micro-compaction into a whole-store clone.
-///
-/// Stores without a rebuilt marker return just [`system_end`] — the lazy
-/// `<system-reminder>` head of a live turn is NOT head-protected here; an
-/// idle cull may drop it, and [`crate::agent`] clears the lazy dedup set on
-/// every applied compaction round so a later read re-injects exactly once
-/// (the CC trade documented at contract 172).
-fn rebuild_head_end(messages: &[ChatMessage]) -> usize {
-    let mut end = system_end(messages);
-    // A rebuilt-round summary marker immediately after the leading system run.
-    if messages.get(end).is_some_and(is_compacted_marker) {
-        let summary_role = messages[end].role.clone();
-        end += 1;
-        // Conservative keep-region walk: text messages carrying the role
-        // OPPOSITE to the summary's belong to the alternating keep region's
-        // tail phase; the first repeat of the summary's own role (or any
-        // tool payload/call) closes it. Far-side ordinary turns beginning
-        // with that opposite role are indistinguishable and stay protected —
-        // the accepted conservative cost, exactly bounded by the
-        // loop-recorded length when present.
-        while let Some(message) = messages.get(end) {
-            if message.tool_call_id.is_some() || message.tool_calls.is_some() {
-                break;
-            }
-            if message.role == summary_role {
-                break;
-            }
-            end += 1;
-        }
-    }
-    end
-}
-
 /// True for the `[compacted session summary]` marker message of a rebuild
 /// round (`user` role since contract 173; `system` for pre-173 sessions).
 /// The ONE predicate for the marker shape: the write site, the reverse
@@ -1265,84 +1294,6 @@ pub fn is_compacted_marker(message: &ChatMessage) -> bool {
         .content
         .as_deref()
         .is_some_and(|content| content.starts_with("[compacted session summary]"))
-}
-
-/// The tail-start index for micro-compaction: at least the last two
-/// messages. When that window lands inside a `role: "tool"` run the start
-/// moves BACK to the assistant `tool_calls` message that announced it: the
-/// pair survives together (a kept tool result without its announcer is
-/// rejected by the provider APIs with a 400) and the latest turn is never
-/// dropped — walking forward past the run would advance to `len()` and
-/// produce an empty tail that deletes the newest exchange.
-fn tail_start(messages: &[ChatMessage], head_end: usize) -> usize {
-    let mut start = messages.len().saturating_sub(2).max(system_end(messages));
-    while start > system_end(messages) && messages.get(start).is_some_and(|m| m.role == "tool") {
-        start -= 1;
-    }
-    // A rebuilt head (file state + summary + keeps) is never cullable middle:
-    // if the whole cullable span vanished, the tail extends back to the head
-    // end so the latest exchange still survives (contract 173).
-    if start < head_end {
-        return head_end;
-    }
-    start
-}
-
-/// Snaps a head boundary back off a split tool run. A kept head may never
-/// end inside a run: an announcer whose results were culled — or a run whose
-/// results only partly fit under the boundary — leaves unanswered call ids
-/// on the wire, and the provider rejects the request with a 400 (production
-/// 2026-10-15: a drifted `rebuild_head_len` sliced a 4-call announcer after
-/// two of its results). The boundary moves BACK only — the head protects
-/// less, never invents coverage the culled middle no longer holds — and
-/// re-checks its new edge, because the run below may be split as well.
-fn snap_head_to_run_boundary(messages: &[ChatMessage], mut head: usize) -> usize {
-    let floor = system_end(messages);
-    loop {
-        if head > messages.len() {
-            head = messages.len();
-        }
-        if head <= floor {
-            return head;
-        }
-        let last = &messages[head - 1];
-        match last.role.as_str() {
-            "assistant" => {
-                if last.tool_calls.is_some() {
-                    // The head ends on an announcer: every one of its results
-                    // sits beyond the boundary — drop the announcer whole.
-                    head -= 1;
-                    continue;
-                }
-                return head;
-            }
-            // The head ends on a tool result: verify the run is complete
-            // inside the head block before accepting the boundary.
-            "tool" => {}
-            _ => return head,
-        }
-        let mut run_start = head - 1;
-        while run_start > floor && messages[run_start - 1].role == "tool" {
-            run_start -= 1;
-        }
-        let Some(announcer_idx) = run_start.checked_sub(1) else {
-            return head;
-        };
-        let Some(announcer) = messages.get(announcer_idx) else {
-            return head;
-        };
-        let Some(calls) = announcer.tool_calls.as_ref() else {
-            return head;
-        };
-        let answered: std::collections::BTreeSet<&str> = messages[run_start..head]
-            .iter()
-            .filter_map(|message| message.tool_call_id.as_deref())
-            .collect();
-        if calls.iter().all(|call| answered.contains(call.id.as_str())) {
-            return head;
-        }
-        head = announcer_idx;
-    }
 }
 
 /// Estimates the token count of a string, weighted by character script

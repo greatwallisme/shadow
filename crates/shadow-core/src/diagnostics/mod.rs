@@ -1355,6 +1355,7 @@ mod tests {
                 summary: Some("summary".to_owned()),
                 mode: None,
                 pivot_seq: None,
+                cleared: None,
             },
             origin: None,
         }
