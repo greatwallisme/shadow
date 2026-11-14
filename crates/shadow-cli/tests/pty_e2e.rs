@@ -2850,7 +2850,7 @@ async fn test_queued_command_line_routes_as_command() {
         screen.contains("esc close"),
         "the status panel opened (command routed, not a prompt): {screen:?}"
     );
-    shadow_testkit::assert_stays_absent(
+    shadow_testkit::assert_stays_absent_async(
         "the drained command never reaches the provider",
         Duration::from_millis(500),
         || {
@@ -2860,7 +2860,8 @@ async fn test_queued_command_line_routes_as_command() {
                 .any(|body| body.contains("/status"))
                 .then(|| bodies.len())
         },
-    );
+    )
+    .await;
     let _ = reader.snapshot();
 }
 
@@ -2904,7 +2905,7 @@ async fn test_command_drain_keeps_draining_queue() {
         );
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
-    shadow_testkit::assert_stays_absent(
+    shadow_testkit::assert_stays_absent_async(
         "the command never reaches the provider",
         Duration::from_millis(500),
         || {
@@ -2914,7 +2915,8 @@ async fn test_command_drain_keeps_draining_queue() {
                 .any(|body| body.contains("/status"))
                 .then(|| bodies.len())
         },
-    );
+    )
+    .await;
     let _ = reader.snapshot();
 }
 
@@ -2965,14 +2967,15 @@ async fn test_interrupt_restores_queue_into_prompt() {
     // "A cancelled turn drains nothing" inverts the usual shape: we are
     // asserting a hit count that must NOT grow, so hold the window (long enough
     // for a drain to have landed) instead of sleeping a guess and reading once.
-    shadow_testkit::assert_stays_absent(
+    shadow_testkit::assert_stays_absent_async(
         "a cancelled turn drains nothing",
         Duration::from_millis(500),
         || {
             let hits = gateway.hits.load(std::sync::atomic::Ordering::SeqCst);
             (hits != 1).then_some(hits)
         },
-    );
+    )
+    .await;
     let _ = screen;
     let _ = reader.snapshot();
 }
@@ -3257,14 +3260,15 @@ async fn test_harness_rewake_body_never_enters_prompt_history() {
     // assertion is about, and under load it lands later than any fixed guess
     // (2026-11-12 workspace run failed exactly here).
     type_line(guard.0.as_mut().expect("child"), "\x1b[A");
-    let recalled = shadow_testkit::wait_until(
+    let recalled = shadow_testkit::wait_until_async(
         "Up recalls the operator's line",
         shadow_testkit::DEFAULT_WAIT,
         || {
             let now = reader.snapshot();
             (now.matches("hello").count() > 1 || now.contains("❯ hello")).then_some(now)
         },
-    );
+    )
+    .await;
     assert!(
         !recalled.contains("Contents of"),
         "Up recalled a harness reminder into the input bar: {recalled:?}"
@@ -3286,7 +3290,7 @@ async fn test_queued_command_not_injected_mid_turn() {
     // The second request has landed; hold a window for a THIRD that would carry
     // the queued command. A bare sleep-then-read only proves it had not arrived
     // yet -- exactly the guess that breaks under load.
-    shadow_testkit::assert_stays_absent(
+    shadow_testkit::assert_stays_absent_async(
         "the command never reaches the provider",
         Duration::from_millis(300),
         || {
@@ -3296,7 +3300,8 @@ async fn test_queued_command_not_injected_mid_turn() {
                 .any(|body| body.contains("/status"))
                 .then(|| bodies.len())
         },
-    );
+    )
+    .await;
     release_steer_b(gateway.port).await;
     let screen = wait_for(&reader, "esc close", Duration::from_secs(10));
     assert!(
@@ -3336,7 +3341,7 @@ async fn test_interrupt_after_injection_preserves_injected_and_restores_rest() {
         );
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
-    shadow_testkit::assert_stays_absent(
+    shadow_testkit::assert_stays_absent_async(
         "the command never injected",
         Duration::from_millis(500),
         || {
@@ -3346,7 +3351,8 @@ async fn test_interrupt_after_injection_preserves_injected_and_restores_rest() {
                 .any(|body| body.contains("/status"))
                 .then(|| bodies.len())
         },
-    );
+    )
+    .await;
     let bodies = gateway.bodies.lock().expect("bodies");
     assert_eq!(
         bodies
@@ -3680,14 +3686,15 @@ async fn test_mid_turn_blank_enter_ignored() {
     // preview never appears and the turn keeps running.
     let (gateway, mut guard, reader) = parked_turn().await;
     type_line(guard.0.as_mut().expect("child"), "\r");
-    shadow_testkit::assert_stays_absent(
+    shadow_testkit::assert_stays_absent_async(
         "a blank Enter queues nothing",
         Duration::from_millis(400),
         || {
             let now = reader.snapshot();
             now.contains(" queued").then_some(now)
         },
-    );
+    )
+    .await;
     assert_eq!(
         gateway.hits.load(std::sync::atomic::Ordering::SeqCst),
         1,
@@ -3715,14 +3722,15 @@ async fn test_mid_turn_typing_does_not_open_completion_menu() {
     // incrementally typed characters never land as one run in the pty
     // byte stream (the diff-renderer constraint).
     type_line(guard.0.as_mut().expect("child"), "\x1b[200~/sta\x1b[201~");
-    let screen = shadow_testkit::wait_until(
+    let screen = shadow_testkit::wait_until_async(
         "the slash text buffers",
         shadow_testkit::DEFAULT_WAIT,
         || {
             let now = reader.snapshot();
             now.contains("/sta").then_some(now)
         },
-    );
+    )
+    .await;
     assert!(
         !screen.contains("(1/"),
         "the completion menu never opens mid-turn: {screen:?}"
@@ -3734,14 +3742,15 @@ async fn test_mid_turn_typing_does_not_open_completion_menu() {
     // last key) — a regressed dirty flag pops the menu here. Holding the window
     // is what makes the absence meaningful; a bare post-sleep assert only
     // proves the menu had not popped YET.
-    shadow_testkit::assert_stays_absent(
+    shadow_testkit::assert_stays_absent_async(
         "the completion menu never opens after the turn either",
         Duration::from_millis(400),
         || {
             let now = reader.snapshot();
             now.contains("(1/").then_some(now)
         },
-    );
+    )
+    .await;
     let _ = reader.snapshot();
 }
 
@@ -3758,14 +3767,15 @@ async fn test_interrupt_without_queue_unchanged() {
     let idle_baseline = reader.snapshot().matches("idle").count();
     type_line(guard.0.as_mut().expect("child"), "\x1b");
     let screen = wait_idle_arrival(&reader, idle_baseline, "the bare interrupt");
-    shadow_testkit::assert_stays_absent(
+    shadow_testkit::assert_stays_absent_async(
         "nothing was queued, nothing restored",
         Duration::from_millis(300),
         || {
             let now = reader.snapshot();
             now.contains(" queued").then_some(now)
         },
-    );
+    )
+    .await;
     let _ = screen;
     let _ = reader.snapshot();
 }

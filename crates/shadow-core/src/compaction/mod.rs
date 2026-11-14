@@ -74,7 +74,8 @@ pub const CHARS_PER_TOKEN: u64 = 4;
 /// would estimate ~325K tokens against ~2000 actually charged).
 pub const IMAGE_TOKEN_ESTIMATE: u16 = 2000;
 /// Time-based micro-compaction threshold: idle time after the last assistant
-/// message beyond which stale turn tails are dropped.
+/// message beyond which aged tool-result bodies are elided (their messages are
+/// kept; nothing is dropped).
 pub const TIME_BASED_IDLE: std::time::Duration = std::time::Duration::from_mins(30);
 /// Complete tool round groups whose result bodies a time-based micro round
 /// leaves VERBATIM.

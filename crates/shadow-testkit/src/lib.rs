@@ -345,6 +345,11 @@ pub const DEFAULT_WAIT: std::time::Duration = std::time::Duration::from_secs(15)
 /// Panics with `what` when the budget expires; keep diagnostics inside
 /// `observation` so the caller's own assertion carries them.
 ///
+/// Synchronous: the wait BLOCKS the calling thread. Inside an `async` test use
+/// [`wait_until_async`] instead — a blocking poll on a current-thread runtime
+/// starves every task on it, including the very task that would satisfy the
+/// condition, so the wait can only ever time out.
+///
 /// # Panics
 ///
 /// Panics when the condition is still false after `budget`.
@@ -363,6 +368,37 @@ pub fn wait_until<T>(
             "{what}: not observed within {budget:?}"
         );
         std::thread::sleep(POLL_INTERVAL);
+    }
+}
+
+/// The `async` form of [`wait_until`]: identical semantics, but the poll
+/// yields to the runtime between observations.
+///
+/// The distinction is load bearing, not stylistic. A `#[tokio::test]` runs its
+/// body as a task; when the awaited state is produced by ANOTHER task on the
+/// same runtime (the server's persist step, a gateway handler), a blocking
+/// poll stops that producer from ever running: the condition cannot become
+/// true and the wait fails at its deadline with the producer untouched. Yielding
+/// lets the producer make progress.
+///
+/// # Panics
+///
+/// Panics when the condition is still false after `budget`.
+pub async fn wait_until_async<T>(
+    what: &str,
+    budget: std::time::Duration,
+    mut condition: impl FnMut() -> Option<T>,
+) -> T {
+    let deadline = std::time::Instant::now() + budget;
+    loop {
+        if let Some(value) = condition() {
+            return value;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "{what}: not observed within {budget:?}"
+        );
+        tokio::time::sleep(POLL_INTERVAL).await;
     }
 }
 
@@ -396,6 +432,36 @@ pub fn assert_stays_absent<T: std::fmt::Debug>(
             return seen;
         }
         std::thread::sleep(POLL_INTERVAL);
+    }
+}
+
+/// The `async` form of [`assert_stays_absent`]: the same window, but the poll
+/// yields so a producer task on the same runtime can reach its effect.
+///
+/// The blocking form silently inverts the assertion's meaning in an `async`
+/// test: the observed-absent fact becomes "the producer never got to run",
+/// which is true of every correct implementation too. Use this one whenever the
+/// effect would be produced by another task.
+///
+/// # Panics
+///
+/// Panics as soon as the condition becomes true inside the window.
+pub async fn assert_stays_absent_async<T: std::fmt::Debug>(
+    what: &str,
+    window: std::time::Duration,
+    mut condition: impl FnMut() -> Option<T>,
+) -> Option<T> {
+    let deadline = std::time::Instant::now() + window;
+    loop {
+        let seen = condition();
+        assert!(
+            seen.is_none(),
+            "{what}: observed what must not happen: {seen:?}"
+        );
+        if std::time::Instant::now() >= deadline {
+            return seen;
+        }
+        tokio::time::sleep(POLL_INTERVAL).await;
     }
 }
 

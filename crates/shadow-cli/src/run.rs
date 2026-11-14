@@ -1172,6 +1172,17 @@ pub(crate) fn reconstruct_messages_stamped(
             } => reconstruct_tool_result(&mut state, call_id, reference),
             EventKind::Compaction { .. } => {
                 let summary = event.kind.compaction_summary();
+                // A micro round (time-based) rewrites tool-result bodies IN
+                // PLACE: it drops no message, so its boundary is not a fold at
+                // all. Clearing here would delete the whole conversation the
+                // resumed session still owns — the pre-round instructions and
+                // answers the live store kept verbatim. The record is
+                // summary-less like a legacy rebuild boundary, which is why
+                // this case has to be named explicitly instead of inferred
+                // from the summary's absence.
+                if event.kind.compaction_strategy() == "micro" {
+                    continue;
+                }
                 // The compaction boundary (contract 027 revision): every
                 // pre-boundary event is already folded into the summary — see
                 // the helper for the full rationale. Contract 199: a partial
@@ -9455,6 +9466,120 @@ mod tests {
         assert_eq!(messages[2].content.as_deref(), Some("继续"));
         assert_eq!(messages[3].role, "assistant");
         assert_eq!(messages[3].content.as_deref(), Some("好"));
+    }
+
+    #[test]
+    fn test_reconstruct_micro_compaction_preserves_history() {
+        // A time-based micro round rewrites tool-result BODIES in place; it
+        // drops no message, so a resumed session must rebuild exactly the
+        // conversation the live store still held. The event carries no
+        // summary (the round has none), which is also the shape of a legacy
+        // summary-less REBUILD boundary — the case that must clear — so the
+        // strategy field is the only thing separating them.
+        let events = vec![
+            event(
+                1,
+                "turn-1",
+                EventKind::UserPrompt {
+                    text: "do not modify any code".to_owned(),
+                    display_text: String::new(),
+                    ide_summary: String::new(),
+                    images: Vec::new(),
+                },
+            ),
+            text_delta_event(2, "turn-1", "understood"),
+            event(
+                3,
+                "compact-1",
+                EventKind::Compaction {
+                    reason: "time".to_owned(),
+                    strategy: "micro".to_owned(),
+                    tokens_before: 1_000,
+                    tokens_after: 500,
+                    summary: None,
+                    mode: None,
+                    pivot_seq: None,
+                    cleared: Some(shadow_protocol::CompactionCleared {
+                        messages: 1,
+                        tool_results: 1,
+                        tokens: 500,
+                    }),
+                },
+            ),
+            event(
+                4,
+                "turn-2",
+                EventKind::UserPrompt {
+                    text: "and then?".to_owned(),
+                    display_text: String::new(),
+                    ide_summary: String::new(),
+                    images: Vec::new(),
+                },
+            ),
+        ];
+        let messages = super::reconstruct_messages(&events);
+        assert_eq!(
+            messages.len(),
+            3,
+            "the micro boundary must not clear the conversation: {messages:?}"
+        );
+        assert_eq!(
+            messages[0].content.as_deref(),
+            Some("do not modify any code")
+        );
+        assert_eq!(messages[1].content.as_deref(), Some("understood"));
+        assert_eq!(messages[2].content.as_deref(), Some("and then?"));
+    }
+
+    #[test]
+    fn test_reconstruct_summary_less_rebuild_boundary_clears() {
+        // The legacy shape a micro round must not be confused with: a
+        // summary-less boundary from a REBUILD round still clears the prefix
+        // (pre-summary v1 events relied on this to make the round take effect
+        // past restart). Pinning both shapes keeps the guard discriminating.
+        let events = vec![
+            event(
+                1,
+                "turn-1",
+                EventKind::UserPrompt {
+                    text: "old question".to_owned(),
+                    display_text: String::new(),
+                    ide_summary: String::new(),
+                    images: Vec::new(),
+                },
+            ),
+            event(
+                2,
+                "compact-1",
+                EventKind::Compaction {
+                    reason: "threshold".to_owned(),
+                    strategy: "full".to_owned(),
+                    tokens_before: 1_000,
+                    tokens_after: 10,
+                    summary: None,
+                    mode: None,
+                    pivot_seq: None,
+                    cleared: None,
+                },
+            ),
+            event(
+                3,
+                "turn-2",
+                EventKind::UserPrompt {
+                    text: "after".to_owned(),
+                    display_text: String::new(),
+                    ide_summary: String::new(),
+                    images: Vec::new(),
+                },
+            ),
+        ];
+        let messages = super::reconstruct_messages(&events);
+        assert_eq!(
+            messages.len(),
+            1,
+            "a summary-less rebuild boundary still clears the prefix: {messages:?}"
+        );
+        assert_eq!(messages[0].content.as_deref(), Some("after"));
     }
 
     #[tokio::test]

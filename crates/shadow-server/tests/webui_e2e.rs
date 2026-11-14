@@ -1021,6 +1021,63 @@ fn test_webui_stale_reclaim_terminates_processes_naming_the_profile() {
 }
 
 #[test]
+#[cfg(target_os = "linux")]
+fn test_webui_reclaim_age_gate_protects_a_live_runs_process() {
+    // The kill pairs with the removal, so it inherits the removal's age gate —
+    // and the gate protects something more valuable here than a directory. A
+    // FRESH profile belongs to a test binary that is still running; its browser
+    // is doing real work and its directory merely happens to carry the prefix.
+    // A sweep that kills by path outside the gate SIGKILLs that live browser
+    // mid-test, so the concurrent run dies for no reason of its own.
+    let root = tempfile::tempdir().expect("temp root");
+    let profile = root
+        .path()
+        .join(format!("{}fresh-concurrent-run", webui_e2e::PROFILE_PREFIX));
+    std::fs::create_dir_all(&profile).expect("create profile");
+    let needle = profile.display().to_string();
+    let mut victim = std::process::Command::new("sh")
+        .arg("-c")
+        .arg(format!("sleep 300 # {needle}"))
+        .stdout(std::process::Stdio::null())
+        .spawn()
+        .expect("helper spawns");
+    let victim_pid = victim.id();
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while std::time::Instant::now() < deadline
+        && !webui_e2e::processes_naming(&profile)
+            .expect("process table readable")
+            .contains(&victim_pid)
+    {
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    assert!(
+        webui_e2e::processes_naming(&profile)
+            .expect("process table readable")
+            .contains(&victim_pid),
+        "fixture premise: the helper's command line names the profile"
+    );
+
+    // An hour-long gate: the directory is seconds old, so it is inside the
+    // bound. The sweep must neither remove it nor kill its owner.
+    let _removed =
+        webui_e2e::reclaim_profile_residue(root.path(), std::time::Duration::from_hours(1));
+    assert!(
+        profile.is_dir(),
+        "a fresh profile inside the age bound must survive the sweep"
+    );
+    assert!(
+        webui_e2e::processes_naming(&profile)
+            .expect("process table readable")
+            .contains(&victim_pid),
+        "the age gate must protect the live run's process too: killing it \
+         SIGKILLs a concurrent test's browser mid-run"
+    );
+    let _ = victim.kill();
+    let _ = victim.wait();
+}
+
+#[test]
 fn test_webui_browser_tmp_entries_stay_inside_the_profile() {
     // The singleton directory the browser creates is named by the browser, so
     // a name-based sweep cannot claim it without also claiming everything else

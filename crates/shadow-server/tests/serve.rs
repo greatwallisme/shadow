@@ -4776,7 +4776,7 @@ async fn test_activate_switches_the_driven_session() {
     // forwarded before the persist step, so reading both counts immediately
     // measured 0-vs-4 under load: the turn had not been written yet, and the
     // "switched AWAY" assertion then compared two pre-write counts.
-    let landed = shadow_testkit::wait_until(
+    let landed = shadow_testkit::wait_until_async(
         "the turn landed in the session we switched TO",
         std::time::Duration::from_secs(10),
         || {
@@ -4786,7 +4786,8 @@ async fn test_activate_switches_the_driven_session() {
                 .expect("counts the target");
             (written > 0).then_some(written)
         },
-    );
+    )
+    .await;
     assert!(landed > 0, "the turn landed in the session we switched TO");
     let after_original = fixture
         .store

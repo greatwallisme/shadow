@@ -100,11 +100,19 @@ pub const PROFILE_PREFIX: &str = "shadow-webui-e2e-";
 /// Reclaims profile directories under `root` whose age is at least `max_age`,
 /// and returns how many were removed.
 ///
-/// Two conditions, both load-bearing: only this harness's prefix is touched
-/// (a `tmp` directory is shared with everything else on the machine), and only
-/// directories older than `max_age` are touched (a concurrently running test
-/// binary owns a fresh one). Taking the age as a parameter is what lets a test
-/// witness the age gate instead of trusting it.
+/// Two conditions, both load-bearing, and BOTH must gate every destructive
+/// action: only this harness's prefix is touched (a `tmp` directory is shared
+/// with everything else on the machine), and only directories older than
+/// `max_age` are touched (a concurrently running test binary owns a fresh one).
+/// Taking the age as a parameter is what lets a test witness the age gate
+/// instead of trusting it.
+///
+/// The kill pairs with the removal for a reason that makes the age gate matter
+/// MORE, not less: a stale directory's browser may still be running (that is
+/// precisely why the removal fails), so killing by path is the other half of
+/// the reclaim. Outside the gate that same call reaches a live test run's own
+/// browser and SIGKILLs it mid-test — the directory is fresh, its owner is
+/// alive, and nothing about naming the path authorizes the kill.
 pub fn reclaim_profile_residue(root: &std::path::Path, max_age: Duration) -> usize {
     let mut removed = 0;
     let Ok(entries) = std::fs::read_dir(root) else {
@@ -120,16 +128,21 @@ pub fn reclaim_profile_residue(root: &std::path::Path, max_age: Duration) -> usi
         let Ok(modified) = entry.metadata().and_then(|meta| meta.modified()) else {
             continue;
         };
-        if modified.elapsed().is_ok_and(|age| age >= max_age)
-            && std::fs::remove_dir_all(entry.path()).is_ok()
-        {
-            removed += 1;
+        if !modified.elapsed().is_ok_and(|age| age >= max_age) {
+            // Fresh: a concurrently running test owns this profile, and its
+            // browser is doing real work. Deleting OR killing would corrupt a
+            // live run, so neither happens.
+            continue;
         }
         // A directory whose browser outlived its run is not enough to fix by
-        // deleting: the helpers keep writing into it, so the removal above
+        // deleting: the helpers keep writing into it, so the removal below
         // can fail and the orphan keeps burning CPU across runs. Killing the
-        // processes that still name the directory is the other half.
+        // processes that still name the directory is the other half. Inside
+        // the gate, the owner is by definition gone.
         let _ = shadow_testkit::terminate_processes_naming(&entry.path());
+        if std::fs::remove_dir_all(entry.path()).is_ok() {
+            removed += 1;
+        }
     }
     removed
 }

@@ -1470,6 +1470,20 @@ impl EventKind {
         }
     }
 
+    /// The compaction strategy of a round: `"micro"` for a time-based round
+    /// that rewrites tool bodies in place, `"full"` / `"session_memory"` for
+    /// every rebuilding round. The single accessor — resume reconstruction
+    /// must tell an in-place rewrite (which leaves the conversation intact)
+    /// from a rebuild (whose pre-boundary history the summary replaced), and
+    /// re-deriving that by destructuring is what let the two drift.
+    #[must_use]
+    pub fn compaction_strategy(&self) -> &str {
+        match self {
+            Self::Compaction { strategy, .. } => strategy,
+            _ => "",
+        }
+    }
+
     /// The compaction mode (contract 199): `"from"` / `"up_to"` for a
     /// partial round, `"full"` for every full round and pre-v16 line. The
     /// single accessor — resume reconstruction, the TUI face and the audit

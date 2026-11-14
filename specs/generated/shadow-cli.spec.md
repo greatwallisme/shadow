@@ -538,11 +538,16 @@ satisfies: [REQ-SHADOW-002-CLI, REQ-SHADOW-003, REQ-SHADOW-005, REQ-SHADOW-030, 
     过滤: test_reconstruct_replays_todo_reminder_event
     过滤: test_reconstruct_defers_change_notice_inside_tool_run
     过滤: test_todo_updated_replayed_on_resume_stream
+    过滤: test_reconstruct_micro_compaction_preserves_history
+    过滤: test_reconstruct_summary_less_rebuild_boundary_clears
   层级: 集成
   假设 带压缩点的会话
   当 重建
   那么 from 模式从压缩点起、up_to 模式以用户消息领衔；重建携带 seq；摘要重建压缩后上下文；
-    todo 提醒事件被重放；工具运行期间的文件变更通知被延后（不打断工具块）
+    todo 提醒事件被重放；工具运行期间的文件变更通知被延后（不打断工具块）；
+    时间基微压缩点的重建**不清空会话**（该轮只占位旧工具输出正文、不删任何消息，恢复后的
+    前缀必须与存活期间一致），而摘要缺失的**重建**边界仍然清空前缀（两者同为
+    `summary: None`，只能由 `strategy` 区分）
 
 场景: 各类注入通道重放
   测试:

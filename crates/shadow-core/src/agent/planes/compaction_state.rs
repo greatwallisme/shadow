@@ -203,9 +203,8 @@ impl CompactionState {
     }
 
     /// Drops the priced faces together: a store replacement voids both the
-    /// anchor and the baseline it was priced with (and the head boundary when
-    /// the caller says so). One method because a surviving half re-prices the
-    /// wrong face.
+    /// anchor and the baseline it was priced with. One method because a
+    /// surviving half re-prices the wrong face.
     pub(crate) fn drop_pricing(&mut self) {
         self.usage_anchor = None;
         self.anchor_savings_baseline = 0;

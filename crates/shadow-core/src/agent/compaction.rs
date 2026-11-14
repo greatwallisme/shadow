@@ -1423,14 +1423,11 @@ impl AgentLoop {
         let new_sent = self.prefix.conversation().len().saturating_sub(unsent);
         self.prefix.messages_mut().mark_prefix_sent(new_sent);
         // 2026-09-26 review fix (AG-3 single-finalization completion): the
-        // drain is a store replacement too — the recorded head boundary and
-        // the priced anchor die with the replaced conversation. A surviving
-        // head length would either sit inside the shortened store and
-        // missegment the idle micro-compaction boundary, or overshoot it and
-        // throw contract 173 back onto the lexical walk; a surviving anchor
-        // would keep pricing a prefix that no longer exists. `None` selects
-        // the reset arm of the shared tail; `mark_prefix_sent` above stays
-        // the drain's own sent-boundary semantics.
+        // drain is a store replacement too — the priced anchor dies with the
+        // replaced conversation (a surviving anchor would keep pricing a
+        // prefix that no longer exists). The drain owns its own sent-boundary
+        // discipline (`mark_prefix_sent` above), so the shared tail is called
+        // with `freeze_store: false`.
         self.finish_store_replacement(false, false);
         self.publish_ctx_snapshot();
     }
@@ -1710,26 +1707,25 @@ impl AgentLoop {
     /// compacted base (contract 066 / 068). Shared by the auto-compaction and
     /// micro-compaction drivers (contract 102).
     /// The single finalization every store-replacing path runs (2026-09-25
-    /// review revision AG-3; 2026-09-26 review fix — two-arm form): a
-    /// replaced conversation invalidates every staged span's coordinate,
-    /// the usage anchor's priced boundary, the request memo and the
-    /// recorded head boundary — all at once, from one place. The compaction
-    /// rebuilds previously carried hand-rolled copies of this tail and the
-    /// manual `/compact` copy omitted the collapse-store clear, so stale
-    /// spans survived into the next request view (silently dropped keep
-    /// segment, or an out-of-range projection panic past the shortened
-    /// store); `clear_session` and `restore_messages` carried two more.
-    /// One helper, one invariant: a replaced store never leaves stale
-    /// coordinates or stale derived metering behind.
+    /// review revision AG-3): a replaced conversation invalidates every staged
+    /// span's coordinate, the usage anchor's priced baseline and the request
+    /// memo — all at once, from one place. The compaction rebuilds previously
+    /// carried hand-rolled copies of this tail and the manual `/compact` copy
+    /// omitted the collapse-store clear, so stale spans survived into the next
+    /// request view (silently dropped keep segment, or an out-of-range
+    /// projection panic past the shortened store); `clear_session` and
+    /// `restore_messages` carried two more. One helper, one invariant: a
+    /// replaced store never leaves stale coordinates or stale derived metering
+    /// behind.
     ///
-    /// `Some(len)` is the REBUILD arm: the whole output IS the head
-    /// (contract 173), so the boundary is recorded and the store marked
-    /// fully sent. `None` is the RESET arm (clear / restore /
-    /// collapse-drain): the replaced conversation carries no derivable head
-    /// boundary and the caller owns the sent-boundary discipline
-    /// (`mark_sent` / `mark_prefix_sent`). Publish stays at each call site
-    /// — the paths differ in what runs between the tail and the
-    /// publication.
+    /// `freeze_store` marks the replaced store fully sent — the REBUILD arm
+    /// (a compaction round's output IS the new conversation) and the clear /
+    /// restore arms pass `false` because they own their own sent-boundary
+    /// discipline (`mark_sent` / `mark_prefix_sent`). `voids_read_observations`
+    /// clears the freshness ledger when the read results themselves left the
+    /// conversation; the in-place micro-drain arm passes `false` because its
+    /// tool results are still there. Publish stays at each call site — the
+    /// paths differ in what runs between the tail and the publication.
     pub(super) fn finish_store_replacement(
         &mut self,
         freeze_store: bool,
@@ -1831,11 +1827,11 @@ impl AgentLoop {
             }
         }
         // 5) Re-append the unsent tail when the plan preserves it (contract
-        //    104). Pushed AFTER the head boundary is recorded: the tail is
-        //    ordinary unsent conversation, never part of the head. The helper
-        //    is the pre-existing one (contract 115 pins its signature and its
-        //    publish) — it re-publishes the ctx snapshot, so the tail path needs
-        //    no second publish of its own.
+        //    104). Pushed AFTER the replaced store is frozen as sent: the tail
+        //    is ordinary unsent conversation, never part of the sent prefix.
+        //    The helper is the pre-existing one (contract 115 pins its
+        //    signature and its publish) — it re-publishes the ctx snapshot, so
+        //    the tail path needs no second publish of its own.
         if unsent_tail.is_empty() {
             // 6) Publish once, last: the snapshot reports the post-replacement
             //    total, so a reader never sees the pre-compaction metering

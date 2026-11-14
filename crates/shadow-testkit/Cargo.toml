@@ -19,6 +19,10 @@ workspace = true
 # Process-group termination is already single-sourced there; re-spelling the
 # group kill here would be the fifth copy the guard forbids.
 shadow-protocol = { path = "../shadow-protocol" }
+# The `async` poll twins need the runtime's timer. A blocking poll inside a
+# `#[tokio::test]` starves the very task that would satisfy the condition, so
+# the async faces are part of the contract, not a convenience.
+tokio = { workspace = true }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 # `prctl(PR_SET_PDEATHSIG)` and the signal-0 liveness probe. Both are Linux

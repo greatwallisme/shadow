@@ -649,10 +649,10 @@ pub struct AgentLoop {
     /// once" cannot be re-derived wrongly by a new call site.
     reminders: Reminders,
     /// The compaction-and-metering plane (cluster E, B14): the round's
-    /// inputs, the head boundary with the priced anchor, the sticky
-    /// conversation node, the collapse face, and the auto breaker with its
-    /// live `compacting` flag. The derived faces are dropped TOGETHER
-    /// ([`CompactionState::finish_store_replacement`]) because a surviving
+    /// inputs, the priced anchor, the sticky conversation node, the collapse
+    /// face, and the auto breaker with its live `compacting` flag. The derived
+    /// faces are dropped TOGETHER
+    /// ([`CompactionState::forget_replaced_conversation`]) because a surviving
     /// half re-prices the wrong conversation.
     compaction: CompactionState,
     /// The emission pipeline (B12): the retained failure view, the
@@ -1350,9 +1350,8 @@ impl AgentLoop {
     pub fn clear_session(&mut self) {
         self.prefix.replace_store(std::iter::empty::<ChatMessage>());
         // The cleared conversation drops every derived surface with it
-        // (contract 200 single finalization; 178 anchor rule) — the reset
-        // arm of the shared tail: staged spans, request memo, head boundary
-        // and priced anchor all die with the replaced store.
+        // (contract 200 single finalization; 178 anchor rule): staged spans,
+        // request memo and priced anchor all die with the replaced store.
         self.finish_store_replacement(false, true);
         // Contract 204: the LSP diagnostics state (pending pushes, the
         // delivered dedup set and the document-open records) clears with

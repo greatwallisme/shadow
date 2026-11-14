@@ -564,6 +564,8 @@ Chromium 不是单个进程：它派生 zygote 与 helpers，直接子进程被 
   测试:
     过滤: test_webui_browser_release_leaves_no_process_or_profile
     过滤: test_webui_stale_profile_residue_is_reclaimed_within_bounds
+    过滤: test_webui_stale_reclaim_terminates_processes_naming_the_profile
+    过滤: test_webui_reclaim_age_gate_protects_a_live_runs_process
     层级: 集成
   假设 16 个浏览器同时启动（一台 16 核机器跑测试二进制的并发度）；每个都带唯一的 `--user-data-dir`；一次从未成功可用的启动（DevTools 端口不出现、CDP 握手失败或目标挂载失败）
   当 全部浏览器对象被释放；那次启动失败；清扫在一个装着本夹具残留与一份别的 `tmp` 目录的根上、分别以「无界年龄」与「零年龄」各跑一次
@@ -574,6 +576,7 @@ Chromium 不是单个进程：它派生 zygote 与 helpers，直接子进程被 
     - 失败消息点名原因：错误文本带浏览器退出状态与其 stderr 末尾若干行——只有「connection reset by peer」而不带浏览器自己的话，等于没归因
     - 陈旧残留有界：早于 1 小时的 profile 目录在下次启动时被回收，残留不会无界增长
     - 清扫只动自己的前缀且年龄门是真门：年龄门设成无限时一个都不删（并发跑着的测试拥有新鲜目录，不得被抢走），设成零时只删本夹具前缀的那个，同根下的其他 `tmp` 目录原样保留
+    - 年龄门同时护住进程：清扫会按路径杀掉仍指着该目录的浏览器 helper（陈旧目录的删除失败正是因为有进程在写），所以这个杀进程的动作必须与删除同处年龄门之内——门外的杀会 SIGKILL 掉并发跑着的测试自己的浏览器，而目录新鲜、属主存活，按名字匹配不构成击杀授权
 
 场景: 浏览器的临时目录落在夹具目录内
   标签: critical

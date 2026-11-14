@@ -183,6 +183,19 @@ pid 持有自己的目录）。`EPERM` 一律判定为存活——探测的是�
     - 窗口真的被持满：窗口内不成立即通过，窗口之后才翻转的部分不被误读为「已违反」
     - 效果落地即失败：条件一旦成立立刻失败，不等整个窗口耗尽——已违反的断言没有继续等待的理由，而失败信息点名被观测到的事实
 
+场景: async 等待必须让出运行时
+  标签: critical
+  测试:
+    过滤: test_wait_until_async_lets_a_same_runtime_task_make_progress
+    过滤: test_assert_stays_absent_async_observes_a_same_runtime_violation
+    层级: 单元
+  假设 一个 `#[tokio::test]`；被等待的效果由**同一运行时**上的另一个任务产出（服务端的落盘步骤、网关处理器）；被观测的「不该发生」同样由这样一个任务产出
+  当 用 `wait_until_async` 等待它成立；用 `assert_stays_absent_async` 持窗断言它不成立
+  那么 以下各条同时成立：
+    - 正向等待必须能观测到产出：async 形式在两次观测之间让出运行时，产出任务得以推进，条件得以成立并返回其观测值；阻塞式轮询在单线程运行时上会饿死产出任务，于是只能耗尽预算——这是构造性失败，不是负载运气
+    - 否定断言必须真的看得到违反：违反由一个同运行时任务产出时，async 形式必须观测到它并失败；阻塞形式永远调度不到产出任务，于是报出一个假绿——恰好把这条断言本该抓的缺陷放过去
+    - 同步形式保留给同步调用方：`#[test]` 里的等待仍用阻塞形式，两个形状各自钉在自己能正确工作的地方
+
 ### Rule: single-source-handoff — 组杀归属 shadow-protocol
 
 组杀（含 `libc::killpg` 这一拼写）的单源守卫归 `shadow-protocol`，本 crate 不自建第二份

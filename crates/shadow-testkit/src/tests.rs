@@ -496,3 +496,68 @@ fn test_assert_stays_absent_fails_the_moment_its_effect_lands() {
         "the failure names what was observed: {text}"
     );
 }
+/// The `async` twin must yield between polls, or a producer on the same
+/// runtime can never satisfy the condition it is being waited on for.
+///
+/// The witness is structural, not a timing guess: the producer is a task on
+/// THIS runtime, so a blocking poll cannot let it run at all and the wait
+/// times out deterministically. That is exactly the failure the blocking
+/// forms cause inside a `#[tokio::test]`, and why the async faces exist.
+#[tokio::test]
+async fn test_wait_until_async_lets_a_same_runtime_task_make_progress() {
+    let counter = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let producer = std::sync::Arc::clone(&counter);
+    tokio::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+        producer.store(4, std::sync::atomic::Ordering::SeqCst);
+    });
+    let observed = wait_until_async(
+        "the producer task stores its value",
+        std::time::Duration::from_secs(5),
+        || {
+            let seen = counter.load(std::sync::atomic::Ordering::SeqCst);
+            (seen > 0).then_some(seen)
+        },
+    )
+    .await;
+    assert_eq!(
+        observed, 4,
+        "the async poll must yield so the producer task runs"
+    );
+}
+
+/// The negative twin, same reason: an async test's "must not happen" is
+/// worthless if the producer never got scheduled at all.
+///
+/// The discriminating shape is a VIOLATION produced by a task on the same
+/// runtime. The async form must observe it and panic; a blocking poll never
+/// lets the producer run, so it would return "absent" after the whole window —
+/// a false green on exactly the assertion that was supposed to catch the bug.
+#[tokio::test]
+async fn test_assert_stays_absent_async_observes_a_same_runtime_violation() {
+    let flipped = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let producer = std::sync::Arc::clone(&flipped);
+    tokio::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+        producer.store(true, std::sync::atomic::Ordering::SeqCst);
+    });
+    let watcher = std::sync::Arc::clone(&flipped);
+    let outcome = tokio::spawn(async move {
+        assert_stays_absent_async(
+            "the flag stays down",
+            std::time::Duration::from_secs(5),
+            || {
+                watcher
+                    .load(std::sync::atomic::Ordering::SeqCst)
+                    .then_some(())
+            },
+        )
+        .await
+    })
+    .await;
+    assert!(
+        outcome.is_err(),
+        "the await form must OBSERVE the task-produced violation and fail; a blocking poll \
+         never schedules the producer and reports a false green"
+    );
+}
