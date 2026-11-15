@@ -5293,6 +5293,7 @@ impl shadow_core::toolkit::SubagentRunner for ProbeDelegations {
         &self,
         _parent_call_id: Option<&str>,
         _prompt: &str,
+        _answer_as_text: bool,
     ) -> std::pin::Pin<
         Box<
             dyn std::future::Future<Output = Result<String, shadow_core::toolkit::ToolError>>

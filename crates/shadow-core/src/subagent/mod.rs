@@ -27,7 +27,7 @@ use thiserror::Error;
 use crate::agent::next_seq;
 use crate::agent::{AgentLoop, Clock, LoopError, SystemClock};
 use crate::compaction::fit_tokens;
-use crate::toolkit::{PermissionGate, SubagentRunner, ToolContext, ToolError, ToolRegistry};
+use crate::toolkit::{PermissionGate, SubagentRunner, Tool, ToolContext, ToolError, ToolRegistry};
 
 /// Payload budget for a subagent's parent-visible event payloads
 /// (contract 026, re-scoped by 208): 1000 tokens over the TOOL-payload
@@ -287,6 +287,48 @@ pub struct ChildBoundary {
     pub stream_max_retries: Option<u32>,
 }
 
+/// The identity a spawn's opening records carry.
+#[derive(Debug, Clone, Copy)]
+struct Opening<'a> {
+    /// The runtime-minted child id.
+    subagent_id: &'a str,
+    /// The agent definition name.
+    agent_name: &'a str,
+    /// The nesting depth.
+    depth: u32,
+    /// The composed-prefix fingerprint.
+    fingerprint: u64,
+}
+
+impl<'a> Opening<'a> {
+    fn new(subagent_id: &'a str, agent_name: &'a str, depth: u32, fingerprint: u64) -> Self {
+        Self {
+            subagent_id,
+            agent_name,
+            depth,
+            fingerprint,
+        }
+    }
+}
+
+/// One spawn request, bundled so the admitted phase takes a reference-holding
+/// record instead of a widening parameter list (each field is a facet of the
+/// SAME delegation).
+#[derive(Debug, Clone, Copy)]
+struct SpawnRequest<'a> {
+    /// The agent definition to run.
+    spec: &'a SubagentSpec,
+    /// The task text the child receives.
+    prompt: &'a str,
+    /// The nesting depth this spawn runs at (contract 187).
+    depth: u32,
+    /// The dispatching `task` call id (wire v20 origin record).
+    parent_call_id: Option<&'a str>,
+    /// A schema-carrying delegation: round-terminating tools are refused at
+    /// the execution layer (see [`SubagentRuntime::child_registry_at_depth_for_answer`]).
+    answer_as_text: bool,
+}
+
 /// Runs nested subagent turns for the `task` tool (contract 026).
 #[derive(Debug)]
 pub struct SubagentRuntime {
@@ -336,6 +378,12 @@ pub struct SubagentRuntime {
     /// `subagent_cache_guard` warning — the child's first round will miss
     /// where earlier same-name spawns hit.
     fingerprints: std::sync::Mutex<std::collections::BTreeMap<String, u64>>,
+    /// The run-log path of each finished BLOCKING spawn, keyed by the `task`
+    /// call id that dispatched it (2026-11-15). The `task` tool reads it back
+    /// when it REJECTS a successful answer (a `schema` mismatch): the work
+    /// exists on disk, so the caller must be able to name it rather than
+    /// conclude the delegation produced nothing.
+    transcripts: std::sync::Mutex<std::collections::HashMap<String, std::path::PathBuf>>,
     /// The runtime's own handle as seen by its wrapper (review fix 188-F5 /
     /// 187-F4, real nesting): installed by [`TaskRunner::at_depth`] — the
     /// single wrapper funnel — so [`Self::child_runner_for`] can hand every
@@ -396,6 +444,7 @@ impl SubagentRuntime {
             session_date_slot: std::sync::OnceLock::new(),
             cancel_flag: std::sync::OnceLock::new(),
             fingerprints: std::sync::Mutex::new(std::collections::BTreeMap::new()),
+            transcripts: std::sync::Mutex::new(std::collections::HashMap::new()),
             self_handle: std::sync::OnceLock::new(),
             live_channel: Arc::new(std::sync::Mutex::new(
                 tokio::sync::mpsc::channel(LIVE_CHANNEL_CAPACITY).0,
@@ -883,8 +932,29 @@ impl SubagentRuntime {
     /// registry — the recursion guard is structural tool absence, not an
     /// error the model has to recover from. The parent loop's own registry
     /// is untouched: it always spawns at depth 1 against the full ceiling.
+    ///
+    /// `answer_as_text` (a schema-carrying delegation) keeps every tool in
+    /// the table but wraps each round-terminating one so its `run` REFUSES.
+    /// The table stays byte-identical — trimming it would fork the request's
+    /// `tools` section and cold-prefill the whole session prefix — while the
+    /// restriction lands at the execution layer, the same shape
+    /// `memory::ChildDeniedTool` established.
     #[must_use]
     pub fn child_registry_at_depth(&self, spec: &SubagentSpec, depth: u32) -> ToolRegistry {
+        self.child_registry_at_depth_for_answer(spec, depth, false)
+    }
+
+    /// [`Self::child_registry_at_depth`] with the delegation's answer shape.
+    /// The table is the SAME either way (byte-identical prefix); only a
+    /// schema-carrying spawn swaps in refusal wrappers for the
+    /// round-terminating tools.
+    #[must_use]
+    pub fn child_registry_at_depth_for_answer(
+        &self,
+        spec: &SubagentSpec,
+        depth: u32,
+        answer_as_text: bool,
+    ) -> ToolRegistry {
         // The child running at `depth` may spawn its own (depth + 1)
         // generation only if that generation stays within the ceiling (the
         // single admission rule, review fix 187-F12).
@@ -910,6 +980,15 @@ impl SubagentRuntime {
             let allowed = spec.allowed_tools.is_empty() || spec.allowed_tools.contains(&tool);
             let denied = spec.disallowed_tools.contains(&tool);
             if allowed && !denied {
+                // A schema-carrying delegation must answer in TEXT, so a
+                // round-terminating tool would end the child before it could
+                // — refuse it at the execution layer while keeping the
+                // definition, and therefore the table bytes, untouched.
+                let registered: Arc<dyn Tool> = if answer_as_text && registered.terminates_round() {
+                    Arc::new(TerminalDeliveryRefusal { inner: registered })
+                } else {
+                    registered
+                };
                 // Review fix TS-10 (contract 026): the copy carries the
                 // tool's PROVENANCE. An extension-sourced tool goes through
                 // the tier-arbitrated channel so its tier entry lands in the
@@ -942,7 +1021,7 @@ impl SubagentRuntime {
         name: &str,
         prompt: &str,
     ) -> Result<(Vec<Event>, String), SubagentError> {
-        self.run_at_depth(name, prompt, 1, None).await
+        self.run_at_depth(name, prompt, 1, None, false).await
     }
 
     /// [`Self::run`] at an explicit nesting depth (contract 187): the parent
@@ -951,6 +1030,11 @@ impl SubagentRuntime {
     /// reconstruct the whole spawn tree. `parent_call_id` (wire v20) rides
     /// the same origin record — the spawning `task` call's correlation id,
     /// the exact key presentation layers bind the child's rows to.
+    ///
+    /// `answer_as_text` marks a schema-carrying delegation: every
+    /// round-terminating tool is then refused at the EXECUTION layer for this
+    /// spawn (the table stays byte-identical). Such a tool ends the child on
+    /// success, which would rob it of the text answer the caller validates.
     ///
     /// # Errors
     ///
@@ -962,6 +1046,7 @@ impl SubagentRuntime {
         prompt: &str,
         depth: u32,
         parent_call_id: Option<&str>,
+        answer_as_text: bool,
     ) -> Result<(Vec<Event>, String), SubagentError> {
         let spec = self
             .spec(name)
@@ -1023,15 +1108,14 @@ impl SubagentRuntime {
         // no longer eats into the run budget, because the queue budget is a
         // separate limit now. The run faces only the boundary's opt-in
         // whole-run clock.
-        self.run_gated(
-            &spec,
+        let request = SpawnRequest {
+            spec: &spec,
             prompt,
             depth,
             parent_call_id,
-            acquired,
-            &self.boundary,
-        )
-        .await
+            answer_as_text,
+        };
+        self.run_gated(request, acquired, &self.boundary).await
     }
 
     /// The queue budget: the parent tool context's per-call timeout
@@ -1060,13 +1144,17 @@ impl SubagentRuntime {
     /// [`Self::finish_gated`].
     async fn run_gated(
         &self,
-        spec: &SubagentSpec,
-        prompt: &str,
-        depth: u32,
-        parent_call_id: Option<&str>,
+        request: SpawnRequest<'_>,
         _permit: tokio::sync::OwnedSemaphorePermit,
         boundary: &ChildBoundary,
     ) -> Result<(Vec<Event>, String), SubagentError> {
+        let SpawnRequest {
+            spec,
+            prompt,
+            depth,
+            parent_call_id,
+            answer_as_text,
+        } = request;
         let subagent_id = uuid::Uuid::now_v7().to_string();
         let now = self.clock.now();
         // The composed prefix (review fix 187-F11, spec-promise completion):
@@ -1080,7 +1168,7 @@ impl SubagentRuntime {
         // the child identity is already minted above, so without the
         // terminal stop record the rejected spawn would vanish from the
         // session tree (the queue-expiry arm's contract, now shared).
-        let composed_prefix = match self.compose_child_prefix(spec, depth) {
+        let composed_prefix = match self.compose_child_prefix_for(spec, depth, answer_as_text) {
             Ok(prefix) => prefix,
             Err(error) => {
                 let records =
@@ -1108,34 +1196,12 @@ impl SubagentRuntime {
         // records never reach the live channel, so this table is the only
         // in-process source that can render its row.
         let (stop_flag, _stop_guard) = self.arm_stop(&subagent_id, &spec.name, parent_call_id, now);
-        let mut events = vec![Event {
-            seq: 1,
-            ts: now,
-            turn_id: subagent_id.clone(),
-            kind: EventKind::SubagentStart {
-                agent_name: spec.name.clone(),
-                subagent_id: subagent_id.clone(),
-                // Review fix 187-F8: the additive observability fields —
-                // the same values the origin record carries, surfaced on
-                // the kind so JSONL/audit readers see them without
-                // positional inference.
-                depth,
-                fingerprint,
-            },
-            origin: origin.clone(),
-        }];
-        self.live_send(events[0].clone());
-        if let Some(guard) = guard_kind {
-            let guard_event = Event {
-                seq: next_seq(&events),
-                ts: self.clock.now(),
-                turn_id: subagent_id.clone(),
-                kind: guard,
-                origin: origin.clone(),
-            };
-            self.live_send(guard_event.clone());
-            events.push(guard_event);
-        }
+        let mut events = self.opening_records(
+            Opening::new(&subagent_id, &spec.name, depth, fingerprint),
+            guard_kind,
+            origin.as_ref(),
+            now,
+        );
         // Cancel propagation lives HERE (review fix 188-F1), inside the
         // admitted phase that owns the records vec: when the interrupt wins
         // the race, every record already pushed (start / guard / prior
@@ -1176,6 +1242,7 @@ impl SubagentRuntime {
                 prompt,
                 depth,
                 composed_prefix,
+                answer_as_text,
                 origin.as_ref(),
                 &mut events,
                 &mut child_mirror,
@@ -1230,9 +1297,77 @@ impl SubagentRuntime {
         // completion tail; the rows land via `close_run_log`, so the pointer is
         // attached after that write (see `attach_transcript_pointer`).
         let transcript = run_log_path(run_log.as_ref(), subagent_id.as_str());
+        self.record_transcript(parent_call_id, transcript.as_ref());
         let finished = self.finish_gated(subagent_id, origin, now, events, result);
         let finished = close_run_log(run_log.as_ref(), finished, lifecycle_start).await;
         attach_transcript_pointer(finished, transcript)
+    }
+
+    /// The records the admitted phase opens with: the `subagent_start` row and
+    /// the optional cache-guard row, both pushed to the live channel as they
+    /// are created (a watcher sees the spawn before the first turn streams).
+    fn opening_records(
+        &self,
+        opening: Opening<'_>,
+        guard_kind: Option<EventKind>,
+        origin: Option<&EventOrigin>,
+        now: chrono::DateTime<chrono::Utc>,
+    ) -> Vec<Event> {
+        let mut events = vec![Event {
+            seq: 1,
+            ts: now,
+            turn_id: opening.subagent_id.to_owned(),
+            kind: EventKind::SubagentStart {
+                agent_name: opening.agent_name.to_owned(),
+                subagent_id: opening.subagent_id.to_owned(),
+                // Review fix 187-F8: the additive observability fields —
+                // the same values the origin record carries, surfaced on
+                // the kind so JSONL/audit readers see them without
+                // positional inference.
+                depth: opening.depth,
+                fingerprint: opening.fingerprint,
+            },
+            origin: origin.cloned(),
+        }];
+        self.live_send(events[0].clone());
+        if let Some(guard) = guard_kind {
+            let guard_event = Event {
+                seq: next_seq(&events),
+                ts: self.clock.now(),
+                turn_id: opening.subagent_id.to_owned(),
+                kind: guard,
+                origin: origin.cloned(),
+            };
+            self.live_send(guard_event.clone());
+            events.push(guard_event);
+        }
+        events
+    }
+
+    /// Remembers where a spawn's transcript landed, keyed by the dispatching
+    /// `task` call id, so a caller that REJECTS the answer can still name the
+    /// work (see [`crate::toolkit::SubagentRunner::run_log_path`]).
+    fn record_transcript(
+        &self,
+        parent_call_id: Option<&str>,
+        transcript: Option<&std::path::PathBuf>,
+    ) {
+        if let (Some(path), Some(call)) = (transcript, parent_call_id)
+            && let Ok(mut slot) = self.transcripts.lock()
+        {
+            slot.insert(call.to_owned(), path.clone());
+        }
+    }
+
+    /// The run-log path of the spawn dispatched under `parent_call_id`.
+    pub(crate) fn run_log_path_of(
+        &self,
+        parent_call_id: Option<&str>,
+    ) -> Option<std::path::PathBuf> {
+        let call = parent_call_id?;
+        shadow_protocol::lock::lock(&self.transcripts)
+            .get(call)
+            .cloned()
     }
 
     /// The cache-guard record when `fingerprint` drifts from the session's
@@ -1462,12 +1597,17 @@ impl SubagentRuntime {
     /// child). The composer's marker/empty-listing error degrades to the
     /// identity layer the same way, so the promised prefix never silently
     /// vanishes.
-    fn compose_child_prefix(
+    /// The delegation's answer shape rides composition: a schema-carrying
+    /// spawn composes against the SAME table (the refusal wrappers keep
+    /// definitions byte-identical), so the fingerprint covers exactly what the
+    /// child will see.
+    fn compose_child_prefix_for(
         &self,
         spec: &SubagentSpec,
         depth: u32,
+        answer_as_text: bool,
     ) -> Result<String, SubagentError> {
-        let child_registry = self.child_registry_at_depth(spec, depth);
+        let child_registry = self.child_registry_at_depth_for_answer(spec, depth, answer_as_text);
         // REQ-SHADOW-042-AGENTS: the identity body renders through the
         // protocol single source at spawn. An agent carries no skill
         // directory (the SKILL_DIR form rides verbatim); cwd / session id /
@@ -1745,13 +1885,15 @@ impl SubagentRuntime {
         prompt: &str,
         depth: u32,
         composed_prefix: String,
+        answer_as_text: bool,
         origin: Option<&EventOrigin>,
         events: &mut Vec<Event>,
         child_mirror: &mut Option<Arc<std::sync::RwLock<Vec<Event>>>>,
         boundary: &ChildBoundary,
         run_log: Option<&Arc<std::sync::Mutex<ChildRunLog>>>,
     ) -> Result<String, SubagentError> {
-        let child_registry = Arc::new(self.child_registry_at_depth(spec, depth));
+        let child_registry =
+            Arc::new(self.child_registry_at_depth_for_answer(spec, depth, answer_as_text));
         let child_context = Arc::new(self.child_context_for(spec, depth));
         let mut child = self.build_child_loop_with(child_registry, child_context, boundary);
         // Publish the child's producer-side mirror BEFORE any turn runs: the
@@ -2301,6 +2443,49 @@ pub struct RunningDelegation {
     pub started_at: chrono::DateTime<chrono::Utc>,
 }
 
+/// A round-terminating tool seen by a schema-carrying delegation.
+///
+/// The definition is passed through UNCHANGED, so the child's wire tool table
+/// stays byte-identical to the parent's (trimming it would fork the request's
+/// `tools` section and cold-prefill the whole session prefix — the core
+/// contract's boundary). Only `run` refuses, and `terminates_round` reports
+/// `false` so a call can never end the loop: the delegation owes the caller a
+/// TEXT answer for the schema to validate, and a successful delivery would
+/// end the child before it could produce one.
+///
+/// The same execution-layer shape `memory::ChildDeniedTool` established.
+#[derive(Debug)]
+struct TerminalDeliveryRefusal {
+    inner: Arc<dyn Tool>,
+}
+
+impl Tool for TerminalDeliveryRefusal {
+    fn definition(&self) -> &crate::toolkit::ToolDefinition {
+        self.inner.definition()
+    }
+
+    fn terminates_round(&self) -> bool {
+        false
+    }
+
+    fn run<'a>(
+        &'a self,
+        _ctx: &'a crate::toolkit::ToolContext,
+        _args: serde_json::Value,
+    ) -> futures::future::BoxFuture<'a, Result<crate::toolkit::ToolOutput, crate::toolkit::ToolError>>
+    {
+        Box::pin(async move {
+            Ok(crate::toolkit::ToolOutput::error(format!(
+                "`{}` is not available in this delegation: it was dispatched with a `schema`, \
+                 so the answer must be the final TEXT message (the caller validates that text). \
+                 A delivery tool would end the run before any text existed. Answer in prose/JSON \
+                 as your final message instead.",
+                self.inner.definition().name
+            )))
+        })
+    }
+}
+
 /// Removes one delegation's stop entry when the drive loop leaves, whatever
 /// path it takes (2026-10-20). A drop guard rather than a trailing call: the
 /// drive function has several early returns (admission failure, composition
@@ -2667,7 +2852,7 @@ impl SubagentRunner for TaskRunner {
         };
         pending.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         handle.spawn(async move {
-            let (name, payload) = split_task_payload(&runtime, &prompt);
+            let parsed = split_task_payload(&runtime, &prompt);
             // The REAL child id, read back from the runtime's own records
             // (2026-10-19 review fix): the runtime mints the child identity
             // inside `run_at_depth`, so no caller can know it before the
@@ -2676,19 +2861,27 @@ impl SubagentRunner for TaskRunner {
             // the child run log use, or the correlation key printed in the
             // delivered body points at nothing.
             let mut child_id = None;
+            // The detached face rejects `schema` at the tool boundary, so a
+            // background spawn always answers however it likes: `false`.
             let outcome = match runtime
-                .run_at_depth(&name, &payload, depth, parent_call_id.as_deref())
+                .run_at_depth(
+                    &parsed.agent,
+                    &parsed.prompt,
+                    depth,
+                    parent_call_id.as_deref(),
+                    false,
+                )
                 .await
             {
                 Ok((produced, result)) => {
-                    child_id = spawn_record_id(&produced, &name);
+                    child_id = spawn_record_id(&produced, &parsed.agent);
                     if let Ok(mut sink) = events.lock() {
                         sink.extend(produced);
                     }
                     Ok(result)
                 }
                 Err(SubagentError::FailedWithRecords { records, error }) => {
-                    child_id = spawn_record_id(&records, &name);
+                    child_id = spawn_record_id(&records, &parsed.agent);
                     if let Ok(mut sink) = events.lock() {
                         sink.extend(records);
                     }
@@ -2702,7 +2895,7 @@ impl SubagentRunner for TaskRunner {
                     // unknown agent name) has no real id to report; the
                     // dispatch id is then the honest correlation key.
                     subagent_id: child_id.unwrap_or(dispatch_id),
-                    agent_name: name,
+                    agent_name: parsed.agent,
                     parent_call_id,
                     outcome,
                 });
@@ -2777,10 +2970,15 @@ impl SubagentRunner for TaskRunner {
         self.completion_notify.clone()
     }
 
+    fn run_log_path(&self, parent_call_id: Option<&str>) -> Option<std::path::PathBuf> {
+        self.runtime.run_log_path_of(parent_call_id)
+    }
+
     fn run(
         &self,
         parent_call_id: Option<&str>,
         prompt: &str,
+        answer_as_text: bool,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<String, ToolError>> + Send>>
     {
         let runtime = Arc::clone(&self.runtime);
@@ -2797,9 +2995,15 @@ impl SubagentRunner for TaskRunner {
             // as a JSON scalar/array (`"hello"`, `42`, `["a"]`) must pass
             // through verbatim, not be stripped of its quotes/brackets
             // (contract 101).
-            let (name, payload) = split_task_payload(&runtime, &prompt);
+            let parsed = split_task_payload(&runtime, &prompt);
             let (produced, result) = match runtime
-                .run_at_depth(&name, &payload, depth, parent_call_id.as_deref())
+                .run_at_depth(
+                    &parsed.agent,
+                    &parsed.prompt,
+                    depth,
+                    parent_call_id.as_deref(),
+                    answer_as_text,
+                )
                 .await
             {
                 Ok((produced, result)) => (produced, result),
@@ -2838,7 +3042,7 @@ impl SubagentRunner for TaskRunner {
 /// place the JSON-envelope rule lives, shared by the blocking `run` and the
 /// detached `spawn_background` so the two faces cannot disagree about which
 /// agent a payload names.
-fn split_task_payload(runtime: &SubagentRuntime, prompt: &str) -> (String, String) {
+fn split_task_payload(runtime: &SubagentRuntime, prompt: &str) -> TaskPayload {
     let default_spec = runtime
         .specs()
         .first()
@@ -2856,11 +3060,28 @@ fn split_task_payload(runtime: &SubagentRuntime, prompt: &str) -> (String, Strin
                 .get("prompt")
                 .and_then(serde_json::Value::as_str)
                 .unwrap_or(prompt);
-            (agent.to_owned(), task.to_owned())
+            TaskPayload {
+                agent: agent.to_owned(),
+                prompt: task.to_owned(),
+            }
         }
         // Bare payload (not a JSON object): pass through unchanged.
-        _ => (default_spec, prompt.to_owned()),
+        _ => TaskPayload {
+            agent: default_spec,
+            prompt: prompt.to_owned(),
+        },
     }
+}
+
+/// A parsed `task` payload: the agent to dispatch and the prompt it receives.
+///
+/// The delegation's answer SHAPE is not part of the payload — it travels as a
+/// [`SubagentRunner::run`] parameter, so a runner that cannot honor it cannot
+/// silently drop it from the bytes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct TaskPayload {
+    agent: String,
+    prompt: String,
 }
 
 /// The child identity a spawn's records carry (2026-10-19 review fix).

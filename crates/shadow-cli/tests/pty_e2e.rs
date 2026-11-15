@@ -1497,6 +1497,11 @@ mod live_stream_gateway {
 
     /// The plain-text continuation frame for non-first requests.
     const TEXT_DONE: &str = r#"{"choices":[{"delta":{"content":"done-text"}}]}"#;
+    /// An upstream refusal delivered over an HTTP 200. The adapter surfaces it
+    /// as a non-retryable upstream error, so the turn fails immediately (see
+    /// `fail_chat`'s doc for why this replaced the missing-usage shape).
+    const IN_BAND_REFUSAL: &str =
+        r#"{"error":{"message":"refused by the fixture","type":"invalid_request_error"}}"#;
     /// The terminal usage frame (the deepseek adapter requires usage).
     const USAGE_FRAME: &str = r#"{"choices":[],"usage":{"prompt_cache_hit_tokens":1,"prompt_cache_miss_tokens":2,"completion_tokens":3}}"#;
     /// The finish frame.
@@ -1752,9 +1757,16 @@ mod live_stream_gateway {
     }
 
     /// The contract-224 failure stream: one content delta immediately, then
-    /// (released) the stream ENDS WITHOUT USAGE — the exact shape the 223
-    /// fixture review F-13 documented, where the deepseek adapter fails the
-    /// turn ("stream ended without usage"): the queued-line failure face.
+    /// (released) an IN-BAND upstream error frame, which fails the turn.
+    ///
+    /// The fixture used to end the stream without a usage frame. That shape
+    /// became RETRYABLE on 2026-11-15 (a dropped usage frame is a transport
+    /// defect, and losing a 38-round delegation to it was the field report
+    /// that motivated the change), so it now spends the retry ladder instead
+    /// of failing the turn — which is not what this test is about. The
+    /// in-band 4xx error is the right source here: it is the upstream
+    /// REFUSING the request, so a replay repeats the refusal and the turn
+    /// fails on the first request, which is the face under test.
     #[axum::debug_handler]
     async fn fail_chat(
         State(state): State<FailState>,
@@ -1778,7 +1790,10 @@ mod live_stream_gateway {
                     0 => Some((Ok(Event::default().data(TEXT_DONE)), (flag, 1usize))),
                     1 => {
                         park_until(&flag).await;
-                        None
+                        // An in-band error object on an HTTP 200: the
+                        // upstream refusing the request. Never retryable, so
+                        // the turn fails on this attempt.
+                        Some((Ok(Event::default().data(IN_BAND_REFUSAL)), (flag, 2usize)))
                     }
                     _ => None,
                 }

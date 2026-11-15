@@ -398,11 +398,27 @@ fn parse_data(
 /// fail to parse mean the stream was truncated mid-JSON; that surfaces as a
 /// bad-frame error instead of a null-arguments invocation (same policy as
 /// the OpenAI adapter).
+///
+/// A block whose frames NEVER carried a `name` is a
+/// [`ProviderError::BadFrame`] for the same reason the OpenAI adapter rejects
+/// one: a nameless call cannot be dispatched, so emitting it moves the wire
+/// defect onto the model's plate (see `chat_completions_sse::flush_tool_fragments`).
 fn tool_call_chunk(
     acc: ToolUseAccumulator,
     index: usize,
     signal: &crate::tool_args::FlushedSignal,
 ) -> Result<ProviderChunk, ProviderError> {
+    if acc.name.is_empty() {
+        return Err(ProviderError::BadFrame(format!(
+            "tool_use block (index {index}, id {}) carried no name; \
+             the stream cannot produce a dispatchable call",
+            if acc.id.is_empty() {
+                "<none>"
+            } else {
+                acc.id.as_str()
+            }
+        )));
+    }
     let args: Value = if acc.arguments.is_empty() {
         Value::Null
     } else {

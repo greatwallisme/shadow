@@ -269,14 +269,16 @@ P0 红线：OpenAI 只走 `/chat/completions`，禁 Responses API（PRD §1.3）
     过滤: test_non_stream_response_rejected
     过滤: test_sse_error_terminates_stream
     过滤: test_adapters_share_sse_parser
+    过滤: test_tool_call_without_function_name_rejected
     层级: 单元
-  假设 OpenAI 坏帧报 BadFrame：流中出现非 JSON 数据帧；非流响应被拒绝：200 响应体无任何 `data:` 载荷
-  当 OpenAI 坏帧报 BadFrame：parse 该帧；非流响应被拒绝：parse 该流；解析错误后流不再产出：解析器已产生一个错误；DeepSeek/OpenAI 共用同一解析实现：检查实现
+  假设 OpenAI 坏帧报 BadFrame：流中出现非 JSON 数据帧；非流响应被拒绝：200 响应体无任何 `data:` 载荷；工具调用缺函数名被拒绝：一整条流的全部 tool_call 增量帧只带 `index` / `id` / `arguments`，从不带 `function.name`
+  当 OpenAI 坏帧报 BadFrame：parse 该帧；非流响应被拒绝：parse 该流；解析错误后流不再产出：解析器已产生一个错误；DeepSeek/OpenAI 共用同一解析实现：检查实现；工具调用缺函数名被拒绝：流结束冲刷累积的工具调用
   那么 以下各条同时成立：
     - OpenAI 坏帧报 BadFrame：返回 `BadFrame` 错误而非静默空结果
     - 非流响应被拒绝：返回明确错误（`BadFrame` 非流响应），不产生空成功
     - 解析错误后流不再产出：后续 poll 返回结束而非继续产出块
     - DeepSeek/OpenAI 共用同一解析实现：DeepSeek 与 OpenAI 解析路径来自同一函数（参数化 usage 映射），无重复副本 （[045 修订 2026-09-25 复审 F-14] 家族成员由内容派生：凡生产段含引号端点字面量 `"{}/chat/completions"` 的 `impl Provider for` 文件自动纳入并须有同级 sse.rs—— 第四适配器零登记受约束；引号字面量判定不含自由子串，文档注释提及不误扫非成员）
+    - 工具调用缺函数名被拒绝：返回 `BadFrame` 而非产出一条 `tool_name` 为空的调用（2026-11-15 实测：opencode 网关的某上游后端在 126 次调用上从不发送 `function.name`，空名调用被工具层判 `unknown tool` 后原样写回下一轮请求，形成自我强化，直到会话结束；空名在协议上无法执行，必须作为坏帧上浮）
 
 ### Rule: circuit-breaker-resets — 熔断器 cooldown 重置
 
@@ -380,10 +382,13 @@ P0 红线：OpenAI 只走 `/chat/completions`，禁 Responses API（PRD §1.3）
   标签: critical
   测试:
     过滤: test_missing_usage_error_surfaced
+    过滤: test_missing_usage_is_a_transient_stream_error
     层级: 集成
-  假设 provider 能力声明需要 usage 且流结束未收到 usage 帧
-  当 流解析结束
-  那么 返回 `ProviderError::MissingUsage`（非静默零诊断）
+  假设 能力声明需 usage 而流缺 usage → 报错：provider 能力声明需要 usage 且流结束未收到 usage 帧；缺 usage 属瞬态流错误：一次派发以 `ProviderError::MissingUsage` 终止
+  当 能力声明需 usage 而流缺 usage → 报错：流解析结束；缺 usage 属瞬态流错误：`is_transient_stream_error` 判定该错误
+  那么 以下各条同时成立：
+    - 能力声明需 usage 而流缺 usage → 报错：返回 `ProviderError::MissingUsage`（非静默零诊断）
+    - 缺 usage 属瞬态流错误：判定为瞬态，流级重试梯可重发同一请求（2026-11-15 实测：opencode 网关在 38 轮 / 60 次工具调用后以该错误终止一个 2270 秒的 finder 委派，重发本可成功；不判瞬态则整段工作丢失）。该归类**不**进入熔断计数——缺 usage 是网关的个别响应形状缺陷，不是上游不健康，计入熔断会让一次长委派打开整会话的熔断
 
 ### Rule: content-with-tool-calls — 同帧文本不丢
 

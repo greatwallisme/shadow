@@ -429,11 +429,40 @@ pub trait SubagentRunner: Send + Sync + std::fmt::Debug {
     /// parent card instead of FIFO-guessing among pending cards. `None`
     /// when the embedder dispatched the tool outside the orchestrator's
     /// per-call stamping.
+    ///
+    /// `answer_as_text` marks a delegation dispatched with a `schema`: the
+    /// child owes the caller a TEXT answer, so every round-terminating tool
+    /// must be refused at the execution layer (it would end the child before
+    /// any text existed). A runner that cannot honor it — every double and
+    /// embedder — ignores it, which is safe because those runners do not
+    /// arm round-terminating tools at all.
     fn run(
         &self,
         parent_call_id: Option<&str>,
         prompt: &str,
+        answer_as_text: bool,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<String, ToolError>> + Send>>;
+
+    /// The child's run-log path for the delegation dispatched under
+    /// `parent_call_id`, when this runner kept one.
+    ///
+    /// The pointer exists so a caller that REJECTS a completed delegation
+    /// (a `schema` mismatch on an otherwise successful run) can still name
+    /// where the child's full product landed. A delegation that genuinely
+    /// failed already carries the path inside its error message; this face
+    /// covers the opposite asymmetry — the run SUCCEEDED, only the caller's
+    /// acceptance check refused it, and without the pointer the caller
+    /// concludes the work does not exist and pays for a re-dispatch. That is
+    /// exactly what happened on 2026-11-15: two finders each ran 1.3 / 2.3 h,
+    /// delivered 15 / 12 findings, and both were judged absent because their
+    /// body began `15 findings reported:` instead of a JSON object.
+    ///
+    /// Default `None`: a runner that keeps no per-spawn log (every double and
+    /// embedder) simply has nothing to name, and the caller falls back to the
+    /// bare validation error.
+    fn run_log_path(&self, _parent_call_id: Option<&str>) -> Option<std::path::PathBuf> {
+        None
+    }
 
     /// Takes the live-forward receiver for one tool segment (contract 187
     /// live forwarding, review fix 187-F7 / 188-F6): events produced by

@@ -382,6 +382,14 @@ pub(super) const STREAM_RETRY_BUDGET: u32 = 3;
 /// complete payload. Its sibling [`ProviderError::BadFrame`] does NOT — a
 /// completed-but-malformed tool call is the model's own output, so a replay
 /// reproduces it (see `shadow_provider::tool_args` for the split).
+///
+/// [`ProviderError::MissingUsage`] belongs here for the same reason as the
+/// truncation cut: the stream STOPPED SHORT of a frame the adapter was told to
+/// require. The model's reply is not implicated, so a replay can complete the
+/// stream. The 2026-11-15 field report is the shape this arm exists to
+/// prevent: a delegated finder ran 2270 s / 38 rounds / 60 tool calls and was
+/// killed at its verification step by a missing usage frame, discarding the
+/// entire run although a replay was free to try.
 fn is_transient_stream_error(error: &ProviderError) -> bool {
     match error {
         ProviderError::Upstream { status: 0, message } => {
@@ -390,7 +398,9 @@ fn is_transient_stream_error(error: &ProviderError) -> bool {
         ProviderError::Upstream { status, .. } => (500..=599).contains(status),
         // A cut tool-argument payload rides the same transport family: the
         // wire stopped, not the model.
-        ProviderError::Network(_) | ProviderError::TruncatedToolArguments { .. } => true,
+        ProviderError::Network(_)
+        | ProviderError::TruncatedToolArguments { .. }
+        | ProviderError::MissingUsage => true,
         _ => false,
     }
 }

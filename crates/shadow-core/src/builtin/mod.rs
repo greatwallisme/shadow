@@ -3714,6 +3714,22 @@ impl Tool for TaskTool {
                 serde_json::json!({ "agent": agent, "prompt": prompt_with_contract }).to_string()
             });
             let payload = payload.as_deref().unwrap_or(&prompt_with_contract);
+            // Structured deliverable and round-terminating delivery are
+            // mutually exclusive by CONSTRUCTION, so the answer shape is a
+            // DISPATCH parameter (not a prompt hint): a schema-carrying
+            // delegation makes the runtime withhold every round-terminating
+            // tool at the EXECUTION layer. The tools table itself stays
+            // byte-identical — trimming it would fork the cache prefix (the
+            // core contract's boundary).
+            //
+            // Why they cannot coexist: a round-terminating tool ends the
+            // child the moment it succeeds, which physically robs the child
+            // of the chance to produce the text answer the schema validates.
+            // The 2026-11-15 field report paid 1.3 h + 2.3 h for that
+            // mismatch: both finders delivered a complete report through
+            // `report_findings`, whose body starts `15 findings reported:`,
+            // and the parent's JSON parse died at `line 1 column 4`.
+            let answer_as_text = schema.is_some();
             // Detached dispatch (2026-10-19): the caller may ask for a
             // delegation that outlives this tool call. The parent turn keeps
             // working (or ends) and the child's result arrives through the
@@ -3760,10 +3776,13 @@ impl Tool for TaskTool {
                     // A runner without detached support falls back to the
                     // blocking path: the caller asked for a delegation, not
                     // for a particular concurrency shape.
-                    None => runner.run(ctx.call_id(), payload).await.map(ToolOutput::ok),
+                    None => runner
+                        .run(ctx.call_id(), payload, answer_as_text)
+                        .await
+                        .map(ToolOutput::ok),
                 };
             }
-            let spawn = runner.run(ctx.call_id(), payload);
+            let spawn = runner.run(ctx.call_id(), payload, answer_as_text);
             // Interrupt face (review fix 188-F1): cancellation is the
             // RUNTIME's decision — the runtime's admitted-phase select races
             // the same flag and lands the full lifecycle record set even
@@ -3775,7 +3794,19 @@ impl Tool for TaskTool {
                 return result.map(ToolOutput::ok);
             };
             let text = result?;
-            validate_structured_output(schema, &text)
+            // A rejected answer is NOT a failed delegation: the child ran to
+            // completion and its full product is on disk. Name the transcript
+            // so the caller can read it instead of concluding the work does
+            // not exist and paying for a re-dispatch (2026-11-15: two finders
+            // burned 1.3 h + 2.3 h that way).
+            let transcript = runner.run_log_path(ctx.call_id());
+            validate_structured_output(schema, &text).map_err(|error| match transcript {
+                Some(path) if path.exists() => ToolError::Execution {
+                    tool: crate::subagent::TASK_TOOL_NAME.to_owned(),
+                    message: format!("{error}\nfull transcript: {}", path.display()),
+                },
+                _ => error,
+            })
         })
     }
 }
@@ -12051,6 +12082,7 @@ mod tests {
             &self,
             _parent_call_id: Option<&str>,
             prompt: &str,
+            _answer_as_text: bool,
         ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<String, ToolError>> + Send>>
         {
             self.payloads
@@ -12126,6 +12158,7 @@ mod tests {
             &self,
             _parent_call_id: Option<&str>,
             _prompt: &str,
+            _answer_as_text: bool,
         ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<String, ToolError>> + Send>>
         {
             let answer = self.0;
@@ -12335,6 +12368,7 @@ mod tests {
             &self,
             _parent_call_id: Option<&str>,
             prompt: &str,
+            _answer_as_text: bool,
         ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<String, ToolError>> + Send>>
         {
             self.prompts
@@ -12523,6 +12557,7 @@ mod tests {
             &self,
             _parent_call_id: Option<&str>,
             _prompt: &str,
+            _answer_as_text: bool,
         ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<String, ToolError>> + Send>>
         {
             Box::pin(async move { Ok(String::new()) })

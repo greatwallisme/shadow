@@ -146,6 +146,23 @@ remote control、SDK 全是它的**投影**——所以这个 crate 里不能有
     - 注册顺序跨轮稳定：字节逐一相同（内建 → 扩展 → MCP）
     - 读改验证闭环：每步 `tool_result` 正确回填且闭环完成
 
+### Rule: task-schema-denies-terminal-delivery — 带 schema 的派发在执行层拒绝交付工具
+
+场景: 带 schema 派发的子代理执行层拒绝 round-terminating 工具 等 2 项见证
+  标签: critical
+  测试:
+    过滤: test_schema_dispatch_denies_terminal_delivery_tool
+    过滤: test_plain_dispatch_keeps_terminal_delivery_tool
+  层级: 集成
+  假设 带 schema 派发：一次携带 `schema` 的 `task` 调用，其子代理注册表原本含 `report_findings`（round-terminating，调用即结束子代理）；不带 schema 派发：同一次运行里的普通 `task` 调用
+  当 带 schema 派发：该子代理调用 round-terminating 工具；不带 schema 派发：该子代理调用同一工具
+  那么 以下各条同时成立：
+    - 带 schema 派发的子代理执行层拒绝 round-terminating 工具：调用返回**失败**结果、不产出交付正文、不终止回合，且失败文本指明该次派发要求文本作答；子代理随后以文本作答，父侧按 schema 校验该文本
+    - 不带 schema 派发保持原样：调用照常返回交付正文并终止（既有 finder 交付路径零变化）
+
+  说明（为什么在执行层拒绝，不是从工具表剔除）：`shadow-core` 的边界禁止"让子代理的工具表与父表不同"——裁剪会在请求 `tools` 段打断缓存前缀，fork 会冷预填全会话；受限面必须落在执行层。既有范式即 `memory/mod.rs` 的 `ChildDeniedTool`：definition 原样保留、`run` 拒绝。
+  说明（为什么必须拒绝）：round-terminating 工具一旦被**成功**调用就结束子代理，它在物理上剥夺了子代理再产出文本答案的机会；而 schema 校验读的恰好是文本答案。两者同处一个子代理身上，失败是结构性的、必然的，不是模型偶尔写错格式。2026-11-15 实测：两个 finder 各跑 1.3 / 2.3 小时，交付正文以 `15 findings reported:` 开头，父侧按 schema 解析在 `line 1 column 4` 报 `trailing characters`，完整的 15 / 12 条产物被判失败。交付工具的输出前缀是 TUI 契约（`report_findings` 的 `test_count_line_faces` 钉死），不能为了迎合 schema 去改它。
+
 ### Rule: task-description-param — task 工具 description 必填参数面（REQ-SHADOW-038-CORE）
 
 场景: schema 声明 description 必填 等 4 项见证
@@ -2806,10 +2823,11 @@ remote control、SDK 全是它的**投影**——所以这个 crate 里不能有
   测试:
     过滤: test_failed_subagent_names_its_run_log_path
     过滤: test_successful_subagent_reports_no_path
+    过滤: test_schema_rejection_names_the_run_log_path
   层级: 集成
-  假设 一次委派在子代理内部失败（provider 错误、被终止、超时），该子代理有归属的 `parent_call_id` 因而写了自己的运行日志；以及一次正常成功的委派
+  假设 一次委派在子代理内部失败（provider 错误、被终止、超时），该子代理有归属的 `parent_call_id` 因而写了自己的运行日志；以及一次正常成功的委派；以及一次带 schema 的委派，子代理**成功跑完**但最终答复不合 schema 形状而在父侧被拒
   当 父 agent 收到 `task` 工具的返回值
-  那么 失败结果文本里出现该子代理运行日志的路径（形如 `sessions/<父会话>/subagents/<子代理>.jsonl`），且该路径在报告时**确实存在**；成功结果不携带该路径（不制造无意义的噪声）
+  那么 失败结果文本里出现该子代理运行日志的路径（形如 `sessions/<父会话>/subagents/<子代理>.jsonl`），且该路径在报告时**确实存在**；成功结果不携带该路径（不制造无意义的噪声）；带 schema 的答复被拒时**同样**携带该路径——"子代理失败"与"子代理跑完了但产物不可达"必须被区分开，后者要给出可读的去处（2026-11-15 实测：两个 finder 各跑 1.3 / 2.3 小时并产出完整的 15 / 12 条结果，只因答复前缀不合 JSON 形状被拒；父代理看不到日志路径，判定产物不存在并重派了两次）
 
 场景: 没有归属的 spawn 不伪造路径
   标签: critical

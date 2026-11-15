@@ -1103,7 +1103,9 @@ async fn test_agent_body_renders_identity_variables() {
     let runtime = echo_runtime(vec![spec_with_identity("x")]);
     let spec =
         spec_with_identity("p=${SHADOW_PROJECT_DIR} s=${SHADOW_SESSION_ID} e=${SHADOW_EFFORT}");
-    let prefix = runtime.compose_child_prefix(&spec, 1).expect("composes");
+    let prefix = runtime
+        .compose_child_prefix_for(&spec, 1, false)
+        .expect("composes");
     assert!(
         prefix.contains(runtime.context.cwd().get().to_string_lossy().as_ref()),
         "{prefix}"
@@ -1118,7 +1120,9 @@ async fn test_agent_body_renders_identity_variables() {
 async fn test_agent_body_skill_dir_placeholder_kept_verbatim() {
     let runtime = echo_runtime(vec![spec_with_identity("x")]);
     let spec = spec_with_identity("d=${SHADOW_SKILL_DIR}");
-    let prefix = runtime.compose_child_prefix(&spec, 1).expect("composes");
+    let prefix = runtime
+        .compose_child_prefix_for(&spec, 1, false)
+        .expect("composes");
     assert!(prefix.contains("${SHADOW_SKILL_DIR}"), "{prefix}");
 }
 
@@ -1126,7 +1130,9 @@ async fn test_agent_body_skill_dir_placeholder_kept_verbatim() {
 async fn test_agent_body_undefined_form_kept_verbatim() {
     let runtime = echo_runtime(vec![spec_with_identity("x")]);
     let spec = spec_with_identity("keep ${OTHER_VAR}");
-    let prefix = runtime.compose_child_prefix(&spec, 1).expect("composes");
+    let prefix = runtime
+        .compose_child_prefix_for(&spec, 1, false)
+        .expect("composes");
     assert!(prefix.contains("${OTHER_VAR}"), "{prefix}");
 }
 
@@ -1145,7 +1151,9 @@ async fn test_child_prefix_inherits_session_custom_baseline() {
         SubagentRuntime::new(provider, stub_child_registry(), context).with_specs(Vec::new()),
     );
     let spec = SubagentSpec::new("probe");
-    let prefix = runtime.compose_child_prefix(&spec, 1).expect("composes");
+    let prefix = runtime
+        .compose_child_prefix_for(&spec, 1, false)
+        .expect("composes");
     assert!(
         prefix.starts_with("# Operator baseline"),
         "the child composes over the operator's text, not the bundled asset: {prefix}"
@@ -1162,7 +1170,7 @@ async fn test_child_prefix_falls_back_to_bundled_baseline() {
     // Minimal profile rely on.
     let runtime = echo_runtime(vec![SubagentSpec::new("probe")]);
     let prefix = runtime
-        .compose_child_prefix(&SubagentSpec::new("probe"), 1)
+        .compose_child_prefix_for(&SubagentSpec::new("probe"), 1, false)
         .expect("composes");
     assert!(
         prefix.starts_with("# Shadow"),
@@ -1799,7 +1807,7 @@ async fn test_task_runner_caps_and_events() {
     let runtime = runtime_with(vec![SubagentSpec::new("general-purpose")]);
     let runner = TaskRunner::new(runtime);
     let result = runner
-        .run(None, "hello world")
+        .run(None, "hello world", false)
         .await
         .expect("runner succeeds");
     // The runner returns the child's final assistant text, not the prompt.
@@ -2072,7 +2080,7 @@ async fn test_spawn_stamps_parent_call_id_on_every_origin() {
     let runtime = runtime_with(vec![SubagentSpec::new("general-purpose")]);
     let runner = TaskRunner::new(runtime);
     runner
-        .run(Some("call-42"), "hello world")
+        .run(Some("call-42"), "hello world", false)
         .await
         .expect("runner succeeds");
     let events = runner.take_events();
@@ -2181,7 +2189,10 @@ fn test_child_registry_filters_tools() {
 async fn test_task_runner_error_maps_to_tool_error() {
     let runtime = runtime_with(Vec::new());
     let runner = TaskRunner::new(runtime);
-    let error: ToolError = runner.run(None, "anything").await.expect_err("no specs");
+    let error: ToolError = runner
+        .run(None, "anything", false)
+        .await
+        .expect_err("no specs");
     assert!(error.to_string().contains("task"));
 }
 
@@ -2253,7 +2264,10 @@ async fn test_task_runner_bare_prompt_passthrough() {
     let runtime = echo_runtime(vec![SubagentSpec::new("general-purpose")]);
     let runner = TaskRunner::new(runtime);
     for bare in ["\"hello world\"", "42", "[\"a\"]", "true", "\"\""] {
-        let echoed = runner.run(None, bare).await.expect("bare prompt runs");
+        let echoed = runner
+            .run(None, bare, false)
+            .await
+            .expect("bare prompt runs");
         assert_eq!(
             echoed, bare,
             "bare JSON-scalar/array prompt must pass through verbatim"
@@ -2272,7 +2286,11 @@ async fn test_task_runner_structured_obj_resolves() {
     ]);
     let runner = TaskRunner::new(runtime);
     let echoed = runner
-        .run(None, "{\"agent\":\"worker\",\"prompt\":\"do the thing\"}")
+        .run(
+            None,
+            "{\"agent\":\"worker\",\"prompt\":\"do the thing\"}",
+            false,
+        )
         .await
         .expect("structured request runs");
     assert_eq!(
@@ -2281,7 +2299,7 @@ async fn test_task_runner_structured_obj_resolves() {
     );
     // Missing `prompt` falls back to the whole raw string.
     let echoed = runner
-        .run(None, "{\"agent\":\"worker\"}")
+        .run(None, "{\"agent\":\"worker\"}", false)
         .await
         .expect("object without prompt runs");
     assert_eq!(
@@ -4230,6 +4248,7 @@ impl crate::toolkit::SubagentRunner for ParkedRunner {
         &self,
         _parent_call_id: Option<&str>,
         _prompt: &str,
+        _answer_as_text: bool,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<String, ToolError>> + Send>>
     {
         let release = Arc::clone(&self.release);
@@ -4584,7 +4603,7 @@ async fn test_depth_two_allows_grandchild() {
     // Driving the grandchild runner resolves a real spawn whose records
     // attribute to depth 2 under the same agent table.
     let result = grandchild_runner
-        .run(None, "grandchild work")
+        .run(None, "grandchild work", false)
         .await
         .expect("the grandchild spawns for real");
     assert_eq!(result, "first reply");
@@ -4674,7 +4693,7 @@ async fn test_relay_preserves_grandchild_origin() {
         .take_live_receiver()
         .expect("the root runner serves the live channel");
     let outcome = runner
-        .run(None, "delegate one level down")
+        .run(None, "delegate one level down", false)
         .await
         .expect("the nested delegation succeeds");
     assert!(
@@ -4789,7 +4808,7 @@ async fn test_relay_quiet_window_does_not_resend_tail_record() {
         .take_live_receiver()
         .expect("the root runner serves the live channel");
     runner
-        .run(None, "stream with a quiet window")
+        .run(None, "stream with a quiet window", false)
         .await
         .expect("the spawn completes");
     let mut live_records = Vec::new();
@@ -4945,7 +4964,7 @@ async fn test_fingerprint_material_is_child_composed_prefix() {
         ]);
     let spec = runtime.spec("auditor").expect("spec registered").clone();
     let material = runtime
-        .compose_child_prefix(&spec, 1)
+        .compose_child_prefix_for(&spec, 1, false)
         .expect("non-empty registry composes");
     assert!(
         material.contains("You are the release auditor."),
@@ -4982,7 +5001,7 @@ async fn test_fingerprint_material_is_child_composed_prefix() {
     // the same bytes the child loop latched (set_system_prompt) for its
     // first round.
     let recomposed = runtime
-        .compose_child_prefix(&spec, 1)
+        .compose_child_prefix_for(&spec, 1, false)
         .expect("non-empty registry composes");
     assert_eq!(
         material, recomposed,
@@ -5101,7 +5120,7 @@ async fn test_child_empty_registry_diagnostic_not_silent() {
     let capture = std::sync::Arc::new(WarnCapture(std::sync::Mutex::new(Vec::new())));
     let spec_ref = runtime.spec("thinker").expect("registered").clone();
     let prefix = tracing::subscriber::with_default(std::sync::Arc::clone(&capture), || {
-        runtime.compose_child_prefix(&spec_ref, 1)
+        runtime.compose_child_prefix_for(&spec_ref, 1, false)
     });
     let prefix = prefix.expect("identity-only prefix composes");
     assert_eq!(prefix, "You reason without tools.");
@@ -5128,7 +5147,7 @@ async fn test_child_prefix_date_follows_parent_snapshot() {
     .with_session_date(chrono::NaiveDate::from_ymd_opt(2026, 9, 26).expect("valid date"));
     let spec = runtime.spec("dater").expect("registered").clone();
     let prefix = runtime
-        .compose_child_prefix(&spec, 1)
+        .compose_child_prefix_for(&spec, 1, false)
         .expect("non-empty registry composes");
     assert!(
         prefix.contains("Today's date: 2026-09-26\n"),
@@ -5157,7 +5176,7 @@ async fn test_child_prefix_shares_parent_date_slot() {
     runtime.install_session_date_slot(slot);
     let spec = runtime.spec("slotdated").expect("registered").clone();
     let prefix = runtime
-        .compose_child_prefix(&spec, 1)
+        .compose_child_prefix_for(&spec, 1, false)
         .expect("non-empty registry composes");
     assert!(
         prefix.contains("Today's date: 2026-01-01\n"),
@@ -5193,7 +5212,7 @@ async fn test_child_prefix_lists_dispatchable_agents() {
     .with_max_depth(2);
     let spec = spawner.spec("router").expect("registered").clone();
     let prefix = spawner
-        .compose_child_prefix(&spec, 1)
+        .compose_child_prefix_for(&spec, 1, false)
         .expect("non-empty registry composes");
     assert!(
         prefix.contains("<available_agents>"),
@@ -5206,7 +5225,7 @@ async fn test_child_prefix_lists_dispatchable_agents() {
     // Depth 2 under max_depth=2 may not spawn depth 3 — the registry drops
     // `task` and the listing goes with it.
     let deep_prefix = spawner
-        .compose_child_prefix(&spec, 2)
+        .compose_child_prefix_for(&spec, 2, false)
         .expect("non-empty registry composes");
     assert!(
         !deep_prefix.contains("available_agents"),
@@ -5228,7 +5247,7 @@ async fn test_child_prefix_lists_dispatchable_agents() {
     .with_max_depth(2);
     let spec = gated.spec("router").expect("registered").clone();
     let restricted_prefix = gated
-        .compose_child_prefix(&spec, 1)
+        .compose_child_prefix_for(&spec, 1, false)
         .expect("non-empty registry composes");
     assert!(
         !restricted_prefix.contains("available_agents"),
@@ -5244,7 +5263,7 @@ async fn test_child_prefix_lists_dispatchable_agents() {
     .with_specs(vec![router]);
     let spec = bare.spec("router").expect("registered").clone();
     let bare_prefix = bare
-        .compose_child_prefix(&spec, 1)
+        .compose_child_prefix_for(&spec, 1, false)
         .expect("non-empty registry composes");
     assert!(
         !bare_prefix.contains("available_agents"),
@@ -5336,7 +5355,7 @@ async fn test_child_prefix_carries_project_context() {
     .with_specs(vec![SubagentSpec::new("scribed")]);
     let spec = runtime.spec("scribed").expect("registered").clone();
     let prefix = runtime
-        .compose_child_prefix(&spec, 1)
+        .compose_child_prefix_for(&spec, 1, false)
         .expect("non-empty registry composes");
     assert!(
         prefix.contains("<project-context>"),
@@ -5362,7 +5381,7 @@ async fn test_child_prefix_carries_project_context() {
     );
     let spec = runtime.spec("scribed").expect("registered").clone();
     let prefix = runtime
-        .compose_child_prefix(&spec, 1)
+        .compose_child_prefix_for(&spec, 1, false)
         .expect("non-empty registry composes");
     assert!(
         prefix.contains("LATE-FROZEN-SNAPSHOT"),
@@ -5377,7 +5396,7 @@ async fn test_child_prefix_carries_project_context() {
     .with_specs(vec![SubagentSpec::new("scribed")]);
     let spec = bare.spec("scribed").expect("registered").clone();
     let bare_prefix = bare
-        .compose_child_prefix(&spec, 1)
+        .compose_child_prefix_for(&spec, 1, false)
         .expect("non-empty registry composes");
     assert!(
         !bare_prefix.contains("project-context"),
@@ -5451,7 +5470,7 @@ async fn test_max_depth_three_composes_runner_at_depth_two() {
         .subagent()
         .expect("depth 3 <= ceiling 3 keeps a live runner");
     let result = runner
-        .run(None, "third-generation work")
+        .run(None, "third-generation work", false)
         .await
         .expect("the depth-3 spawn runs");
     assert_eq!(result, "first reply");
@@ -5483,7 +5502,7 @@ async fn test_grandchild_records_survive_parent_drain_without_rewind() {
             .expect("depth-1 child keeps a live runner"),
     );
     let result = child_runner
-        .run(None, "delegate to the third generation")
+        .run(None, "delegate to the third generation", false)
         .await
         .expect("the grandchild spawns");
     assert_eq!(result, "first reply");
@@ -5655,7 +5674,7 @@ async fn test_subagent_events_forwarded_live() {
     let mut live = runner
         .take_live_receiver()
         .expect("the root runner serves the live channel");
-    let spawn = tokio::spawn(async move { runner.run(None, "worker").await });
+    let spawn = tokio::spawn(async move { runner.run(None, "worker", false).await });
     // While the child is still sleeping in its provider, the start record
     // is already on the live channel — the run cannot have completed.
     let first = tokio::time::timeout(std::time::Duration::from_millis(150), live.recv())
@@ -5731,7 +5750,7 @@ async fn test_panicking_child_aborts_its_relay_task() {
     let mut live = runner
         .take_live_receiver()
         .expect("the root runner serves the live channel");
-    let result = runner.run(None, "BOOM-PROMPT").await;
+    let result = runner.run(None, "BOOM-PROMPT", false).await;
     assert!(result.is_err(), "the panicking delegation fails");
     // Drain whatever the delegation itself produced so only post-return
     // pushes would remain.
@@ -7002,8 +7021,8 @@ async fn test_event_log_follows_declaration_order() {
     let runner = TaskRunner::new(Arc::clone(&runtime));
     // Both spawns use the default agent (bare payloads); their identity is
     // the prompt text the provider echoes back.
-    let first = runner.run(None, "slow child");
-    let second = runner.run(None, "fast child");
+    let first = runner.run(None, "slow child", false);
+    let second = runner.run(None, "fast child", false);
     let (first_result, second_result) = tokio::join!(first, second);
     assert!(first_result.is_ok() && second_result.is_ok());
     let events = runner.take_events();
@@ -8318,7 +8337,9 @@ async fn test_child_prefix_carries_additional_layer() {
             ..SubagentSpec::new("layered")
         }]);
     let spec = runtime.spec("layered").expect("spec registered").clone();
-    let before = runtime.compose_child_prefix(&spec, 1).expect("composes");
+    let before = runtime
+        .compose_child_prefix_for(&spec, 1, false)
+        .expect("composes");
     assert!(
         before.contains("FROZEN-MAIN") && !before.contains("ADDITIONAL-232"),
         "the empty slot keeps the frozen-only prefix"
@@ -8326,7 +8347,9 @@ async fn test_child_prefix_carries_additional_layer() {
     context
         .additional_context()
         .set("ADDITIONAL-232".to_owned());
-    let after = runtime.compose_child_prefix(&spec, 1).expect("composes");
+    let after = runtime
+        .compose_child_prefix_for(&spec, 1, false)
+        .expect("composes");
     assert!(after.contains("FROZEN-MAIN"), "the main chain rides");
     assert!(
         after.contains("ADDITIONAL-232"),
@@ -9001,4 +9024,148 @@ fn test_delivered_report_over_the_cap_carries_the_marker() {
     let (kept, truncated) = budget.take_owned(short.clone());
     assert!(!truncated, "a small report is not marked");
     assert_eq!(kept, short);
+}
+
+// ---------------------------------------------------------------------------
+// 1a (2026-11-15): a schema-carrying delegation must answer in TEXT, so every
+// round-terminating tool is refused at the EXECUTION layer for that spawn.
+// The tool table itself stays byte-identical (trimming it would fork the cache
+// prefix — the core contract's boundary), which is why these tests drive
+// `run` on the registered tool rather than asserting on the table's names.
+// ---------------------------------------------------------------------------
+
+/// Builds a runtime whose child table carries the round-terminating
+/// `DeliveringTool` along with the plain `static` tool.
+fn delivery_runtime(provider: Arc<dyn Provider>) -> Arc<SubagentRuntime> {
+    let registry = ToolRegistry::new();
+    // `DeliveringTool` registers under `static` and terminates the round.
+    registry.register(Arc::new(DeliveringTool));
+    Arc::new(
+        SubagentRuntime::new(provider, Arc::new(registry), temp_context()).with_specs(vec![
+            SubagentSpec {
+                allowed_tools: vec!["static".to_owned()],
+                ..SubagentSpec::new("general-purpose")
+            },
+        ]),
+    )
+}
+
+#[tokio::test]
+async fn test_schema_dispatch_denies_terminal_delivery_tool() {
+    // The field shape: a finder that would deliver through the terminal tool
+    // while the caller validates a TEXT answer. The delivery must be
+    // REFUSED — otherwise it ends the child before any text exists, which is
+    // exactly how 1.3 h + 2.3 h of finder work were discarded.
+    let provider: Arc<dyn Provider> = Arc::new(ToolThenTextProvider::new("x", "{\"ok\":true}"));
+    let runtime = delivery_runtime(provider);
+    let child =
+        runtime.child_registry_at_depth_for_answer(&SubagentSpec::new("general-purpose"), 1, true);
+
+    let delivery = child
+        .get("static")
+        .expect("the delivery tool stays in the table (byte-identical prefix)");
+    assert!(
+        !delivery.terminates_round(),
+        "a refused delivery must not end the child's round loop"
+    );
+    let ctx = temp_context();
+    let out = delivery
+        .run(&ctx, serde_json::json!({}))
+        .await
+        .expect("the refusal is a tool result, not an error");
+    assert!(out.is_error, "the call must be refused: {out:?}");
+    assert!(
+        out.text.contains("schema") && out.text.contains("TEXT"),
+        "the refusal states why and what to do instead: {:?}",
+        out.text
+    );
+}
+
+#[tokio::test]
+async fn test_plain_dispatch_keeps_terminal_delivery_tool() {
+    // The control: a schema-less delegation keeps the delivery face intact,
+    // so the existing finder path is untouched.
+    let provider: Arc<dyn Provider> = Arc::new(ToolThenTextProvider::new("x", "done"));
+    let runtime = delivery_runtime(provider);
+    let child = runtime.child_registry(&SubagentSpec::new("general-purpose"));
+
+    let delivery = child.get("static").expect("the delivery tool is present");
+    assert!(
+        delivery.terminates_round(),
+        "a schema-less delegation keeps the terminal delivery face"
+    );
+    let ctx = temp_context();
+    let out = delivery
+        .run(&ctx, serde_json::json!({}))
+        .await
+        .expect("the delivery still runs");
+    assert!(!out.is_error, "the delivery is not refused: {out:?}");
+    assert_eq!(out.text, "delivered");
+}
+
+// ---------------------------------------------------------------------------
+// 1b (2026-11-15): a schema REJECTION is not a failed delegation. The child ran
+// to completion and its product is on disk, so the rejection error must name
+// the transcript — otherwise the caller concludes the work does not exist and
+// pays for a re-dispatch (the field report: 1.3 h + 2.3 h burned twice).
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn test_schema_rejection_names_the_run_log_path() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let store = shadow_rollout::SessionStore::new(dir.path().join(".shadow"));
+    let session = store
+        .create("m", shadow_protocol::StartupProfile::Full)
+        .expect("creates");
+    let session_cell = Arc::new(std::sync::RwLock::new(Some(session.clone())));
+    // A child that answers with PROSE — the field shape: `report_findings`
+    // delivered `15 findings reported:` and the caller parsed it as JSON.
+    let runtime = Arc::new(
+        SubagentRuntime::new(
+            Arc::new(ToolThenTextProvider::new("x", "15 findings reported:\n[]")),
+            stub_child_registry(),
+            temp_context(),
+        )
+        .with_specs(vec![SubagentSpec::new("general-purpose")])
+        .with_run_log(super::RunLogSink::new(store.clone(), session_cell)),
+    );
+    let runner: Arc<dyn crate::toolkit::SubagentRunner> = Arc::new(TaskRunner::new(runtime));
+
+    let mut ctx =
+        crate::toolkit::ToolContext::new(dir.path().to_path_buf(), dir.path().to_path_buf());
+    ctx.set_subagent(Some(Arc::clone(&runner)));
+    ctx.set_call_id(Some("call-schema-reject".to_owned()));
+
+    let error = builtin_task_tool()
+        .run(
+            &ctx,
+            serde_json::json!({
+                "description": "structured finder",
+                "prompt": "review",
+                "schema": {
+                    "type": "object",
+                    "required": ["findings"],
+                    "properties": { "findings": { "type": "array" } }
+                }
+            }),
+        )
+        .await
+        .expect_err("a prose answer fails a schema-carrying delegation");
+    let message = error.to_string();
+    assert!(
+        message.contains("did not answer with JSON"),
+        "the rejection still names the shape problem: {message}"
+    );
+    assert!(
+        message.contains("full transcript: "),
+        "the rejection names where the child's work landed: {message}"
+    );
+    let path = message
+        .rsplit_once("full transcript: ")
+        .map(|(_, tail)| tail.trim())
+        .expect("the pointer is present");
+    assert!(
+        std::path::Path::new(path).exists(),
+        "the named transcript actually exists: {path}"
+    );
 }

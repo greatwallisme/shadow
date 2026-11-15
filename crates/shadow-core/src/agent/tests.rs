@@ -4009,6 +4009,7 @@ impl crate::toolkit::SubagentRunner for EventfulRunner {
         &self,
         _parent_call_id: Option<&str>,
         _prompt: &str,
+        _answer_as_text: bool,
     ) -> std::pin::Pin<
         Box<dyn std::future::Future<Output = Result<String, crate::toolkit::ToolError>> + Send>,
     > {
@@ -9054,6 +9055,7 @@ impl crate::toolkit::SubagentRunner for LiveRelayRunner {
         &self,
         _parent_call_id: Option<&str>,
         _prompt: &str,
+        _answer_as_text: bool,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<String, ToolError>> + Send>>
     {
         let stop = shadow_protocol::Event {
@@ -9114,6 +9116,7 @@ impl crate::toolkit::SubagentRunner for MultiStopRunner {
         &self,
         _parent_call_id: Option<&str>,
         _prompt: &str,
+        _answer_as_text: bool,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<String, ToolError>> + Send>>
     {
         let stops: Vec<shadow_protocol::Event> = (0..self.count)
@@ -17952,6 +17955,7 @@ async fn test_agent_hook_subagent_events_drained() {
         .run(
             None,
             &serde_json::json!({ "agent": "general-purpose", "prompt": "hi" }).to_string(),
+            false,
         )
         .await
         .expect("spawns");

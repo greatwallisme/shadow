@@ -454,6 +454,16 @@ fn reasoning_text_of(delta: &SseDelta) -> Option<String> {
 /// is the model's own output ([`ProviderError::BadFrame`]); a stream cut by
 /// `length` or with no finish reason at all had its output truncated mid-JSON
 /// ([`ProviderError::TruncatedToolArguments`], retryable).
+///
+/// An accumulated call whose frames NEVER carried `function.name` is a
+/// [`ProviderError::BadFrame`]: a nameless call cannot be dispatched, and
+/// emitting it anyway turned the wire defect into a model-facing one. The
+/// 2026-11-15 field report measured the cost: a gateway backend served 126
+/// nameless calls, each answered `unknown tool: `, each replayed into the next
+/// request as `"name": ""`, and the once-non-empty name left the model
+/// convinced it had misspelled its own call — the tool channel stayed dead for
+/// the rest of the session. The frame is malformed at the source; surfacing it
+/// here is the only place that can still say so.
 fn flush_tool_fragments(
     tool_fragments: &mut BTreeMap<usize, ToolCallAccumulator>,
     signal: &crate::tool_args::FlushedSignal,
@@ -461,6 +471,13 @@ fn flush_tool_fragments(
     std::mem::take(tool_fragments)
         .into_iter()
         .map(|(index, acc)| {
+            if acc.name.is_empty() {
+                return Err(ProviderError::BadFrame(format!(
+                    "tool call fragment (index {index}, id {}) carried no function name; \
+                     the stream cannot produce a dispatchable call",
+                    acc.id.as_deref().unwrap_or("<none>")
+                )));
+            }
             let args: Value = if acc.arguments.is_empty() {
                 Value::Null
             } else {
@@ -1292,6 +1309,85 @@ mod tests {
                 .filter_map(|c| c.as_ref().ok())
                 .any(|c| matches!(c, ProviderChunk::ToolCall { .. })),
             "the tool call in the mixed delta is emitted"
+        );
+    }
+}
+
+#[cfg(test)]
+mod empty_tool_name_tests {
+    use super::*;
+    use futures::StreamExt;
+
+    /// The 2026-11-15 field shape: every frame of one call carries `index`,
+    /// `id` and `arguments`, and NONE carries `function.name`. Emitting that
+    /// call as `tool_name: ""` moved a wire defect onto the model, which then
+    /// saw `unknown tool: ` and replayed the empty name for the rest of the
+    /// session.
+    #[tokio::test]
+    async fn test_tool_call_without_function_name_rejected() {
+        let events: Vec<Result<bytes::Bytes, reqwest::Error>> = [
+            r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_00_abc","function":{"arguments":"{\"command\":"}}]}}]}"#,
+            r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"\"echo hi\"}"}}]}}]}"#,
+            r#"{"choices":[{"delta":{},"finish_reason":"tool_calls"}]}"#,
+        ]
+        .iter()
+        .map(|payload| Ok(bytes::Bytes::from(format!("data: {payload}\n\n"))))
+        .collect();
+        let mut sse = Box::pin(parse_sse(
+            futures::stream::iter(events),
+            openai_usage,
+            false,
+        ));
+        let mut chunks = Vec::new();
+        while let Some(item) = sse.next().await {
+            chunks.push(item);
+        }
+        let error = chunks
+            .iter()
+            .find_map(|c| c.as_ref().err())
+            .expect("a nameless tool call is a bad frame");
+        assert!(
+            matches!(error, ProviderError::BadFrame(_)),
+            "nameless call surfaces BadFrame, got {error:?}"
+        );
+        assert!(
+            !chunks
+                .iter()
+                .filter_map(|c| c.as_ref().ok())
+                .any(|c| matches!(c, ProviderChunk::ToolCall { .. })),
+            "no dispatchable call is emitted: {chunks:?}"
+        );
+    }
+
+    /// The control: a frame that DOES carry `function.name` keeps working, so
+    /// the rejection cannot be a blanket ban on tool calls.
+    #[tokio::test]
+    async fn test_tool_call_with_function_name_still_emitted() {
+        let events: Vec<Result<bytes::Bytes, reqwest::Error>> = [
+            r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_1","function":{"name":"bash","arguments":"{}"}}]}}]}"#,
+            r#"{"choices":[{"delta":{},"finish_reason":"tool_calls"}]}"#,
+        ]
+        .iter()
+        .map(|payload| Ok(bytes::Bytes::from(format!("data: {payload}\n\n"))))
+        .collect();
+        let mut sse = Box::pin(parse_sse(
+            futures::stream::iter(events),
+            openai_usage,
+            false,
+        ));
+        let mut chunks = Vec::new();
+        while let Some(item) = sse.next().await {
+            chunks.push(item);
+        }
+        assert!(
+            chunks
+                .iter()
+                .filter_map(|c| c.as_ref().ok())
+                .any(|c| matches!(
+                    c,
+                    ProviderChunk::ToolCall { tool_name, .. } if tool_name == "bash"
+                )),
+            "a named call is still emitted: {chunks:?}"
         );
     }
 }

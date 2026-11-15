@@ -3048,7 +3048,7 @@ impl shadow_hooks::AgentHookRunner for HookSubagentBridge {
                 .block_on(async move {
                     let payload = serde_json::json!({ "agent": name, "prompt": prompt });
                     subagent
-                        .run(None, &payload.to_string())
+                        .run(None, &payload.to_string(), false)
                         .await
                         .map(|id| {
                             let _ = id;

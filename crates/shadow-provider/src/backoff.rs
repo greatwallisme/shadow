@@ -32,6 +32,15 @@ pub fn is_retryable(error: &ProviderError) -> bool {
             // `BadFrame` is exactly what makes this retryable (see
             // `crate::tool_args`).
             | ProviderError::TruncatedToolArguments { .. }
+            // A stream that ended without its required usage frame: the
+            // transport (or a gateway's response shape) dropped a frame the
+            // adapter was told to require, not a model defect — replaying the
+            // same request can produce a complete stream. The 2026-11-15
+            // field report: a delegated finder ran 2270 s / 38 rounds and was
+            // killed by this error at its verification step, losing the whole
+            // run though a replay was free to try. Kept OUT of the breaker
+            // counting set (see `counts_toward_breaker`).
+            | ProviderError::MissingUsage
     ) || matches!(
         error,
         ProviderError::Upstream { status, .. } if matches!(*status, 500 | 502 | 504)
@@ -52,11 +61,21 @@ pub fn is_retryable(error: &ProviderError) -> bool {
 /// kept out of the counting set for exactly this reason; the truncation cut
 /// joins them.
 ///
+/// [`ProviderError::MissingUsage`] also stays out: a stream that dropped its
+/// usage frame is a per-response gateway shape defect, not upstream
+/// unhealthiness. Counting it would let ONE long delegation — whose 4-attempt
+/// retry ladder all fail on the same shape — open the breaker for the rest of
+/// the session, turning an isolated gateway quirk into a session-wide outage.
+///
 /// Everything else that [`is_retryable`] admits (429, 503, 500/502/504,
 /// transport errors) IS upstream unhealthiness and keeps counting.
 #[must_use]
 pub fn counts_toward_breaker(error: &ProviderError) -> bool {
-    is_retryable(error) && !matches!(error, ProviderError::TruncatedToolArguments { .. })
+    is_retryable(error)
+        && !matches!(
+            error,
+            ProviderError::TruncatedToolArguments { .. } | ProviderError::MissingUsage
+        )
 }
 
 /// True for permanent client errors a retry or circuit breaker can never fix:
@@ -756,4 +775,42 @@ fn test_new_error_variants_in_permanent_predicate() {
     // oversized payload.
     assert!(!super::is_retryable(&prompt_too_long));
     assert!(!super::is_retryable(&request_too_large));
+}
+
+#[cfg(test)]
+mod missing_usage_retry_tests {
+    use super::{counts_toward_breaker, is_retryable};
+    use crate::error::ProviderError;
+
+    /// The 2026-11-15 field report: a delegated finder was killed at its
+    /// verification step by a stream that ended without its required usage
+    /// frame, after 2270 s / 38 rounds. A replay was free to try.
+    #[test]
+    fn test_missing_usage_is_a_transient_stream_error() {
+        assert!(
+            is_retryable(&ProviderError::MissingUsage),
+            "a dropped usage frame is a transport shape defect; a replay can complete it"
+        );
+    }
+
+    /// The asymmetry this variant sits on: retryable, but NOT breaker-counting.
+    ///
+    /// Written as one conjunction on purpose. Asserting only
+    /// `!counts_toward_breaker(MissingUsage)` is a TAUTOLOGY once the variant
+    /// is not retryable at all (`counts_toward_breaker` short-circuits on
+    /// `is_retryable`), so it would stay green even if the retry arm were
+    /// deleted. Requiring both halves makes either deletion red: drop the
+    /// retry arm and the first half fails; drop the breaker exclusion and the
+    /// second fails (one long delegation's ladder would open the circuit for
+    /// the whole session).
+    #[test]
+    fn test_missing_usage_retryable_but_not_breaker_counted() {
+        let error = ProviderError::MissingUsage;
+        assert!(
+            is_retryable(&error) && !counts_toward_breaker(&error),
+            "retryable, yet never upstream unhealthiness: retryable={}, breaker={}",
+            is_retryable(&error),
+            counts_toward_breaker(&error)
+        );
+    }
 }
