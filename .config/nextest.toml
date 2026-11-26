@@ -1,0 +1,57 @@
+# nextest configuration — https://nexte.st/docs/configuration/
+#
+# The repository's test suite has two populations that must NOT share a CI
+# invocation:
+#
+#   * headless tests — unit tests and integration tests that need no GUI;
+#   * browser suites — the four binaries that drive a real Chromium over CDP.
+#     They are slow, require `chromium` on PATH (a missing browser is a hard
+#     failure by design, see `shadow-server/tests/webui_e2e/mod.rs`), and the
+#     screenshot baseline depends on the host font stack and rasterizer, so on
+#     a GitHub runner they are a guaranteed red rather than a signal.
+#
+# The split is expressed as nextest FILTERS, not as a `#[ignore]` on the tests:
+# the two screenshot tests are contract witnesses
+# (`specs/generated/shadow-server.spec.md`, Rule `webui-browser-gates`), and an
+# `#[ignore]` makes local `agent-spec lifecycle` count them as skipped, which
+# the lifecycle gate treats as not-passing. Excluding them from a CI invocation
+# keeps the source, the contract, and the local lifecycle all untouched.
+#
+# The four browser binaries, matched by `binary_id` (`<package>::<target>`, not
+# by bare name, so a same-named target in another crate can never be caught by
+# accident):
+#
+#   shadow-server::webui_e2e            — scripted router + real Chromium
+#   shadow-cli::webui_smoke             — real `shadow serve` binary + browser
+#   shadow-cli::webui_real_model_smoke  — env-gated; spends provider tokens
+#   shadow-webui::markdown_e2e          — DOM/markdown/XSS gates in Chromium
+
+[profile.default]
+# A flake under a loaded 2-core runner is a real environmental effect, not a
+# reason to weaken an assertion. Two retries absorb it; a genuine failure fails
+# all three attempts and still turns the job red. nextest runs each test in its
+# own process, so a retry starts clean (no half-mutated process env, no
+# poisoned runtime) — `cargo test`'s in-process retries could not promise that.
+retries = 2
+
+# Default nextest behaviour is one process per test, still parallelized across
+# the machine. Bound it to the core count so a runner does not thrash.
+test-threads = "num-cpus"
+
+[profile.ci]
+# Every headless test. The four browser binaries are filtered out below; any
+# test target added later is INCLUDED by default (an exclusion list, rather
+# than an allow-list, is what keeps future coverage from silently vanishing).
+default-filter = "all() and not (binary_id(shadow-server::webui_e2e) | binary_id(shadow-cli::webui_smoke) | binary_id(shadow-cli::webui_real_model_smoke) | binary_id(shadow-webui::markdown_e2e))"
+retries = 2
+test-threads = "num-cpus"
+
+[profile.browser]
+# The complement: exactly the four browser binaries, and nothing else. Used by
+# the scheduled `webui-browser` job, which pins the Chromium build and font
+# stack so the screenshot baseline is meaningful.
+default-filter = "binary_id(shadow-server::webui_e2e) | binary_id(shadow-cli::webui_smoke) | binary_id(shadow-cli::webui_real_model_smoke) | binary_id(shadow-webui::markdown_e2e)"
+# No retries here: a browser test that fails should fail loudly — a retried
+# screenshot diff hides exactly the nondeterminism this job exists to catch.
+retries = 0
+test-threads = 1

@@ -1,11 +1,22 @@
-name: spec-gates
+name: ci
 
 on:
   push:
     branches: [main, master]
   pull_request:
+  # The browser suites run here, not on every push: they need a pinned Chromium
+  # and font stack (see the `webui-browser` job), which a default runner does
+  # not provide, so running them per-push would be a guaranteed red. A nightly
+  # run still catches a Web UI regression within a day and can be re-run on
+  # demand from the Actions tab.
+  schedule:
+    - cron: "0 3 * * *"
+  workflow_dispatch:
 
 jobs:
+  # Static contract net: the four agent-spec gates plus the three structure
+  # guards. Seconds to run, needs no cargo build, no browser. Kept as its own
+  # job so a contract-lint failure never waits behind the build.
   spec-gates:
     runs-on: ubuntu-latest
     timeout-minutes: 15
@@ -19,6 +30,35 @@ jobs:
         uses: dtolnay/rust-toolchain@master
         with:
           toolchain: "1.96.0"
+
+      - name: Cache cargo
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/bin
+            ~/.cargo/registry
+          key: spec-gates-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
+
+      - name: Install agent-spec
+        run: cargo install agent-spec --locked --version 1.4.0
+
+      - name: Contract gate suite
+        run: bash scripts/spec-gate.sh --full
+
+  # Build plus every test that can run headlessly. The four browser binaries are
+  # excluded by `.config/nextest.toml`'s `ci` profile, because they need a real
+  # Chromium and their screenshot baseline is font-stack dependent. They still
+  # run locally (plain `cargo test` selects them) and in `webui-browser` below.
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.96.0"
           components: clippy, rustfmt
 
       - name: Cache cargo
@@ -27,14 +67,67 @@ jobs:
           path: |
             ~/.cargo/bin
             ~/.cargo/registry
+            ~/.cargo/git
             target
-          key: spec-gates-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
+          key: test-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
 
-      - name: Install agent-spec
-        run: cargo install agent-spec --locked
+      # nextest runs each test in its own process: that removes the
+      # process-global env races (`set_var` is process-wide) and makes `retries`
+      # actually isolate a flake instead of reusing a poisoned runtime.
+      - name: Install cargo-nextest
+        uses: taiki-e/install-action@nextest
 
-      - name: Full gate suite
-        run: bash scripts/spec-gate.sh --full
+      - name: Format check
+        run: cargo fmt --all -- --check
 
-      - name: Workspace test verification
-        run: cargo test --workspace --quiet
+      - name: Clippy (zero warnings is a hard standard)
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Tests (browser binaries excluded; see .config/nextest.toml)
+        run: cargo nextest run --workspace --profile ci
+
+      # nextest does not run doctests; `cargo test --doc` does. Run them
+      # separately so excluding the browser binaries costs no doctest coverage.
+      - name: Doctests
+        run: cargo test --workspace --doc
+
+  # The browser suites, on an image that pins Chromium and its fonts. Scheduled
+  # and manual only; the `browser` profile selects exactly these four binaries.
+  webui-browser:
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    container:
+      image: mcr.microsoft.com/playwright:v1.49.0-noble
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.96.0"
+
+      - name: Cache cargo
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/bin
+            ~/.cargo/registry
+            target
+          key: browser-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
+
+      - name: Install cargo-nextest
+        uses: taiki-e/install-action@nextest
+
+      # The harness runs `chromium` from PATH unless SHADOW_WEBUI_BROWSER names
+      # another binary. The Playwright image ships Chromium under its own path,
+      # so point the harness at it rather than depending on a system package.
+      - name: Point the harness at Chromium
+        run: |
+          set -eu
+          browser="$(find /ms-playwright -type f \( -name chrome -o -name headless_shell \) 2>/dev/null | head -1)"
+          test -n "$browser" || { echo "no chromium under /ms-playwright"; exit 1; }
+          echo "SHADOW_WEBUI_BROWSER=$browser" >> "$GITHUB_ENV"
+
+      - name: Browser suites
+        run: cargo nextest run --workspace --profile browser

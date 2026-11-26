@@ -1,21 +1,25 @@
 # shadow
 
-轻量、极速、模块化、多平台的 agent harness。TUI / CLI / SDK / 远程控制共享同一套
-core 与协议层，发布形态是**一个 Rust 静态二进制**（32 个 crate 的单个 workspace，
-cargo 构建，无运行时依赖）。
+English | **[简体中文](README.zh.md)**
 
-目标不是"再造一个 Claude Code"，而是在三件事上做到同级替代品做不到的程度：
-**缓存命中率是硬工程指标**（长期实测 >99.5%）、**单二进制零数据库**、**缓存前缀
-字节稳定被合约与回归测试钉死**。
+A lightweight, fast, modular, multi-platform agent harness. TUI / CLI / SDK / Remote
+Control share one core and one protocol layer, shipped as **a single static Rust
+binary** (a single workspace of 32 crates, built with cargo, no runtime
+dependencies).
+
+The goal is not to "build another Claude Code", but to reach a level that peer
+alternatives cannot on three things: **cache hit rate is a hard engineering metric**
+(measured above 99.5% over the long run), **a single binary with zero databases**, and
+**byte-stable cache prefixes enforced by contracts and regression tests**.
 
 ---
 
-## 1. 架构与特点
+## 1. Architecture and characteristics
 
-### 1.1 分层：依赖自下而上
+### 1.1 Layers: dependencies flow bottom-up
 
 ```
-        shadow-cli（二进制入口：交互 TUI / run / rpc / serve / daemon / 管理子命令）
+        shadow-cli (binary entry: interactive TUI / run / rpc / serve / daemon / admin subcommands)
               │
    ┌──────────┼───────────┬────────────┬──────────────┐
    │          │           │            │              │
@@ -23,416 +27,516 @@ shadow-tui  shadow-server shadow-sdk  shadow-daemon  shadow-webui
    │          │           │            │              │
    └──────────┴───────────┴────────────┴──────────────┘
               │
-        shadow-core（主循环 / 工具编排 / 压缩 / 子代理 / 文件检查点）
+        shadow-core (main loop / tool orchestration / compaction / subagents / file checkpoints)
               │
    ┌──────────┼─────────┬──────────────┬───────────┬─────────────┐
 shadow-provider shadow-lua shadow-hooks shadow-mcp shadow-memory shadow-lsp ...
               │
-        shadow-protocol（事件词汇表 / wire schema / 脱敏 / 跨 crate HTTP 单源）
+        shadow-protocol (event vocabulary / wire schema / redaction / cross-crate HTTP single source)
 ```
 
-- **`shadow-protocol` 是最底层共享真源**：事件种类、wire 版本、敏感键 redaction、
-  跨 crate HTTP、git 探测都在这里。上层不准自建第二份。
-- **core 是库 crate，不注入 UI**；TUI 只渲染不决策；`shadow-server` 只是传输层。
-- **单源纪律**贯穿全仓：frontmatter 切分在 `shadow-frontmatter`、提示注入清洗在
-  `sanitize_for_model_context`、系统提示拼装在 `compose_system_prompt`——各接入面
-  不得旁路自建。
-- **`shadow-testkit` 只进 `[dev-dependencies]`**，生产依赖图里不存在。
+- **`shadow-protocol` is the lowest shared source of truth**: event kinds, wire
+  version, sensitive-key redaction, cross-crate HTTP, and git probing all live here.
+  Upper layers must not build a second copy.
+- **core is a library crate and injects no UI**; the TUI only renders and never makes
+  decisions; `shadow-server` is only a transport layer.
+- **Single-source discipline** spans the whole repo: frontmatter splitting lives in
+  `shadow-frontmatter`, prompt-injection sanitizing in `sanitize_for_model_context`,
+  system-prompt assembly in `compose_system_prompt` — integration surfaces must not
+  bypass them and build their own.
+- **`shadow-testkit` only goes into `[dev-dependencies]`**; it does not exist in the
+  production dependency graph.
 
-### 1.2 四种运行模式，同一套 core
-
-
-| 模式   | 命令                             | 用途                                  |
-| -------- | ---------------------------------- | --------------------------------------- |
-| 交互   | `shadow`                         | 默认 TUI                              |
-| 一次性 | `shadow run "<prompt>" [--json]` | CI / 脚本                             |
-| 程序化 | `shadow rpc`                     | JSON-RPC 2.0 over stdio，SDK 的传输面 |
-| 远程   | `shadow serve`                   | WebSocket + 内嵌 Web UI               |
-
-外加 `shadow daemon`（内网实例经公网中继给外网浏览器）、`shadow vault`（本地加密
-凭据库）、`shadow mcp` / `shadow stats` / `shadow doctor` / `shadow gc` 等管理面。
-四模式共享同一 agent 循环与事件模型——`shadow-sdk` 的进程内 API 与 `shadow rpc` 的
-进程外协议是同一份语义的两面。
-
-### 1.3 硬指标
+### 1.2 Four run modes, one core
 
 
-| 指标                 | 验收线     | 由什么把守                                                                                  |
-| ---------------------- | ------------ | --------------------------------------------------------------------------------------------- |
-| 冷启动               | < 300 ms   | PRD 验收线；由手动 soak profile 测量，不是单元测试能证明的量                                |
-| 稳态内存             | ≤ 60 MB   | `test_idle_rss_under_60mb` + 分配器策略钉定                                                 |
-| 单核 CPU（流式稳态） | ≤ 4%      | `test_long_session_streaming_cpu_bounded` + soak 门 `test_gate_cpu_fails_over_four_percent` |
-| **稳态缓存命中率**   | **≥ 99%** | 前缀字节守卫 + 破缓存告警 + 录制回放                                                        |
+| Mode    | Command                          | Purpose                                    |
+| ------- | -------------------------------- | ------------------------------------------ |
+| Interactive | `shadow`                     | The default TUI                            |
+| One-shot | `shadow run "<prompt>" [--json]` | CI / scripts                             |
+| Programmatic | `shadow rpc`                | JSON-RPC 2.0 over stdio, the SDK transport |
+| Remote  | `shadow serve`                   | WebSocket + embedded Web UI               |
 
-> 命中率这一行要展开说：**长期使用下来，跑长时间任务时 `deepseek-v4.1-flash` 与
-> `glm-5.3-flash` 的实测命中率都可以稳定在 99.5% 以上**。PRD 的验收线写的是 ≥ 99%，
-> 留出的余量是给「首次请求」「压缩后首请求」这类结构性必然 miss 的。
+Plus `shadow daemon` (an intranet instance relayed through a public relay to an
+external browser), `shadow vault` (a local encrypted credential store), and the admin
+surfaces `shadow mcp` / `shadow stats` / `shadow doctor` / `shadow gc`. All four modes
+share the same agent loop and event model — the in-process API of `shadow-sdk` and the
+out-of-process protocol of `shadow rpc` are two faces of the same semantics.
 
-### 1.4 缓存前缀稳定是第一法则
-
-这不是宣传语，是全仓最硬的一条工程约束，违反它的改动会被打回：
-
-- **system prompt 拼装一次**，只在工具集变化时重建；skills 清单、记忆索引、指令
-  文件注入次序全部固定，进稳定前缀后禁止变异。
-- **工具表字节稳定**：固定插入序跨轮不变；JSON key 顺序稳定，防序列化抖动。
-- **旗标值不进前缀**：`FlagState` 用旁路表，由 `test_flag_flip_preserves_request_bytes`
-  把守——翻转实验开关不得改变请求字节。
-- **一次性内部请求不污染主缓存**：压缩摘要请求带 `skip_cache_write`，且复用父会话
-  相同前缀（摘要调用本身就是缓存命中）。
-- **破缓存即告警**：逐轮计算 miss token、计成本，命中跌 >5% 且绝对跌 ≥ 2000 tok
-  即归因（系统提示变 / 工具变 / 模型变 / 门闩翻转 / TTL 过期 / idle 间隙）。
-- **压缩后重置缓存基线**：合法降幅不被误报为破缓存。
-- 微压缩（见 §4.6）刻意只在**空闲 30 分钟**后动工，因为那时缓存大概率已过期，
-  「破前缀」的代价已经付过。
-
-三者（DeepSeek 全自动缓存 / OpenAI 兼容 / Anthropic 显式断点）的能力差异收敛在
-`shadow-provider` 的**能力模型**里，上层不直连厂商差异。
-
-### 1.5 纯文件，零数据库
-
-会话 = append-only JSONL 事件日志（`<project>/.shadow/sessions/<id>.jsonl`），文件
-即状态；会话树与 fork/resume 靠事件流重建。**没有 SQLite，没有嵌入式数据库，没有
-任何向量检索**。审计是同一批事件经脱敏投影写出的第二份文件，记忆是纯 markdown。
-
-### 1.6 体量与资源
-
-单静态二进制（musl 静态分发，linux/macOS/windows 三平台同源），稳态 RSS 门 ≤ 60 MB。
-PRD 对体积**不设硬门槛**，只对内存与启动设——具体体积随构建配置浮动，别拿它当指标。
-
----
-
-## 2. 开发方式
-
-### 2.1 合约驱动（contract-first）
-
-**任何一条需求、一个 bug 修复、一次行为变更，都必须先落到
-`specs/generated/<crate>.spec.md` 的场景里，再由场景驱动代码。** 判断标准很硬：
-
-> 如果这次改动在合约里找不到对应场景，那么它没有被定义过，不允许开始写代码。
-
-现状：32 份活合约（一 crate 一份），1271 个场景，每个场景的 `那么` 必须能被一个
-**具名测试**判定——场景指向不存在的测试或测试夹具即"假见证"，会被守卫拦下。
-
-七步流程（前置，不是事后）：
+### 1.3 Hard metrics
 
 
-| 步 | 做什么                                                 | 门禁判据                                   |
-| ---- | -------------------------------------------------------- | -------------------------------------------- |
-| 1  | 在 `specs/generated/<crate>.spec.md` 追加 Rule/场景    | 先于任何代码改动；异常场景 ≥ 正常场景     |
-| 2  | `agent-spec lint <spec> --min-score 0.7`               | 0.7 以上且 exit 0                          |
-| 3  | `agent-spec contract <spec>`                           | 读决策/边界/完成条件；Forbidden 是绝对规则 |
-| 4  | `agent-spec lifecycle <spec> --code . --format json`   | 0 fail 0 skipped                           |
-| 5  | `agent-spec guard --spec-dir specs/generated --code .` | 全仓一次，非递归                           |
-| 6  | `agent-spec explain <spec> --format markdown`          | 人读合同级摘要，不读 diff                  |
-| 7  | `agent-spec stamp` / `archive`                         | Git trailer 建立合同↔提交溯源             |
+| Metric                          | Acceptance line | Enforced by                                                                                  |
+| ------------------------------- | --------------- | -------------------------------------------------------------------------------------------- |
+| Cold start                      | < 300 ms        | PRD acceptance line; measured by a manual soak profile, not something a unit test can prove  |
+| Steady-state memory             | ≤ 60 MB         | `test_idle_rss_under_60mb` + allocator policy pinned                                         |
+| Single-core CPU (streaming steady state) | ≤ 4%   | `test_long_session_streaming_cpu_bounded` + soak gate `test_gate_cpu_fails_over_four_percent` |
+| **Steady-state cache hit rate** | **≥ 99%**       | Prefix byte guards + cache-break alerts + record/replay                                      |
 
-**第 4 步纪律不可协商**：lifecycle 失败时义务是修代码，不是改合同。为了让验证变绿
-而放松场景叫谄媚（sycophancy），不是修复。
+> The hit-rate row deserves expansion: **in long-term use, when running long tasks
+> with `deepseek-v4.1-flash` and `glm-5.3-flash`, the measured hit rate holds
+> stably above 99.5%**. The PRD acceptance line is ≥ 99%; the margin it leaves is for
+> structurally unavoidable misses such as "the first request" and "the first request
+> after compaction".
 
-配套还有需求文档（`knowledge/requirements/`，EARS 条款）与 `scripts/spec-gate.sh`
-（四 gate + 结构守卫 + selector-ownership 守卫 + 顶层锁，`.githooks/pre-commit`
-与 CI 都跑它）。
+### 1.4 Cache-prefix stability is the first law
 
-### 2.2 工具：张汉东老师的 `agent-spec`
+This is not a slogan; it is the hardest engineering constraint in the repo, and a
+change that violates it gets rejected:
 
-上面这套合约体系的工具是 **[agent-spec](https://github.com/ZhangHanDong/agent-spec)**，
-作者张汉东（本仓实测版本 1.4.0）。它把「合同」从一个 markdown 文档变成可执行的门禁：
+- **The system prompt is assembled once** and only rebuilt when the tool set changes;
+  the skills listing, memory index, and instruction-file injection order are all
+  fixed, and must not vary once they enter the stable prefix.
+- **Tool-table bytes are stable**: the fixed insertion order does not change across
+  rounds; JSON key order is stable to prevent serialization jitter.
+- **Flag values do not enter the prefix**: `FlagState` uses a side table, guarded by
+  `test_flag_flip_preserves_request_bytes` — flipping an experimental switch must not
+  change the request bytes.
+- **One-off internal requests do not pollute the main cache**: compaction summary
+  requests carry `skip_cache_write` and reuse the parent session's identical prefix
+  (the summary call itself is a cache hit).
+- **A cache break triggers an alert**: miss tokens and cost are computed per round,
+  and a hit drop of >5% together with an absolute drop of ≥ 2000 tok triggers
+  attribution (system prompt change / tool change / model change / latch flip / TTL
+  expiry / idle gap).
+- **The cache baseline is reset after compaction**: a legitimate drop is not
+  misreported as a cache break.
+- Micro-compaction (see §4.6) deliberately starts only after **30 minutes of
+  idleness**, because the cache is most likely already expired by then, and the cost
+  of "breaking the prefix" has already been paid.
 
-- `lint` 打分（场景结构、边界段、可判定性）；
-- `contract` / `explain` 渲染决策、边界、完成条件；
-- `lifecycle` 真的去跑场景挂的测试，出 fail / skip 账；
-- `guard` 对一次变更集做全仓合约执法；
-- `stamp` / `archive` 把合约与提交绑成可追溯链。
+The capability differences among the three providers (DeepSeek automatic caching /
+OpenAI-compatible / Anthropic explicit breakpoints) are converged in
+`shadow-provider`'s **capability model**; upper layers never talk to vendor
+differences directly.
 
-本仓的用法有两条**实测得出**的射程限制（写在这里，免得下一个人重踩）：
+### 1.5 Pure files, zero databases
 
-- `lifecycle` 只吃单个 spec，多给路径即报错；`lint` 才支持 `*.spec.md` 批量。
-- 成本 ≈ 0.365 s × 场景数，与每场景的选择器数无关。所以省时间的唯一杠杆是**按行为
-  归场景、让一条场景挂它全部的见证测试**，不是砍选择器。
+A session = an append-only JSONL event log (`<project>/.shadow/sessions/<id>.jsonl`);
+the file is the state, and the session tree and fork/resume are reconstructed from the
+event stream. **No SQLite, no embedded database, no vector search of any kind**. Audit
+is a second file projected from the same events after redaction; memory is pure
+markdown.
 
-### 2.3 shadow 自己是怎么被开发出来的
+### 1.6 Size and resources
 
-**前期**用 Claude Code + `deepseek-v4.1-flash` / `glm-5.3-flash` 开发。
-
-**TUI 功能实现之后，开发工作流切成 shadow 自己迭代自己**——同一个模型（
-`deepseek-v4.1-flash` / `glm-5.3-flash`），跑在 shadow 里，改 shadow 的代码。
-这不是 demo：本仓的 `.shadow/` 下就常驻着这套自举用的技能、插件与规划文件。
-
-自举能成立的前提正是 §1.4 与 §2.1：缓存命中率够高，长任务才烧得起 token；合约门禁
-够硬，模型自己改自己才不至于一路把仓库改烂。
+A single static binary (musl static distribution, same source for linux/macOS/windows),
+with a steady-state RSS gate of ≤ 60 MB. The PRD sets **no hard limit on size**, only
+on memory and startup — the concrete size varies with build configuration, so do not
+treat it as a metric.
 
 ---
 
-## 3. 自带的 skill
+## 2. How development works
 
-`skills/` 是 skill 的**唯一真源**（13 个 skill 目录 + 一份开发说明 `README.md`）。
-运行态副本在 `.shadow/skills/`（本仓已是指向 `../skills` 的整目录软链）。
+### 2.1 Contract-first
 
-> 注：`skills/README.md` 自称"共 11 个"，与目录实际条目（13 个）不一致，那份文档尚未更新。
+**Every requirement, every bug fix, and every behavior change must first land in a
+scenario in `specs/generated/<crate>.spec.md`, and only then drive the code.** The
+criterion is hard:
 
-**本目录不会被 shadow 加载**——要启用，把整个 skill 目录复制到
-`<user>/.shadow/skills/<name>/`（用户级）或 `<project>/.shadow/skills/<name>/`
-（项目级，**项目须受信**，未受信时一个都不收集且只给一行诊断）。
+> If this change cannot find a corresponding scenario in the contract, then it was
+> never defined, and you are not allowed to start writing code.
 
-### 3.1 作用于 shadow 自身（5 个）
+Current state: 32 live contracts (one per crate), 1271 scenarios, and each scenario's
+`那么` (then) must be decidable by a **named test** — a scenario pointing at a
+nonexistent test or at a test fixture is a "fake witness" and gets caught by the guard.
 
-
-| skill            | 干什么                                                                                                                        |
-| ------------------ | ------------------------------------------------------------------------------------------------------------------------------- |
-| `shadow-plugin`  | 写/修 shadow 的 Lua 插件——注册 tool、hook、slash command，读注入的 context 文档，选 hook 事件与返回值，用 `shadow.*` stdlib |
-| `cc-plugin-port` | 把 Claude Code 插件移植到 shadow——逐组件映射，并先讲清哪些 CC 特性在 shadow 没有对应面                                      |
-| `skill-creator`  | 新建/修改 shadow skill，并用 eval 集实测 description 的触发准召                                                               |
-| `code-review`    | 多 agent 代码评审：定范围→找候选→逐条验证→出带类型的 findings 报告，可选 `--fix`                                           |
-| `init`           | 建/审/优化 `AGENTS.md`：六维质量评分 → 报告 → 定向 diff。含 shadow 与 CC 的指令文件语义差异                                 |
-
-### 3.2 作用于 Rust 代码与通用动作（8 个）
+The seven-step flow (front-loaded, not after the fact):
 
 
-| skill                  | 干什么                                                        |
-| ------------------------ | --------------------------------------------------------------- |
-| `rust-guidelines`      | 写任何 `.rs` 之前必须先读的微软风格规范，零警告零错误         |
-| `rust-design-patterns` | GoF 模式与 Rust 惯用法、反模式；trait object vs 泛型 vs 枚举  |
-| `rust-concurrency`     | 线程/原子/async/无锁数据结构/内存序/执行器/work-stealing      |
-| `rust-hex-arch`        | 六边形架构（ports & adapters）的分层落地与迁移                |
-| `rust-mlua`            | mlua 嵌入 Lua 的全部 API 面（含 `vendored`、UserData、async） |
-| `python-engineer`      | Python 后端：API / async / ORM / 队列 / 测试 / 性能           |
-| `commit`               | 收集 git status/diff/branch 后产出一次提交                    |
-| `grilling`             | 用 AskUserQuestion 一轮轮逼问，把计划/决策压成设计树          |
+| Step | What to do                                              | Gate criterion                                       |
+| ---- | ------------------------------------------------------- | ---------------------------------------------------- |
+| 1    | Append a Rule/scenario in `specs/generated/<crate>.spec.md` | Before any code change; abnormal scenarios ≥ normal scenarios |
+| 2    | `agent-spec lint <spec> --min-score 0.7`                | Above 0.7 and exit 0                                 |
+| 3    | `agent-spec contract <spec>`                            | Read decisions/boundaries/completion conditions; Forbidden is an absolute rule |
+| 4    | `agent-spec lifecycle <spec> --code . --format json`    | 0 fail 0 skipped                                     |
+| 5    | `agent-spec guard --spec-dir specs/generated --code .`  | Once for the whole repo, non-recursive               |
+| 6    | `agent-spec explain <spec> --format markdown`           | A human reads the contract-level summary, not the diff |
+| 7    | `agent-spec stamp` / `archive`                          | Git trailer establishes contract↔commit traceability |
 
-大部分 skill 是「`SKILL.md` + 若干按需加载的附件」：附件不进上下文，只有正文指名
-要读时才读。`rust-concurrency`（41 篇）、`rust-hex-arch`（15 篇）、
-`rust-guidelines`（12 篇编号准则）本质是手册而不是提示词。
+**Step 4 discipline is non-negotiable**: when lifecycle fails, the obligation is to
+fix the code, not to change the contract. Relaxing a scenario to make verification
+green is sycophancy, not a fix.
 
-用哪个、怎么启用、怎么验证（结构检查 + 触发 eval）见 `skills/README.md`。
+Alongside it are the requirement documents (`knowledge/requirements/`, EARS
+clauses) and `scripts/spec-gate.sh` (four gates + structure guard + selector-ownership
+guard + top-level lock; both `.githooks/pre-commit` and CI run it).
 
----
+### 2.2 Tooling: `agent-spec` by Zhang Handong
 
-## 4. 功能取舍
+The tool behind this contract system is
+**[agent-spec](https://github.com/ZhangHanDong/agent-spec)**, by Zhang Handong
+(measured version 1.4.0 in this repo). It turns a "contract" from a markdown document
+into an executable gate:
 
-每一条都先说**为什么这么选**，再说**代价是什么**。没有零代价的设计决定。
+- `lint` scores it (scenario structure, boundary section, decidability);
+- `contract` / `explain` render the decisions, boundaries, and completion conditions;
+- `lifecycle` actually runs the tests attached to scenarios and produces a fail / skip
+  ledger;
+- `guard` enforces the whole-repo contract against a change set;
+- `stamp` / `archive` bind the contract and the commit into a traceable chain.
 
-### 4.1 为什么不内嵌 git
+This repo's use of it has two **empirically measured** range limits (written here so
+the next person does not step on them again):
 
-**取舍**：不做 `git2`/`gix` 这类内嵌库，git 操作一律走 `bash` 工具。运行时与 git
-相关的代码只有两处 `git` 子进程（页脚分支标签、LSP 诊断的 `.gitignore` 过滤），外加
-一处**不调子进程**的 HEAD 戳（直接读 `<gitdir>/HEAD` 的内容做稳定性判据）。
+- `lifecycle` takes only a single spec; passing more than one path errors out. Only
+  `lint` supports batching `*.spec.md`.
+- Cost ≈ 0.365 s × scenario count, independent of the number of selectors per
+  scenario. So the only lever to save time is to **group scenarios by behavior and
+  attach all of a scenario's witness tests to it**, not to cut selectors.
 
-**理由**：agent 本来就能跑 `git`，内嵌库不增加能力，只增加依赖、体积与三平台构建
-风险。更关键的是——**git 操作走 `bash` 才会过权限门与危险命令启发式**。`dangerous-caution`
-插件正是在这个面上拦 `git checkout <path>`（它还原的是暂存区而不是 HEAD）那类会静默
-回退改动的命令；内嵌库反而会绕掉审批面，让危险操作变成不可拦的进程内直调。
+### 2.3 How shadow was itself developed
 
-**代价**：没有内建 diff 审阅面板与结构化 commit 对象，输出是非结构化文本，模型得自己
-读 diff。
+**Early on**, it was developed with Claude Code + `deepseek-v4.1-flash` /
+`glm-5.3-flash`.
 
-### 4.2 为什么目前没有 team 模式
+**After the TUI was implemented, the development workflow switched to shadow
+iterating on itself** — the same models (`deepseek-v4.1-flash` / `glm-5.3-flash`),
+running inside shadow, modifying shadow's code. This is not a demo: the `.shadow/`
+directory of this repo permanently holds the skills, plugins, and planning files used
+for this self-hosting.
 
-**取舍**：v1 不实现多 agent 协作/团队模式。现行协作模型是「父子单线、兄弟隔离、
-只经父中转」——子代理之间不能直接对话，父只收 1000-token 结果；归因靠单条 JSONL
-上的 `origin.subagent_id` 字段。子代理间的直接通信与 inter-agent 邮件是被**明确排除**
-的设计项，不是待办。
-
-**理由**：当前形态下多 agent 互聊并不好用，**纯浪费 token**。每个 peer 都是完整上下文、
-都自己发 provider 请求，token 成本线性叠加；而它想换来的收益（并行探索）已经被
-4 路 fanout + 保序回填覆盖了。更要命的是它破坏聚合账目——单写者事件日志要求「一个
-seq 权威、一条时间线」，P2P 协作会造出无单一 seq 权威的事件，缓存前缀与归因都会失守。
-
-**代价**：做不了「多个长期 agent 互相对话」的编排范式。目前靠 planning 插件 + `task`
-工具组合替代，够用但不优雅。团队/企业的**共享与协作**需求不在此列——那部分由
-`shadow serve`（多人连同一实例）+ 审计导出 + 配置策略层覆盖。
-
-### 4.3 为什么限制 subagent 并发数目
-
-**取舍**：两层独立闸。工具层 `PARALLEL_LIMIT = 8`（一次批内并发工具执行数），
-子代理层 `Semaphore = 4`（同时在跑的 child loop 数，`[agents] subagent_concurrency`
-可配）。第 5 路**排队**而不是失败，排队有独立限时且不占用运行预算。
-
-**理由**：每个 child 是完整会话、自己发 provider 请求，无界扇出会直接撞 429/TPM 并把
-重试预算烧光。而结果按原始顺序回填、每 child 结果帽 1000 token，所以 20 路扇出不会让
-父的临界路径更快，只会一次性往父上下文里塞 20k token——宁可排队，也不要「看起来并行
-其实全在抢限流」。再叠上单核 4% / 60 MB 的硬件红线。
-
-**代价**：宽幅只读调研（比如一次扫十几个模块）要排队。这是默认值不是硬上限，可配。
-
-### 4.4 为什么主 agent 和子 agent 共用一个模型
-
-**取舍**：子循环直接复用父的 provider 句柄——同一 model、凭据、能力模型
-（context_window / max_output_tokens / 缓存模式 / usage 字段映射）与重试预算。
-agent frontmatter 里的 `model` 键曾在格式中声明但从未接线，2026-09-22 作为六个
-「零消费者」键之一**摘除并改为解析期报错**。唯一的分模型面是 `[compaction] collapse_model`（摘要请求用更便宜的模型）。
-
-**理由**：一个 provider 句柄同时承载模型与一整组缓存/能力参数，换模型 = 换一整套
-能力与缓存命名空间。共用句柄让子会话的前缀、缓存与计量天然一致，也让「子代理结果计入
-父回合聚合预算」这条账目成立。
-
-**代价（这是当前的真实缺口）**：机械型子任务（grep、读文件、格式化）用强模型是浪费。
-补法已经存在——`collapse_model` 证明了「按用途分模型」的通路可行，把它推广到
-`[agents]` 的 per-spec model 覆盖是可做的下一步，代价是要为每个新模型把能力
-（context_window、缓存模式、usage 字段）显式声明，否则缓存与预算算术会静默失真。
-
-### 4.5 为什么用内嵌 Lua，而不是内嵌 QuickJS 或直接调第三方 TS/Python
-
-**取舍**：Lua 5.4 + mlua（`vendored`——Lua 源码编进二进制，不依赖系统 Lua、三平台
-同源）。装载根白名单 `TABLE|STRING|MATH|COROUTINE|UTF8`，io/os/package 从根上不存在；
-per-instruction deadline hook（逐线程，含协程）、`set_memory_limit`（默认 128 MiB /
-30 s）、15 个 `shadow.*` 白名单模块。脚本布局是一模块一目录一 VM，删目录即删模块。
-
-**理由**：单静态二进制 + 零外部运行时。Node/TS 与 Python 要么要求用户装解释器
-（破坏单二进制、多版本漂移、Windows 上尤其糟），要么把解释器也编进去（体积与构建
-复杂度暴涨）。而"跑一个 python/ts 脚本"本来就能做——`bash` 与 `shadow.process`
-已经覆盖了子进程形态。
-
-Lua 相对子进程的**独有**收益在于它不只是"能跑代码"：
-
-- 能注册工具进工具表（模型可见，schema 参与工具表字节稳定性）；
-- hook 能 veto / rewrite 工具调用并结构化返回，子进程只能靠退出码与 stdout；
-- 每次调用零进程启动开销；
-- 能力按 `shadow.*` 白名单授予，而不是整个 OS——这与「危险命令必须可拦」是同一套哲学。
-
-**代价**：Lua 生态比 JS/Python 小，写插件要学 `shadow.*` 而不是随手 `import requests`。
-
-### 4.6 为什么有微压缩
-
-**取舍**：`TIME_BASED_IDLE = 30min` 的空闲微压缩——把最近 `MICRO_KEEP_TOOL_ROUNDS = 5`
-个完整工具轮之外的 `role:"tool"` 消息体替换为占位符，**一条消息都不删**，纯本地执行、
-零 provider 请求。
-
-**理由**：实测构成里 tool_result 是绝对大头（某长会话 user_prompt 1207 B vs
-tool_result 833 KB）。触发点选"空闲 30 分钟"，是因为 PRD 口径认定此时缓存大概率已过期
-——「破前缀」的代价已经付过，把旧工具体清成占位是白捡的 token；热缓存期间不动它才守得
-住 >99.5%。
-
-**为什么不删消息**：删消息会断角色交替、留下孤儿 `tool_result`（直接 400），还会连带
-删掉夹在中间的操作者指令——旧形态正是这么坏的，2026-11-13 才改成占位语义。
-
-**为什么保最近 5 轮**：模型正在用的就是这几轮，全清会逼它重跑工具。这个数字取自
-claude-code 的同一窗口，理由相同。
-
-**代价**：空闲回来后的第一轮必然破一次缓存（但缓存本来已过期）；旧工具输出被占位后，
-模型若要用得重新读文件。
-
-### 4.7 明确不做的红线
-
-以下几条是**产品级硬约束**，不是"暂未实现"：
-
-
-| 不做                                    | 原因                                                                 |
-| ----------------------------------------- | ---------------------------------------------------------------------- |
-| SQLite / 任何嵌入式数据库               | 会话是 append-only JSONL，纯文件即状态；引入库即引入并发写与迁移风险 |
-| 向量 / embedding / 语义检索             | 记忆是结构化 markdown + grep。连 roadmap 也不考虑                    |
-| Ollama / llama.cpp 本地模型             | 全部走云端 API provider，不自研推理引擎                              |
-| OpenAI Responses API（`/v1/responses`） | 只走 `/chat/completions`。这是唯一留了重议口的排除项                 |
+The premise that makes self-hosting work is exactly §1.4 and §2.1: the hit rate is high
+enough that long tasks can afford the tokens; the contract gates are hard enough that a
+model modifying itself does not run the repo into the ground.
 
 ---
 
-## 5. 使用指导目录
+## 3. Bundled skills
 
-完整手册在 **[`doc/manual/`](doc/manual/README.md)**。按主题：
+`skills/` is the **single source of truth** for skills (13 skill directories plus a
+development guide `README.md`). The runtime copy lives in `.shadow/skills/` (in this
+repo it is already a whole-directory symlink to `../skills`).
+
+> Note: `skills/README.md` claims "11 in total", which disagrees with the actual
+> directory entries (13); that document has not been updated yet.
+
+**This directory is not loaded by shadow** — to enable a skill, copy the whole skill
+directory into `<user>/.shadow/skills/<name>/` (user level) or
+`<project>/.shadow/skills/<name>/` (project level, **the project must be trusted**;
+when untrusted, none are collected and only one diagnostic line is shown).
+
+### 3.1 Acting on shadow itself (5)
 
 
-| 文档                                                     | 内容                                                                                                              |
-| ---------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------- |
-| [doc/manual/tui.md](doc/manual/tui.md)                   | TUI 使用与**全部快捷键**：滚动/输入栏编辑/提示历史/面板/子代理视图/中断退出/命令/审批框/提问框                    |
-| [doc/manual/instructions.md](doc/manual/instructions.md) | 指令文件 `AGENTS.md` / `CLAUDE.md`：eager 前缀链与 lazy 尾部通道、`paths` 限定、`@import`、信任门                 |
-| [doc/manual/config.md](doc/manual/config.md)             | `shadow.toml` 怎么配：六层配置、`config --init`、`include.files` 拆分、安全键落点、新建项目或一组文档时的推荐布局 |
-| [doc/manual/compaction.md](doc/manual/compaction.md)     | 压缩与上下文管理：空闲微压缩、分阶段摘要、`/compact [focus]` / `select`、阈值推导                                 |
-| [doc/manual/tools.md](doc/manual/tools.md)               | 全部内建工具的固定插入序、条件工具的可见性、任务列表与提醒、结果三面投影                                          |
-| [doc/manual/webui.md](doc/manual/webui.md)               | `shadow serve` 与浏览器 Web UI：启动、token、`--detach`、能力面与已知边界                                         |
-| [doc/manual/relay.md](doc/manual/relay.md)               | 中继（daemon 模式）：内网实例经公网 relay 给外网浏览器，Noise XX 端到端加密、许可名单、key                        |
-| [doc/manual/sdk-rpc.md](doc/manual/sdk-rpc.md)           | SDK（进程内库）与 `shadow rpc`（进程外 JSON-RPC）：协议、方法、一致性套件                                         |
-| [doc/manual/memory.md](doc/manual/memory.md)             | 跨会话记忆：`MEMORY.md` 索引、主题文件、自动抽取、`/dream`、`/remember`、召回机制                                 |
-| [doc/manual/debug.md](doc/manual/debug.md)               | debug 面：档位、`/debug` 面板、`shadow stats` / `doctor`、incident bundle、栈符号化、`--debug`                    |
-| [doc/manual/sessions.md](doc/manual/sessions.md)         | 会话：JSONL 布局、resume / fork / `/resume` / `/rewind`、`shadow gc`、审计导出                                    |
-| [doc/manual/extensions.md](doc/manual/extensions.md)     | 扩展：Lua 插件、skills、agents、hooks、slash commands、MCP、LSP、配置热重载                                       |
-| [doc/manual/security.md](doc/manual/security.md)         | 安全面：三层权限、危险命令启发式、审批、沙箱、vault、信任门控、提示注入清洗                                       |
-| [doc/manual/ssh-ide.md](doc/manual/ssh-ide.md)           | SSH 远端执行与 IDE 集成（VSCode 扩展、`/ide`、选区上下文）                                                        |
-| [doc/manual/cli.md](doc/manual/cli.md)                   | CLI 参考：全部子命令与全局 flag、退出码、环境变量                                                                 |
-| [doc/manual/contributing.md](doc/manual/contributing.md) | **贡献者指南**：工具链、合约七步、`spec-gate.sh` 四 gate 与三守卫、`shadow-contract` 冻结表面、测试资源回收 |
+| skill            | What it does                                                                                                                  |
+| ---------------- | ----------------------------------------------------------------------------------------------------------------------------- |
+| `shadow-plugin`  | Write/fix a shadow Lua plugin — register a tool, hook, or slash command, read the injected context document, choose the hook event and its return value, use the `shadow.*` stdlib |
+| `cc-plugin-port` | Port a Claude Code plugin to shadow — map each component, and first spell out which CC features have no shadow counterpart   |
+| `skill-creator`  | Create/modify a shadow skill, and measure the description's trigger precision/recall with an eval set                          |
+| `code-review`    | Multi-agent code review: set scope → find candidates → verify each → produce a typed findings report, optionally with `--fix` |
+| `init`           | Create/audit/optimize `AGENTS.md`: six-dimension quality score → report → targeted diff. Includes the semantic differences between shadow and CC instruction files |
 
-只想马上开始：
+### 3.2 Acting on Rust code and general actions (8)
+
+
+| skill                  | What it does                                                     |
+| ---------------------- | ---------------------------------------------------------------- |
+| `rust-guidelines`      | Microsoft-style guidelines you must read before writing any `.rs`; zero warnings, zero errors |
+| `rust-design-patterns` | GoF patterns and Rust idioms/anti-patterns; trait object vs generics vs enums |
+| `rust-concurrency`     | Threads/atomics/async/lock-free data structures/memory ordering/executors/work-stealing |
+| `rust-hex-arch`        | Layered implementation and migration of hexagonal architecture (ports & adapters) |
+| `rust-mlua`            | The entire mlua embedding API surface (including `vendored`, UserData, async) |
+| `python-engineer`      | Python backend: API / async / ORM / queues / testing / performance |
+| `commit`               | Collect git status/diff/branch and produce one commit            |
+| `grilling`             | Press the plan/decision into a design tree round after round with AskUserQuestion |
+
+Most skills are "a `SKILL.md` + a number of on-demand attachments": attachments do
+not enter the context and are only read when the body explicitly names them.
+`rust-concurrency` (41 pieces), `rust-hex-arch` (15 pieces), and `rust-guidelines`
+(12 numbered guidelines) are essentially handbooks rather than prompts.
+
+Which one to use, how to enable them, and how to verify them (structure check +
+trigger eval) are in `skills/README.md`.
+
+---
+
+## 4. Design trade-offs
+
+Each one first states **why this choice**, then **what it costs**. There is no
+zero-cost design decision.
+
+### 4.1 Why git is not embedded
+
+**Trade-off**: no embedded library such as `git2`/`gix`; all git operations go through
+the `bash` tool. The only git-related code at runtime is two `git` subprocesses (the
+footer branch label and the LSP-diagnostics `.gitignore` filter), plus one HEAD stamp
+that **does not spawn a subprocess** (it reads the content of `<gitdir>/HEAD` directly
+as a stability criterion).
+
+**Rationale**: the agent can already run `git`; an embedded library adds no capability,
+only dependencies, size, and three-platform build risk. More importantly, **git
+operations only pass through the permission gate and the dangerous-command heuristics
+when they go through `bash`**. The `dangerous-caution` plugin intercepts exactly this
+surface — commands like `git checkout <path>` (which restores from the index rather
+than HEAD) that silently revert changes; an embedded library would instead bypass the
+approval surface and turn dangerous operations into unstoppable in-process direct
+calls.
+
+**Cost**: no built-in diff review panel or structured commit objects; the output is
+unstructured text, and the model has to read the diff itself.
+
+### 4.2 Why there is no team mode yet
+
+**Trade-off**: v1 does not implement multi-agent collaboration/team mode. The current
+collaboration model is "one parent-child line, siblings isolated, relayed only through
+the parent" — subagents cannot talk to each other directly, the parent only receives
+1000-token results; attribution relies on the `origin.subagent_id` field on a single
+JSONL line. Direct subagent-to-subagent communication and inter-agent mail are a
+**deliberately excluded** design item, not a to-do.
+
+**Rationale**: in the current shape, letting multiple agents chat is not very useful
+and is **pure token waste**. Each peer is a full context and issues its own provider
+requests, so token cost adds up linearly; the benefit it tries to buy (parallel
+exploration) is already covered by 4-way fanout + in-order backfill. Worse, it breaks
+the aggregate accounting — the single-writer event log requires "one seq authority,
+one timeline", and P2P collaboration creates events with no single seq authority,
+breaking both cache prefix and attribution.
+
+**Cost**: it cannot do the orchestration paradigm of "multiple long-lived agents
+conversing with each other". Today the planning plugin + the `task` tool combination
+substitutes for it; usable but not elegant. Team/enterprise **sharing and
+collaboration** needs are not part of this — that part is covered by `shadow serve`
+(several people connected to one instance) + audit export + the config policy layer.
+
+### 4.3 Why the subagent concurrency count is limited
+
+**Trade-off**: two independent gates. At the tool layer, `PARALLEL_LIMIT = 8` (the
+number of concurrent tool executions within one batch); at the subagent layer,
+`Semaphore = 4` (the number of child loops running simultaneously, configurable via
+`[agents] subagent_concurrency`). The 5th slot **queues** rather than fails, and
+queuing has its own independent timeout and does not consume the run budget.
+
+**Rationale**: each child is a full session and issues its own provider requests, so
+unbounded fanout runs straight into 429/TPM and burns through the retry budget. And
+since results are backfilled in original order with each child's result capped at 1000
+tokens, 20-way fanout does not make the parent's critical path faster — it only stuffs
+20k tokens into the parent context at once. Better to queue than to "look parallel
+while everything is actually fighting the rate limit". On top of that is the hardware
+red line of single-core 4% / 60 MB.
+
+**Cost**: wide read-only research (say, scanning a dozen modules at once) has to queue.
+This is a default, not a hard cap; it is configurable.
+
+### 4.4 Why the main agent and subagents share one model
+
+**Trade-off**: the child loop directly reuses the parent's provider handle — the same
+model, credentials, capability model (context_window / max_output_tokens / cache mode /
+usage field mapping), and retry budget. The `model` key in agent frontmatter was once
+declared in the format but never wired up; on 2026-09-22 it was **removed and changed to
+a parse-time error** as one of six "zero-consumer" keys. The only per-model surface is
+`[compaction] collapse_model` (the summary request uses a cheaper model).
+
+**Rationale**: a provider handle carries both the model and a whole set of
+cache/capability parameters; changing the model = changing the whole set of
+capabilities and the cache namespace. Sharing the handle makes the child session's
+prefix, cache, and accounting naturally consistent, and makes the accounting rule
+"subagent results count toward the parent turn's aggregate budget" hold.
+
+**Cost (this is a real current gap)**: mechanical subtasks (grep, reading files,
+formatting) waste a strong model. The remedy already exists — `collapse_model` proved
+that "per-purpose model selection" is viable; generalizing it to per-spec model
+overrides under `[agents]` is the doable next step, at the cost of having to explicitly
+declare the capabilities (context_window, cache mode, usage fields) for each new model,
+or the cache and budget arithmetic will silently drift.
+
+### 4.5 Why embedded Lua, rather than embedded QuickJS or calling third-party TS/Python directly
+
+**Trade-off**: Lua 5.4 + mlua (`vendored` — the Lua sources are compiled into the
+binary, no system Lua dependency, same source for three platforms). The load-root
+whitelist is `TABLE|STRING|MATH|COROUTINE|UTF8`; io/os/package do not exist from the
+root; a per-instruction deadline hook (per thread, including coroutines),
+`set_memory_limit` (default 128 MiB / 30 s), and 15 whitelisted `shadow.*` modules.
+The script layout is one module per directory per VM; deleting the directory deletes
+the module.
+
+**Rationale**: a single static binary + zero external runtime. Node/TS and Python
+either require users to install an interpreter (breaking the single binary, version
+drift, especially bad on Windows), or require bundling the interpreter too (size and
+build complexity explode). And "running a python/ts script" is already possible —
+`bash` and `shadow.process` already cover the subprocess shape.
+
+Lua's **unique** advantage over subprocesses is that it is not just "able to run code":
+
+- it can register tools into the tool table (visible to the model, and the schema
+  participates in tool-table byte stability);
+- hooks can veto / rewrite tool calls and return structured results, whereas a
+  subprocess can only rely on exit codes and stdout;
+- zero process-startup overhead per call;
+- capabilities are granted via the `shadow.*` whitelist rather than the whole OS —
+  the same philosophy as "dangerous commands must be interceptable".
+
+**Cost**: the Lua ecosystem is smaller than JS/Python, and writing plugins means
+learning `shadow.*` rather than casually `import requests`.
+
+### 4.6 Why micro-compaction exists
+
+**Trade-off**: `TIME_BASED_IDLE = 30min` idle micro-compaction — it replaces the body
+of `role:"tool"` messages outside the most recent `MICRO_KEEP_TOOL_ROUNDS = 5` complete
+tool rounds with a placeholder, **deleting not a single message**, executed purely
+locally with zero provider requests.
+
+**Rationale**: in the measured composition, tool_result is by far the largest part (in
+one long session, user_prompt 1207 B vs tool_result 833 KB). The trigger point is
+chosen as "30 minutes of idleness" because the PRD holds that the cache is most likely
+already expired at that point — the cost of "breaking the prefix" has already been
+paid, so clearing old tool bodies into placeholders is free tokens; leaving it alone
+during a hot cache is what keeps the >99.5%.
+
+**Why not delete messages**: deleting messages breaks role alternation, leaves orphan
+`tool_result` (a direct 400), and also deletes operator instructions wedged in between
+— the old shape was broken exactly this way, and it was only changed to placeholder
+semantics on 2026-11-13.
+
+**Why keep the most recent 5 rounds**: these are exactly the rounds the model is using;
+clearing all would force it to re-run tools. This number is taken from claude-code's
+identical window, for the same reason.
+
+**Cost**: the first round after returning from idle necessarily breaks the cache once
+(but the cache was already expired); once old tool output is placeholder-ized, the
+model has to re-read files if it needs them.
+
+### 4.7 Red lines we explicitly do not cross
+
+The following are **product-level hard constraints**, not "not implemented yet":
+
+
+| Not done                                 | Reason                                                                 |
+| ---------------------------------------- | ---------------------------------------------------------------------- |
+| SQLite / any embedded database           | Sessions are append-only JSONL; files are the state; introducing a library imports concurrent-write and migration risk |
+| Vector / embedding / semantic retrieval  | Memory is structured markdown + grep. Not even the roadmap considers it |
+| Ollama / llama.cpp local models          | Everything goes through cloud API providers; we do not build our own inference engine |
+| OpenAI Responses API (`/v1/responses`)   | Only `/chat/completions`. This is the only excluded item with a window left open for reconsideration |
+
+---
+
+## 5. Usage guide index
+
+The full manual is in **[`doc/manual/`](doc/manual/README.md)**. By topic:
+
+
+| Document                                                 | Contents                                                                                                            |
+| -------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------- |
+| [doc/manual/tui.md](doc/manual/tui.md)                   | TUI usage and **all keybindings**: scrolling / input editing / prompt history / panels / subagent view / interrupt and exit / commands / approval box / question box |
+| [doc/manual/instructions.md](doc/manual/instructions.md) | Instruction files `AGENTS.md` / `CLAUDE.md`: eager prefix chain and lazy tail channel, `paths` restriction, `@import`, trust gate |
+| [doc/manual/config.md](doc/manual/config.md)             | How to configure `shadow.toml`: six-layer config, `config --init`, `include.files` splitting, security-key placement, recommended layout for a new project or a group of documents |
+| [doc/manual/compaction.md](doc/manual/compaction.md)     | Compaction and context management: idle micro-compaction, phased summaries, `/compact [focus]` / `select`, threshold derivation |
+| [doc/manual/tools.md](doc/manual/tools.md)               | Fixed insertion order of all built-in tools, visibility of conditional tools, task list and reminders, tool-result three-face projection |
+| [doc/manual/webui.md](doc/manual/webui.md)               | `shadow serve` and the browser Web UI: startup, token, `--detach`, capability surface and known boundaries |
+| [doc/manual/relay.md](doc/manual/relay.md)               | Relay (daemon mode): an intranet instance relayed through a public relay to an external browser, Noise XX end-to-end encryption, allowlist, key |
+| [doc/manual/sdk-rpc.md](doc/manual/sdk-rpc.md)           | SDK (in-process library) and `shadow rpc` (out-of-process JSON-RPC): protocol, methods, consistency suite |
+| [doc/manual/memory.md](doc/manual/memory.md)             | Cross-session memory: `MEMORY.md` index, topic files, automatic extraction, `/dream`, `/remember`, recall mechanism |
+| [doc/manual/debug.md](doc/manual/debug.md)               | Debug surface: levels, `/debug` panel, `shadow stats` / `doctor`, incident bundle, stack symbolization, `--debug` |
+| [doc/manual/sessions.md](doc/manual/sessions.md)         | Sessions: JSONL layout, resume / fork / `/resume` / `/rewind`, `shadow gc`, audit export |
+| [doc/manual/extensions.md](doc/manual/extensions.md)     | Extensions: Lua plugins, skills, agents, hooks, slash commands, MCP, LSP, config hot reload |
+| [doc/manual/security.md](doc/manual/security.md)         | Security surface: three-layer permissions, dangerous-command heuristics, approval, sandbox, vault, trust gate, prompt-injection sanitizing |
+| [doc/manual/ssh-ide.md](doc/manual/ssh-ide.md)           | SSH remote execution and IDE integration (VSCode extension, `/ide`, selection context) |
+| [doc/manual/cli.md](doc/manual/cli.md)                   | CLI reference: all subcommands and global flags, exit codes, environment variables |
+| [doc/manual/contributing.md](doc/manual/contributing.md) | **Contributor guide**: toolchain, the seven contract steps, the four gates and three guards of `spec-gate.sh`, `shadow-contract` frozen surfaces, test resource reclamation |
+
+Want to start right now:
 
 ```bash
-cargo build --release            # 或装静态版 target=x86_64-unknown-linux-musl
-cd your-project && shadow        # 交互 TUI，按 ? 看快捷键
-shadow config --init             # 生成带注释的 shadow.toml
+cargo build --release            # or install the static build with target=x86_64-unknown-linux-musl
+cd your-project && shadow        # interactive TUI, press ? for keybindings
+shadow config --init             # generate an annotated shadow.toml
 ```
 
 ---
 
-## 6. 后续计划
+## 6. Future plans
 
 ### 6.1 worktree
 
-把「一次任务一个 git worktree」做成内建能力：agent 在独立 worktree 里改代码，主工作树
-保持干净，多任务并行时不互相打架，完成后由人决定是否合回。所需的事件面
-（`worktree_create` / `worktree_remove`）已在 hooks 事件表里预留为 roadmap。
+Make "one git worktree per task" a built-in capability: the agent modifies code in a
+separate worktree, keeps the main working tree clean, and does not clash when multiple
+tasks run in parallel; after completion a human decides whether to merge back. The
+needed event surface (`worktree_create` / `worktree_remove`) is already reserved as a
+roadmap item in the hooks event table.
 
-### 6.2 workflow（声明式多步编排）
+### 6.2 workflow (declarative multi-step orchestration)
 
-把一串 agent 步骤写成声明式配置后自动执行——阶段、依赖、每步的 agent/工具面、失败与
-人工介入点都在配置里表达，而不是靠模型即兴串联 `task` 调用。目标是让「可重复的多步
-流程」与「一次性的探索」分开：后者继续用对话，前者应该可评审、可版本化、可重放。
+Write a chain of agent steps as declarative configuration and then run it
+automatically — stages, dependencies, each step's agent/tool surface, and failure and
+human-intervention points are all expressed in configuration, rather than the model
+improvising `task` calls in a chain. The goal is to separate "a repeatable multi-step
+flow" from "a one-off exploration": the latter continues to use conversation, while the
+former should be reviewable, versionable, and replayable.
 
-这两项之外，尚未实现的 PRD roadmap 项（IDE 之外的移动 App、SSO/RBAC、插件 marketplace、
-L10n、macOS/Windows 沙箱强化等）在 `doc/prd-non-v1-inventory.md` 里逐条记账。
-
----
-
-## 7. 参考项目
-
-shadow 的设计是在读透几个同类实现之后做的取舍，**不是照抄**。主要来源：
-
-
-| 项目                                                     | 借鉴了什么                                                                                                                   | 明确没借鉴                                                                     |
-| ---------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------ | -------------------------------------------------------------------------------- |
-| pi                                                       | 前缀纪律（系统提示冻结、工具表稳定、每请求至多一个消息级 marker）、三断点模式、会话树 JSONL、极简核心能力外置                | jiti 热加载 TS 扩展（改 Lua）、Bun 运行时                                      |
-| Claude Code                                              | 缓存分块与门闩（latch）、fork 共享前缀的压缩、破缓存检测、skills/agents 格式、auto-memory 与 dream、hooks 事件表             | 闭源扩展机制；`skill_listing` 增量注入（改为静态 `<available_skills>` 快照层） |
-| [codex](https://github.com/openai/codex)                 | 重度 crate 模块化、分层执行策略（execpolicy + 危险命令启发式）、压缩作为一等公民轮次、工具编排四层、子代理结果 1000-token 帽 | Responses API 传输层、SQLite 状态库（改纯文件）                                |
-| [agent-spec](https://github.com/ZhangHanDong/agent-spec) | 整个合约驱动开发流程的工具底座（lint / lifecycle / guard / stamp）                                                           | ——                                                                           |
-
-第三方分析读物（同样影响过设计决策）：
-
-- 张汉东《pi 的设计艺术：构建生产级 Coding Agent》——极简核心/能力外置、组合而非内建；
-- 张汉东《驾驭工程：从 Claude Code 到 AI 编码》——提示注入、微压缩、CLAUDE.md 指令
-  文件、Feature Flags、Effort。
-
-逐条对照的取证记录在 `doc/reference/`（压缩机制、记忆机制、提示机制、检查点、
-LSP 等各有一份三家对照表，全部 file:line 引用）。
+Beyond these two, the PRD roadmap items not yet implemented (a mobile app beyond the
+IDE, SSO/RBAC, a plugin marketplace, L10n, macOS/Windows sandbox hardening, etc.) are
+itemized in `doc/prd-non-v1-inventory.md`.
 
 ---
 
-## 8. 仓库导览
+## 7. Reference projects
+
+shadow's design is a set of trade-offs made after reading several peer implementations
+thoroughly, **not copying**. Main sources:
 
 
-| 路径                      | 内容                                                                  |
-| --------------------------- | ----------------------------------------------------------------------- |
-| `crates/`                 | 32 个 crate，每个有 `CLAUDE.md`（动它之前先读）                       |
-| `specs/generated/`        | 32 份活合约，一 crate 一份，1271 个场景                               |
-| `knowledge/requirements/` | EARS 需求文档                                                         |
-| `skills/`                 | skill 唯一真源（13 个 skill）                                         |
-| `doc/`                    | `prd.md`（需求）→ `hld.md`（架构定案）→ `dev-plan.md`（权威进度源） |
-| `doc/manual/`             | 使用手册（见 §5）                                                    |
-| `doc/reference/`          | 与同类项目的逐条对照取证                                              |
-| `docs/protocol/`          | 进程外协议规范（语言无关）                                            |
-| `scripts/spec-gate.sh`    | 四 gate + 三结构守卫                                                  |
+| Project                                                  | What was borrowed                                                                                                            | What was explicitly not borrowed                                              |
+| -------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------- |
+| pi                                                       | Prefix discipline (system prompt frozen, tool table stable, at most one message-level marker per request), three-breakpoint mode, session-tree JSONL, minimal core with capabilities externalized | jiti hot-loading TS extensions (changed to Lua), the Bun runtime |
+| Claude Code                                              | Cache chunking and latch, fork-shared-prefix compaction, cache-break detection, skills/agents format, auto-memory and dream, hooks event table | Closed-source extension mechanism; `skill_listing` incremental injection (changed to a static `<available_skills>` snapshot layer) |
+| [codex](https://github.com/openai/codex)                 | Heavy crate modularization, layered execution policy (execpolicy + dangerous-command heuristics), compaction as a first-class turn, four-layer tool orchestration, subagent-result 1000-token cap | Responses API transport layer, SQLite state store (changed to pure files) |
+| [agent-spec](https://github.com/ZhangHanDong/agent-spec) | The entire tool foundation of the contract-driven development flow (lint / lifecycle / guard / stamp)                        | ——                                                                            |
 
-常用命令：
+Third-party analytical reading (which also influenced design decisions):
+
+- Zhang Handong's "The Art of Designing pi: Building a Production-Grade Coding
+  Agent" — minimal core / capabilities externalized, composition rather than built-in;
+- Zhang Handong's "Harness Engineering: From Claude Code to AI Coding" — prompt
+  injection, micro-compaction, the CLAUDE.md instruction file, Feature Flags, Effort.
+
+Item-by-item comparison evidence is in `doc/reference/` (compaction mechanism, memory
+mechanism, prompt mechanism, checkpoint, LSP, etc., each with a three-way comparison
+table, all cited with file:line).
+
+---
+
+## 8. Repository tour
+
+
+| Path                      | Contents                                                              |
+| ------------------------- | --------------------------------------------------------------------- |
+| `crates/`                 | 32 crates, each with a `CLAUDE.md` (read it before touching it)       |
+| `specs/generated/`        | 32 live contracts, one per crate, 1271 scenarios                      |
+| `knowledge/requirements/` | EARS requirement documents                                            |
+| `skills/`                 | The single source of truth for skills (13 skills)                     |
+| `doc/`                    | `prd.md` (requirements) → `hld.md` (architecture decisions) → `dev-plan.md` (authoritative progress source) |
+| `doc/manual/`             | Usage manual (see §5)                                                 |
+| `doc/reference/`          | Item-by-item comparison evidence against peer projects                |
+| `docs/protocol/`          | Out-of-process protocol specification (language-agnostic)             |
+| `scripts/spec-gate.sh`    | Four gates + three structure guards                                   |
+
+Common commands:
 
 ```bash
-cargo build --workspace          # 需要先有可用的 target 目录
-cargo test --workspace
-cargo clippy --workspace --all-targets    # 零警告是硬性标准
+cargo build --workspace          # requires a usable target directory first
+cargo test --workspace           # local: EVERY test, browser suites included (needs chromium)
+cargo clippy --workspace --all-targets    # zero warnings is a hard standard
 cargo fmt --check
 agent-spec lint --min-score 0.7 specs/generated/*.spec.md
-bash scripts/spec-gate.sh --staged        # 四 gate + 三结构守卫（秒级、无 cargo）
-bash scripts/spec-gate.sh --full          # 加上 audit（CI 口径）
+bash scripts/spec-gate.sh --staged        # four gates + three structure guards (seconds, no cargo)
+bash scripts/spec-gate.sh --full          # plus audit
 ```
 
-> `spec-gate.sh` 只做**静态网**（秒级、不跑 cargo）。全量验证走
-> `agent-spec lifecycle` 与 `cargo test --workspace`，不在这个脚本里。
+> `spec-gate.sh` only does the **static net** (seconds, no cargo). Full verification
+> goes through `agent-spec lifecycle` and `cargo test --workspace`, not this script.
+>
+> **CI split.** The four browser test binaries (`shadow-server::webui_e2e`,
+> `shadow-cli::webui_smoke`, `shadow-cli::webui_real_model_smoke`,
+> `shadow-webui::markdown_e2e`) do not run on every push: they need a real Chromium
+> and their screenshot baseline depends on the host font stack, so a default runner
+> would report a guaranteed failure rather than a signal. `.config/nextest.toml` splits
+> them — the `ci` profile runs everything headless, the `browser` profile runs exactly
+> those four, and a scheduled workflow runs the latter nightly. **Locally, plain
+> `cargo test --workspace` still runs all of them.**
 
 ---
 
-## 许可
+## License
 
-Apache-2.0（单一许可，不做双许可）
+Apache-2.0 (a single license, no dual licensing)

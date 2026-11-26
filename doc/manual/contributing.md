@@ -102,7 +102,16 @@ bash scripts/spec-gate.sh --full     # CI：加上 agent-spec audit
 ### 4.2 pre-commit 与 CI
 
 - `.githooks/pre-commit` 只跑 `--staged`：它是「spec 文档假绿」的**静态网**，不做全量验证。
-- CI（`.github/workflows/spec.yml`）跑 `--full` + `cargo test --workspace --quiet`。
+- CI（`.github/workflows/spec.yml`）分三个 job：
+  - `spec-gates`：`spec-gate.sh --full`（四 gate + audit + 三结构守卫，秒级）。
+  - `test`：`fmt --check` + `clippy -D warnings` + `cargo nextest run --workspace --profile ci`
+    + `cargo test --workspace --doc`（nextest 不跑 doctest，所以单独一步）。
+  - `webui-browser`：仅 `schedule`（每日）与 `workflow_dispatch` 触发，跑真浏览器套件。
+- **四个浏览器测试二进制在 CI 的 `test` job 里被排除**（`.config/nextest.toml` 的 `ci`
+  profile）：它们要真 Chromium，且截图基线依赖宿主字体栈，在默认 runner 上是必然红而非信号。
+  排除发生在 **CI 调用层**，不是给测试加 `#[ignore]`——两个截图测试是
+  `specs/generated/shadow-server.spec.md` 的合约见证，`#[ignore]` 会让本地 lifecycle 把它们
+  算成 skipped（=not passing）。**本地 `cargo test` 照常跑全部浏览器测试**，不受影响。
 - **全量验证（`cargo test` / `clippy` / `lifecycle`）由提交者在提交流程里先行跑过**，
   hook 不重复。别指望 hook 替你跑测试。
 
