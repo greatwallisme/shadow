@@ -156,12 +156,18 @@ pub const REMINDER_CLOSE: &str = "\n</system-reminder>";
 ///
 /// The producer's stem is removed with the envelope, and the label it carried
 /// is returned so the caller can render it as attribution rather than read it
-/// out of a sentence fragment. Three stems exist, one per injection face:
+/// out of a sentence fragment. Four stem shapes exist across the injection
+/// faces:
 ///
 /// - `hook feedback from <label> hook:<body>` — the `post_tool_use` attachment;
-/// - `hook context from <label>:<body>` — the continuation / subagent faces;
-/// - `<path>:<body>` — the lazy instruction channel, whose attribution IS the
-///   file path the model was handed.
+/// - `hook context from <label> hook:<body>` — the stop / subagent
+///   continuation faces;
+/// - `hook context from <label>:<body>` — the `user_prompt_submit`
+///   additional-context face (bare colon), whose body has NO blank-line
+///   separator (a single newline), so it must not fall through to the
+///   lazy-channel `:\n` form;
+/// - `<path>:\n\n<body>` — the lazy instruction channel, whose attribution IS
+///   the file path the model was handed.
 ///
 /// Text carrying no envelope returns `(None, text)` unchanged, so a body that
 /// merely MENTIONS `<system-reminder>` is never mutilated. `label` is `None`
@@ -188,9 +194,15 @@ pub fn display_reminder_body(text: &str) -> (Option<String>, String) {
                 )
             })
     } else if let Some(after) = rest.strip_prefix(HOOK_CONTEXT_STEM) {
-        // The continuation face spells the stem `… from <label> hook:` — the
-        // same ` hook:` suffix the feedback face uses — so both are tried
-        // before the bare `: ` form an in-code label would produce.
+        // Two producers share this stem. The continuation / subagent face
+        // spells it `… from <label> hook:`; the `user_prompt_submit`
+        // additional-context face spells it `… from <label>:<body>` (colon,
+        // no space — `hooks.rs`). The ` hook:` suffix is tried first, then the
+        // bare first COLON. The first colon is the label/body delimiter for
+        // every label the current loader produces (`module#hook`, `config`),
+        // so splitting there is exact; the old `": "` probe required a space
+        // the additional-context producer never emits, and silently latched
+        // onto a colon INSIDE the body instead.
         if let Some(at) = after.find(HOOK_FEEDBACK_SUFFIX) {
             (
                 Some(after[..at].to_owned()),
@@ -199,10 +211,10 @@ pub fn display_reminder_body(text: &str) -> (Option<String>, String) {
                     .unwrap_or_default(),
             )
         } else {
-            after.find(": ").map_or((None, after), |at| {
+            after.find(':').map_or((None, after), |at| {
                 (
                     Some(after[..at].to_owned()),
-                    after.get(at + 2..).unwrap_or_default(),
+                    after.get(at + 1..).unwrap_or_default(),
                 )
             })
         }
@@ -257,6 +269,18 @@ mod tests {
         let (label, body) = display_reminder_body(&continuation);
         assert_eq!(label.as_deref(), Some("stop-gate"));
         assert_eq!(body, "the plan is incomplete");
+
+        // The `user_prompt_submit` additional-context face spells the SAME
+        // stem with a bare `:` (no space) — the shape a live
+        // `skill-forced-eval` injection carried. Splitting at the FIRST colon
+        // must keep the whole label (`module#hook`) and the body's own colons.
+        let additional = format!(
+            "{REMINDER_OPEN}hook context from skill-forced-eval#forced-eval:\
+             INSTRUCTION: MANDATORY SEQUENCE{REMINDER_CLOSE}"
+        );
+        let (label, body) = display_reminder_body(&additional);
+        assert_eq!(label.as_deref(), Some("skill-forced-eval#forced-eval"));
+        assert_eq!(body, "INSTRUCTION: MANDATORY SEQUENCE");
 
         let lazy = format!("{REMINDER_OPEN}/repo/AGENTS.md:\n\nrules body{REMINDER_CLOSE}");
         let (label, body) = display_reminder_body(&lazy);

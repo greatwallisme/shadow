@@ -605,12 +605,23 @@ fn feedback_attribution(
     summary: &shadow_hooks::HookRunSummary,
     hook_event: shadow_hooks::HookEvent,
 ) -> String {
-    let announcer = summary.executions.iter().find(|execution| {
-        matches!(
-            execution.status,
-            shadow_hooks::HookStatus::Blocked { .. } | shadow_hooks::HookStatus::Failed { .. }
-        )
-    });
+    // Blocked FIRST, then Failed/TimedOut, both by registration order — the
+    // documented selection (and `denial_reason`'s). A single pass over
+    // `Blocked | Failed` would let an earlier-registered `Failed` hook win over
+    // the `Blocked` execution that actually announced the feedback, naming the
+    // wrong plugin on the timeline.
+    let announcer = summary
+        .executions
+        .iter()
+        .find(|execution| matches!(execution.status, shadow_hooks::HookStatus::Blocked { .. }))
+        .or_else(|| {
+            summary.executions.iter().find(|execution| {
+                matches!(
+                    execution.status,
+                    shadow_hooks::HookStatus::Failed { .. } | shadow_hooks::HookStatus::TimedOut
+                )
+            })
+        });
     announcer.map_or_else(
         || hook_event.as_str().to_owned(),
         |execution| execution_label(execution, hook_event).to_owned(),
@@ -1533,5 +1544,88 @@ impl AgentLoop {
     #[must_use]
     pub fn hook_diagnostics(&self) -> Vec<String> {
         self.hook_plane.diagnostics()
+    }
+}
+
+#[cfg(test)]
+mod attribution_tests {
+    //! `feedback_attribution` selection: the announcing (`Blocked`) execution
+    //! outranks an earlier-registered `Failed`/`TimedOut` one, so the timeline
+    //! names the plugin that actually spoke rather than a bystander that
+    //! happened to fail first. A single `Blocked | Failed` pass would pick
+    //! whichever came first in registration order.
+
+    use shadow_hooks::{
+        HookDecision, HookEvent, HookExecution, HookRunSummary, HookStatus, Rewakes,
+    };
+
+    fn summary(executions: Vec<HookExecution>) -> HookRunSummary {
+        HookRunSummary {
+            executions,
+            decision: HookDecision::Feedback(String::new()),
+            rewakes: Rewakes::new(),
+        }
+    }
+
+    fn execution(status: HookStatus, label: &str) -> HookExecution {
+        HookExecution {
+            event: HookEvent::PostToolUse,
+            kind: "command",
+            matcher: None,
+            status,
+            label: label.to_owned(),
+            duration: None,
+        }
+    }
+
+    #[test]
+    fn test_feedback_attribution_prefers_the_blocked_announcer_over_an_earlier_failure() {
+        // A failed hook registered FIRST, the announcer SECOND. The single
+        // `Blocked | Failed` pass would return the failed one ("lint"); the
+        // fix returns the blocked announcer ("code-quality#scan").
+        let summary = summary(vec![
+            execution(
+                HookStatus::Failed {
+                    message: "boom".to_owned(),
+                },
+                "lint",
+            ),
+            execution(
+                HookStatus::Blocked {
+                    reason: Some("check the diff".to_owned()),
+                },
+                "code-quality#scan",
+            ),
+        ]);
+        assert_eq!(
+            super::feedback_attribution(&summary, HookEvent::PostToolUse),
+            "code-quality#scan",
+            "the announcing hook wins over an earlier-registered failure"
+        );
+    }
+
+    #[test]
+    fn test_feedback_attribution_falls_back_to_timed_out_then_event_name() {
+        // No `Blocked`: the first `Failed`/`TimedOut` supplies the label.
+        let timed_out = summary(vec![execution(HookStatus::TimedOut, "slow-hook")]);
+        assert_eq!(
+            super::feedback_attribution(&timed_out, HookEvent::PostToolUse),
+            "slow-hook",
+            "a timed-out execution still names the culprit"
+        );
+        // Nothing announced or failed: fall back to the event name rather
+        // than blaming no hook in particular.
+        let ran = summary(vec![execution(
+            HookStatus::Ran {
+                exit_code: Some(0),
+                stdout: String::new(),
+            },
+            "clean",
+        )]);
+        assert_eq!(
+            super::feedback_attribution(&ran, HookEvent::PostToolUse),
+            "post_tool_use",
+            "no announcer falls back to the lifecycle event name"
+        );
     }
 }

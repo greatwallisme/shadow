@@ -418,7 +418,18 @@
         label = afterContext.slice(0, ctxAt);
         body = afterContext.slice(ctxAt + hookSuffix.length);
       } else {
-        body = afterContext;
+        // The `user_prompt_submit` additional-context face spells the stem
+        // `… from <label>:<body>` (colon, no space). Split at the FIRST colon:
+        // that is the label/body delimiter for every current label
+        // (`module#hook`, `config`), so the body's own colons survive. Mirrors
+        // the Rust `display_reminder_body` exactly.
+        var colon = afterContext.indexOf(":");
+        if (colon >= 0) {
+          label = afterContext.slice(0, colon);
+          body = afterContext.slice(colon + 1);
+        } else {
+          body = afterContext;
+        }
       }
     } else {
       // The lazy instruction channel: `<path>:\n\n<body>`.

@@ -94,10 +94,11 @@ satisfies: [REQ-SHADOW-017-PROTO, REQ-SHADOW-041-PROTOCOL, REQ-SHADOW-043-PROTOC
     过滤: test_display_reminder_body_handles_context_and_lazy_stems
     过滤: test_display_reminder_body_passes_through_unwrapped_text
     层级: 单元
-  假设 三种注入面各自的正文（`hook feedback from <标签> hook:`、`hook context from <标签> hook:`、懒加载指令的 `<路径>:\n\n`），以及一段仅提及该标签但未被包裹的普通文本
+  假设 四种注入面各自的正文（`hook feedback from <标签> hook:`、`hook context from <标签> hook:`、`hook context from <标签>:<正文>`（无空格冒号，user_prompt_submit 追加上下文面）、懒加载指令的 `<路径>:\n\n`），以及一段仅提及该标签但未被包裹的普通文本
   当 经 `display_reminder_body` 投影为操作者视图
   那么 以下各条同时成立：
-    - 三种 stem 都解析出各自的归因标签，正文去掉 stem 与首尾空白后逐字保留
+    - 四种 stem 都解析出各自的归因标签，正文去掉 stem 与首尾空白后逐字保留
+    - 无空格冒号的追加上下文面在第一个冒号处切分：标签保留完整（含 `#`），正文自身的冒号不被误当分隔符而截断
     - 信封两端（`<system-reminder>` 与 `</system-reminder>`）不残留在正文里
     - 未被包裹的文本原样返回且归因为 `None`——只提及标签不等于被包裹，不以形状猜测去改动
 

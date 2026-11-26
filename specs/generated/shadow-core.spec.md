@@ -3373,7 +3373,7 @@ remote control、SDK 全是它的**投影**——所以这个 crate 里不能有
   假设 post_tool_use feedback 落 HookContextInjected 事件：带归因标签的 post_tool_use hook 公告 blocked+reason；TaskCompleted 仅状态迁移时 fire：任务已处 completed；恢复压缩轮 fire pre_compact：198 溢出恢复触发全量压缩轮且装 pre_compact hook
   当 post_tool_use feedback 落 HookContextInjected 事件：feedback 附加到该工具结果；TaskCompleted 仅状态迁移时 fire：TaskUpdate 再次置 completed 且成功；恢复压缩轮 fire pre_compact：恢复轮运行
   那么 以下各条同时成立：
-    - post_tool_use feedback 落 HookContextInjected 事件：同批发射 `HookContextInjected` 事件（会话 JSONL 可查、 resume 重建可见），其 `hook` 字段是该钩子的归因标签而非生命周期事件名——事件名是时间线行上已有的信息，且同一事件上的每个插件都会撞成同一个名字，操作者据此无法分辨是哪个插件说了话
+    - post_tool_use feedback 落 HookContextInjected 事件：同批发射 `HookContextInjected` 事件（会话 JSONL 可查、 resume 重建可见），其 `hook` 字段是该钩子的归因标签而非生命周期事件名——事件名是时间线行上已有的信息，且同一事件上的每个插件都会撞成同一个名字，操作者据此无法分辨是哪个插件说了话；而 `event` 字段仍是该钩子所挂的生命周期事件（`post_tool_use`），不得被标签顶替——审计面据此渲染 `… {hook} on {event}`，两字段同值即丢失生命周期事件
     - TaskCompleted 仅状态迁移时 fire：task_completed 零 fire；对照先 in_progress 再 completed 恰 fire 一次
     - 恢复压缩轮 fire pre_compact：pre_compact fire 恰一次（message=auto recovery）
 

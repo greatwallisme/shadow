@@ -9502,7 +9502,12 @@ async fn test_post_tool_use_feedback_persisted_as_event() {
     let record = events
         .iter()
         .find_map(|e| match &e.kind {
-            EventKind::HookContextInjected { hook, content, .. } => Some((hook, content)),
+            EventKind::HookContextInjected {
+                hook,
+                event,
+                content,
+                ..
+            } => Some((hook, event, content)),
             _ => None,
         })
         .expect("the feedback record rides the stream");
@@ -9514,10 +9519,18 @@ async fn test_post_tool_use_feedback_persisted_as_event() {
         record.0, "post_tool_use",
         "the event name never stands in for the hook's identity"
     );
+    // The `event` field stays the LIFECYCLE event the hook was attached to
+    // (its documented meaning — the audit projection prints `… {hook} on
+    // {event}`). Stamping the label into BOTH fields lost the lifecycle event
+    // entirely: the audit line read `… on code-quality#scan`.
+    assert_eq!(
+        record.1, "post_tool_use",
+        "the event field keeps the lifecycle event, not the plugin label"
+    );
     assert!(
-        record.1.contains("check the diff"),
+        record.2.contains("check the diff"),
         "the record carries what the hook said: {}",
-        record.1
+        record.2
     );
 }
 

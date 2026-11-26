@@ -1117,6 +1117,28 @@ fn test_reminder_header_path_flattened() {
 }
 
 #[test]
+fn test_reminder_envelope_matches_protocol_copy() {
+    // `shadow-protocol` carries its own copy of the envelope halves so a
+    // renderer (the TUI, via `display_reminder_body`) can strip the envelope
+    // without depending on this instruction layer. Its doc comment CLAIMS a
+    // test pins the two spellings equal; this is that test — without it the
+    // copy could silently drift and the renderer would stop recognizing a
+    // body this crate produces. `shadow-instructions` already depends on
+    // `shadow-protocol`, so the pin lives here (the reverse dep would be a
+    // cycle).
+    assert_eq!(
+        crate::REMINDER_OPEN,
+        shadow_protocol::REMINDER_OPEN,
+        "the opener spelling must stay byte-identical across the two crates"
+    );
+    assert_eq!(
+        crate::REMINDER_CLOSE,
+        shadow_protocol::REMINDER_CLOSE,
+        "the closer spelling must stay byte-identical across the two crates"
+    );
+}
+
+#[test]
 fn test_model_written_shadow_subdir_instruction_suppressed() {
     // The break-the-chain judgment is per FILE's containing directory
     // (review: the per-chain-level check let a model write to

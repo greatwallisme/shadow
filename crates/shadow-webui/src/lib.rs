@@ -1974,6 +1974,14 @@ mod plugin_face_tests {
             app_js.contains("REMINDER_OPEN") && app_js.contains("REMINDER_CLOSE"),
             "the envelope halves are recognized for stripping"
         );
+        // The additional-context stem is `… from <label>:<body>` (bare colon).
+        // The parser must split at the FIRST colon — not the Rust-side `": "`
+        // probe, which never matches this shape and would latch onto a colon
+        // inside the body instead, truncating the label and losing body text.
+        assert!(
+            app_js.contains("var colon = afterContext.indexOf(\":\");"),
+            "the context stem splits at the first bare colon, matching the producer"
+        );
         assert!(
             app_js.contains("unpackReminder(kind.content)"),
             "the hook arm strips the envelope from the body it renders"

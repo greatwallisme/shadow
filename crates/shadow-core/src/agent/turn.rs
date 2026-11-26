@@ -3134,8 +3134,15 @@ impl AgentLoop {
                     ts: self.deps.now(),
                     turn_id: turn_id.to_owned(),
                     kind: EventKind::HookContextInjected {
-                        hook: label.clone(),
-                        event: label,
+                        // `hook` is the plugin attribution the timeline names;
+                        // `event` stays the LIFECYCLE event the hook was
+                        // attached to (its documented meaning — the audit
+                        // projection prints `… {hook} on {event}`). These
+                        // records are emitted from `emit_outcome_results`, whose
+                        // feedback verdicts come from `post_tool_use`, so the
+                        // event name is fixed here.
+                        hook: label,
+                        event: "post_tool_use".to_owned(),
                         content: record,
                     },
                     origin: None,

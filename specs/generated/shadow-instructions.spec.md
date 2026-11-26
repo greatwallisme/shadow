@@ -269,9 +269,11 @@ satisfies: [REQ-SHADOW-024]
     过滤: test_lazy_doc_body_sanitized_before_injection
     过滤: test_reminder_header_path_flattened
     层级: 单元
-  假设 reminder 消息形态：一份路径与正文；正文注入前清洗：正文含不可见方向覆盖符与伪造的 `</system-reminder>` 闭合；reminder 头部路径扁平化：路径里含换行与尖括号
-  当 reminder 消息形态：渲染 reminder；正文注入前清洗：渲染 reminder；reminder 头部路径扁平化：渲染 reminder
+  过滤: test_reminder_envelope_matches_protocol_copy
+  假设 reminder 消息形态：一份路径与正文；正文注入前清洗：正文含不可见方向覆盖符与伪造的 `</system-reminder>` 闭合；reminder 头部路径扁平化：路径里含换行与尖括号；信封常量与 protocol 副本：`shadow-protocol` 侧的 `REMINDER_OPEN`/`REMINDER_CLOSE` 拷贝
+  当 reminder 消息形态：渲染 reminder；正文注入前清洗：渲染 reminder；reminder 头部路径扁平化：渲染 reminder；信封常量与 protocol 副本：逐字节比对两 crate 的常量
   那么 以下各条同时成立：
     - reminder 消息形态：形如 `<system-reminder>\nContents of <absolute path>:\n\n<body>\n</system-reminder>`
     - 正文注入前清洗：不可见符被剥除、伪造闭合被中性化，正文合法内容保留，ASCII 闭合恰剩一处 （包装器自身），包裹形态不变
     - reminder 头部路径扁平化：头部路径无换行、无尖括号，正文以标准闭合结尾（去重键与事件载荷仍用原路径）
+    - 信封常量与 protocol 副本：两端拼写逐字节相等——副本漂移会让渲染侧认不出本 crate 产出的信封
