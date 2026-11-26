@@ -91,6 +91,61 @@ jobs:
       - name: Doctests
         run: cargo test --workspace --doc
 
+  # Cross-platform compile gate. The product claim is one source for
+  # linux/macOS/windows, but until this job existed two of those three were
+  # never compiled, let alone tested. This is deliberately `check`, not `test`:
+  # the suite has never run off Linux, so wiring `test` in first would block
+  # every PR on a backlog of genuine platform defects. A compile pass already
+  # catches the dominant failure class — code that simply does not build.
+  #
+  # Native runners only. ring / aws-lc-sys / mlua(vendored) / libmimalloc-sys
+  # each need the target's own C toolchain, so a Linux runner cannot cross to
+  # these targets for the whole workspace (verified locally: ring fails with
+  # `cc: error: unrecognized command-line option '-arch'` when targeting macOS
+  # from Linux).
+  check-platforms:
+    strategy:
+      # A Windows failure must not hide the macOS result; the two surfaces are
+      # independent and both are worth seeing on the same run.
+      fail-fast: false
+      matrix:
+        os: [windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.96.0"
+          components: clippy
+
+      # aws-lc-sys builds assembly with NASM on Windows. CMake ships on
+      # windows-latest but NASM does not, and `russh` enables `aws-lc-rs` with
+      # its default feature set (no `prebuilt-nasm`), so the build stops at
+      # `nasm not found` without this. A dedicated action is used rather than
+      # `choco install nasm` because Chocolatey's PATH update reaches later
+      # steps unreliably; this one prepends the tool to PATH for the job.
+      - name: Install NASM (aws-lc-sys assembly on Windows)
+        if: runner.os == 'Windows'
+        uses: ilammy/setup-nasm@v1
+
+      - name: Cache cargo
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: check-${{ matrix.os }}-${{ hashFiles('Cargo.lock') }}
+
+      - name: Compile every target
+        run: cargo check --workspace --all-targets
+
+      - name: Clippy (zero warnings is a hard standard)
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
   # The browser suites, on an image that pins Chromium and its fonts. Scheduled
   # and manual only; the `browser` profile selects exactly these four binaries.
   webui-browser:
