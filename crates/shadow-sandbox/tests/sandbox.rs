@@ -1468,13 +1468,21 @@ async fn test_wrap_command_with_mounts_self_heals_vanished_extra_root() {
         Err(Error::Init(_)) => return,
         Err(other) => panic!("unexpected init failure: {other:?}"),
     };
-    let wrapped = sandbox.wrap_command_with_mounts("sh", &[gone_path], &[]);
+    let wrapped = sandbox.wrap_command_with_mounts("sh", std::slice::from_ref(&gone_path), &[]);
+    // The claim is narrow: the VANISHED extra is not emitted as a bind. It is
+    // NOT "every bind endpoint is a directory" — that wider form is false by
+    // construction, because the standard system binds include plain files
+    // (`/etc/passwd`, `/etc/ld.so.cache`) and kernel pseudo-paths (`/proc`,
+    // `/dev`) whose host shape differs from the container's. The wider form
+    // passed on a dev box and failed on a CI runner purely on whether
+    // `/etc/ld.so.cache` happened to be a file there.
+    let gone_str = gone_path.to_string_lossy().into_owned();
+    let emitted_for_gone = wrapped.windows(3).any(|w| {
+        (w[0] == "--bind" || w[0] == "--ro-bind") && (w[1] == gone_str || w[2] == gone_str)
+    });
     assert!(
-        wrapped.windows(3).all(|w| {
-            !(w[0] == "--bind" || w[0] == "--ro-bind")
-                || (Path::new(&w[1]).is_dir() && Path::new(&w[2]).is_dir())
-        }),
-        "every emitted bind has an existing source (the vanished extra is skipped): {wrapped:?}"
+        !emitted_for_gone,
+        "the vanished extra root is not bound (it degrades to \"not mounted\"): {wrapped:?}"
     );
 }
 
