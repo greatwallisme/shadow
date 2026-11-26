@@ -554,7 +554,10 @@ mod macos {
         if pthread == 0 {
             return None;
         }
-        let mut buffer = [0 as libc::c_char; 64];
+        // `c_char` is `u8` on Linux and `i8` on macOS, so a cast here is a
+        // no-op on one of the two and clippy's trivial-cast fires there.
+        // Stating the element type directly works on both.
+        let mut buffer = [libc::c_char::default(); 64];
         // SAFETY: pthread_getname_np writes at most `len` bytes into a
         // caller-owned buffer and NUL-terminates.
         let code = unsafe { libc::pthread_getname_np(pthread, buffer.as_mut_ptr(), buffer.len()) };
@@ -656,11 +659,13 @@ mod windows {
         // SAFETY: no pointers involved; returns the calling process id.
         let own_pid = unsafe { GetCurrentProcessId() };
         let mut threads = Vec::new();
+        // SAFETY: THREADENTRY32 is plain integers; all-zero is valid and
+        // `dwSize` is set on the next line, which is the field the API reads.
         let mut entry: THREADENTRY32 = unsafe { std::mem::zeroed() };
         entry.dwSize = u32::try_from(std::mem::size_of::<THREADENTRY32>()).unwrap_or(u32::MAX);
         // SAFETY: the snapshot handle is live until CloseHandle below; the
         // entry struct is caller-owned and sized as the API requires.
-        let mut walking = unsafe { Thread32First(snapshot, &mut entry) } != 0;
+        let mut walking = unsafe { Thread32First(snapshot, std::ptr::from_mut(&mut entry)) } != 0;
         while walking {
             if entry.th32OwnerProcessID == own_pid
                 && let Some(thread) = read_one(entry.th32ThreadID)
@@ -668,13 +673,11 @@ mod windows {
                 threads.push(thread);
             }
             // SAFETY: same live snapshot handle; Thread32Next advances `entry`.
-            walking = unsafe { Thread32Next(snapshot, &mut entry) } != 0;
+            walking = unsafe { Thread32Next(snapshot, std::ptr::from_mut(&mut entry)) } != 0;
         }
         // SAFETY: the handle came from CreateToolhelp32Snapshot and is closed
         // exactly once.
-        unsafe {
-            CloseHandle(snapshot);
-        }
+        unsafe { CloseHandle(snapshot) };
         Some(threads)
     }
 
@@ -686,9 +689,14 @@ mod windows {
         if handle.is_null() {
             return None;
         }
+        // SAFETY: FILETIME is two u32 fields; all-zero is valid and the call
+        // below writes every one of these out-params.
         let mut creation: FILETIME = unsafe { std::mem::zeroed() };
+        // SAFETY: as above.
         let mut exit: FILETIME = unsafe { std::mem::zeroed() };
+        // SAFETY: as above.
         let mut kernel: FILETIME = unsafe { std::mem::zeroed() };
+        // SAFETY: as above.
         let mut user: FILETIME = unsafe { std::mem::zeroed() };
         // SAFETY: four caller-owned FILETIME out-pointers; the handle is live.
         let ok = unsafe {
@@ -702,9 +710,7 @@ mod windows {
         } != 0;
         let name = thread_name(handle).unwrap_or_else(|| tid.to_string());
         // SAFETY: the handle is closed exactly once, on both outcomes.
-        unsafe {
-            CloseHandle(handle);
-        }
+        unsafe { CloseHandle(handle) };
         ok.then(|| RawThread {
             tid: u64::from(tid),
             name,
@@ -722,7 +728,7 @@ mod windows {
         let mut raw: *mut u16 = std::ptr::null_mut();
         // SAFETY: GetThreadDescription hands ownership of a NUL-terminated
         // wide string allocated with the process allocator; released below.
-        let hr = unsafe { GetThreadDescription(handle, &mut raw) };
+        let hr = unsafe { GetThreadDescription(handle, std::ptr::from_mut(&mut raw)) };
         if hr < 0 || raw.is_null() {
             return None;
         }
@@ -730,9 +736,7 @@ mod windows {
         let name = unsafe { wide_to_string(raw) };
         // SAFETY: releasing the buffer the API just allocated; LocalFree is
         // its documented counterpart.
-        unsafe {
-            windows_sys::Win32::Foundation::LocalFree(raw.cast());
-        }
+        unsafe { windows_sys::Win32::Foundation::LocalFree(raw.cast()) };
         name
     }
 

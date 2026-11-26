@@ -98,11 +98,11 @@ fn test_idle_rss_under_60mb() {
             "idle RSS {rss_kb}kB < 60MB steady state (mimalloc purge_delay=0, contract 233)",
         );
     }
+    // RSS measurement is Linux-specific, so on other platforms this test has
+    // nothing to measure and simply ends. (The old `assert!(true)` drew
+    // clippy's constant-assertion lint.)
     #[cfg(not(target_os = "linux"))]
-    {
-        // RSS measurement is Linux-specific; other platforms run in CI legs.
-        assert!(true);
-    }
+    {}
 }
 
 /// The binary pins its own allocator policy from a pre-main initializer, so
@@ -136,11 +136,11 @@ fn test_idle_rss_allocator_policy_is_pinned() {
             "the process takes no transparent huge pages (contract 233)",
         );
     }
+    // RSS measurement is Linux-specific, so on other platforms this test has
+    // nothing to measure and simply ends. (The old `assert!(true)` drew
+    // clippy's constant-assertion lint.)
     #[cfg(not(target_os = "linux"))]
-    {
-        // RSS measurement is Linux-specific; other platforms run in CI legs.
-        assert!(true);
-    }
+    {}
 }
 
 #[test]

@@ -325,12 +325,25 @@ impl Drop for EchoGuard {
 
 #[cfg(windows)]
 fn read_passphrase_silent() -> std::io::Result<String> {
+    // Declared before any statement: clippy's `items_after_statements` rejects
+    // a struct/impl sandwiched between statements. The field type is
+    // windows-sys's `HANDLE` (`*mut c_void`), not an integer — `isize` compiled
+    // only because this module is `cfg(windows)` and was never type-checked on
+    // the Linux dev host.
+    struct Restore(windows_sys::Win32::Foundation::HANDLE, u32);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            // SAFETY: mirror of the mode set below on the same handle.
+            unsafe { SetConsoleMode(self.0, self.1) };
+        }
+    }
+
     // SAFETY: `GetStdHandle` returns the process's own console handle;
     // the mode pair below only toggles the echo bit and restores it.
     let handle = unsafe { GetStdHandle(STD_INPUT_HANDLE) };
     let mut saved = 0_u32;
     // SAFETY: as above — the mode read/write target the process console.
-    let ok = unsafe { GetConsoleMode(handle, &mut saved) };
+    let ok = unsafe { GetConsoleMode(handle, std::ptr::from_mut(&mut saved)) };
     if ok == 0 {
         return Err(std::io::Error::last_os_error());
     }
@@ -338,16 +351,6 @@ fn read_passphrase_silent() -> std::io::Result<String> {
     let ok = unsafe { SetConsoleMode(handle, saved & !ENABLE_ECHO_INPUT) };
     if ok == 0 {
         return Err(std::io::Error::last_os_error());
-    }
-    // The field type is windows-sys's `HANDLE` (`*mut c_void`), not an
-    // integer. Declaring it `isize` compiled only because this module is
-    // `cfg(windows)` and so was never type-checked on the Linux dev host.
-    struct Restore(windows_sys::Win32::Foundation::HANDLE, u32);
-    impl Drop for Restore {
-        fn drop(&mut self) {
-            // SAFETY: mirror of the mode set above on the same handle.
-            unsafe { SetConsoleMode(self.0, self.1) };
-        }
     }
     let _restore = Restore(handle, saved);
     let line = std::io::stdin().lock().lines().next().transpose()?;

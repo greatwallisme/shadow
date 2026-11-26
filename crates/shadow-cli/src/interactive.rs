@@ -14758,9 +14758,19 @@ mod tests {
         let mut agent = resume_test_agent();
         let mut model = Model::new();
         model.startup_profile = marker;
-        let mut terminal =
-            ratatui::Terminal::new(ratatui::backend::CrosstermBackend::new(std::io::stdout()))
-                .expect("test terminal");
+        // `Terminal::new` asks the backend for its size, and crossterm answers
+        // via an ioctl that fails with EAGAIN when stdout is not a terminal —
+        // true on every CI runner, which made these fixtures un-runnable there
+        // (green on a dev box, red in CI). A fixed viewport skips the size
+        // probe entirely; every draw these fixtures make is `let _ =`, so the
+        // area only has to exist, not match a real terminal.
+        let mut terminal = ratatui::Terminal::with_options(
+            ratatui::backend::CrosstermBackend::new(std::io::stdout()),
+            ratatui::TerminalOptions {
+                viewport: ratatui::Viewport::Fixed(ratatui::layout::Rect::new(0, 0, 120, 40)),
+            },
+        )
+        .expect("test terminal");
         let renderer = shadow_tui::render::Renderer::new(
             shadow_tui::render::Palette::default(),
             shadow_tui::env::ColorMode::None,
@@ -14999,9 +15009,19 @@ mod tests {
         dispatcher: &shadow_commands::CommandDispatcher,
         model: &mut Model,
     ) -> Option<super::RouteOutcome> {
-        let mut terminal =
-            ratatui::Terminal::new(ratatui::backend::CrosstermBackend::new(std::io::stdout()))
-                .expect("test terminal");
+        // `Terminal::new` asks the backend for its size, and crossterm answers
+        // via an ioctl that fails with EAGAIN when stdout is not a terminal —
+        // true on every CI runner, which made these fixtures un-runnable there
+        // (green on a dev box, red in CI). A fixed viewport skips the size
+        // probe entirely; every draw these fixtures make is `let _ =`, so the
+        // area only has to exist, not match a real terminal.
+        let mut terminal = ratatui::Terminal::with_options(
+            ratatui::backend::CrosstermBackend::new(std::io::stdout()),
+            ratatui::TerminalOptions {
+                viewport: ratatui::Viewport::Fixed(ratatui::layout::Rect::new(0, 0, 120, 40)),
+            },
+        )
+        .expect("test terminal");
         let renderer = shadow_tui::render::Renderer::new(
             shadow_tui::render::Palette::default(),
             shadow_tui::env::ColorMode::None,
@@ -15063,9 +15083,19 @@ mod tests {
     ) -> (super::RouteOutcome, bool) {
         let mut agent = resume_test_agent();
         let mut model = Model::new();
-        let mut terminal =
-            ratatui::Terminal::new(ratatui::backend::CrosstermBackend::new(std::io::stdout()))
-                .expect("test terminal");
+        // `Terminal::new` asks the backend for its size, and crossterm answers
+        // via an ioctl that fails with EAGAIN when stdout is not a terminal —
+        // true on every CI runner, which made these fixtures un-runnable there
+        // (green on a dev box, red in CI). A fixed viewport skips the size
+        // probe entirely; every draw these fixtures make is `let _ =`, so the
+        // area only has to exist, not match a real terminal.
+        let mut terminal = ratatui::Terminal::with_options(
+            ratatui::backend::CrosstermBackend::new(std::io::stdout()),
+            ratatui::TerminalOptions {
+                viewport: ratatui::Viewport::Fixed(ratatui::layout::Rect::new(0, 0, 120, 40)),
+            },
+        )
+        .expect("test terminal");
         let renderer = shadow_tui::render::Renderer::new(
             shadow_tui::render::Palette::default(),
             shadow_tui::env::ColorMode::None,
@@ -15279,9 +15309,19 @@ mod tests {
     ) -> Vec<String> {
         let mut model = Model::new();
         let mut agent = resume_test_agent();
-        let mut terminal =
-            ratatui::Terminal::new(ratatui::backend::CrosstermBackend::new(std::io::stdout()))
-                .expect("test terminal");
+        // `Terminal::new` asks the backend for its size, and crossterm answers
+        // via an ioctl that fails with EAGAIN when stdout is not a terminal —
+        // true on every CI runner, which made these fixtures un-runnable there
+        // (green on a dev box, red in CI). A fixed viewport skips the size
+        // probe entirely; every draw these fixtures make is `let _ =`, so the
+        // area only has to exist, not match a real terminal.
+        let mut terminal = ratatui::Terminal::with_options(
+            ratatui::backend::CrosstermBackend::new(std::io::stdout()),
+            ratatui::TerminalOptions {
+                viewport: ratatui::Viewport::Fixed(ratatui::layout::Rect::new(0, 0, 120, 40)),
+            },
+        )
+        .expect("test terminal");
         let renderer = shadow_tui::render::Renderer::new(
             shadow_tui::render::Palette::default(),
             shadow_tui::env::ColorMode::None,
@@ -16820,9 +16860,19 @@ mod tests {
         sharing.publish_for_test(&agent.tool_context().cwd().get(), branch.label());
         let mut model = Model::new();
         model.startup_profile = shadow_protocol::StartupProfile::Full;
-        let mut terminal =
-            ratatui::Terminal::new(ratatui::backend::CrosstermBackend::new(std::io::stdout()))
-                .expect("test terminal");
+        // `Terminal::new` asks the backend for its size, and crossterm answers
+        // via an ioctl that fails with EAGAIN when stdout is not a terminal —
+        // true on every CI runner, which made these fixtures un-runnable there
+        // (green on a dev box, red in CI). A fixed viewport skips the size
+        // probe entirely; every draw these fixtures make is `let _ =`, so the
+        // area only has to exist, not match a real terminal.
+        let mut terminal = ratatui::Terminal::with_options(
+            ratatui::backend::CrosstermBackend::new(std::io::stdout()),
+            ratatui::TerminalOptions {
+                viewport: ratatui::Viewport::Fixed(ratatui::layout::Rect::new(0, 0, 120, 40)),
+            },
+        )
+        .expect("test terminal");
         let renderer = shadow_tui::render::Renderer::new(
             shadow_tui::render::Palette::default(),
             shadow_tui::env::ColorMode::None,

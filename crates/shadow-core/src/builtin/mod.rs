@@ -3579,7 +3579,16 @@ impl Drop for ProcessGroupGuard {
 
 /// The local-shell fallback on platforms without a POSIX shell: returns a
 /// clear unsupported error without spawning `sh`.
+// `async` for signature parity with the POSIX face (the one caller awaits
+// unconditionally); the Windows body never awaits.
 #[cfg(target_os = "windows")]
+// `allow`, not `expect`: this function is compiled into both the lib and the
+// lib-test unit, and the lint fires in one build combination but not the
+// other, so a strict expectation reports itself unfulfilled in the other.
+#[allow(
+    clippy::unused_async,
+    reason = "the POSIX twin awaits its drain loop and both share one call site"
+)]
 async fn local_shell(
     _command: &str,
     _cwd: &Path,
@@ -3621,6 +3630,13 @@ pub async fn run_shell_direct(
 /// while leaving the unix shell path untouched.
 #[cfg(test)]
 #[must_use]
+// `allow`, not `expect`: one target sees the Some half and the other the None
+// half, so a strict expectation reports itself unfulfilled where the lint
+// does not fire.
+#[allow(
+    clippy::unnecessary_wraps,
+    reason = "on Windows this is always Some and on unix always None; the portability test reads the same Option shape on both"
+)]
 fn shell_unavailable_error() -> Option<ToolError> {
     #[cfg(target_os = "windows")]
     {

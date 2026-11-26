@@ -91,6 +91,10 @@ pub(crate) struct FlockGuard;
 /// is itself `cfg(unix)` — carrying a Windows no-op that nothing calls made
 /// the symbol dead code on the only platform it compiled for.
 #[cfg(not(unix))]
+#[expect(
+    clippy::unnecessary_wraps,
+    reason = "the unix face returns io::Result and call sites are shared; a plain Self here would split them"
+)]
 impl FlockGuard {
     /// No-op: no flock on this platform.
     ///

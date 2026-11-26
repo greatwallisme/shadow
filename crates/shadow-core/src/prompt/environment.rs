@@ -331,7 +331,9 @@ fn os_version() -> Option<String> {
     };
     // SAFETY: `info` is a valid, correctly sized OSVERSIONINFOW (the size
     // field is set above); RtlGetVersion writes only into it.
-    let status = unsafe { windows_sys::Wdk::System::SystemServices::RtlGetVersion(&mut info) };
+    let status = unsafe {
+        windows_sys::Wdk::System::SystemServices::RtlGetVersion(std::ptr::from_mut(&mut info))
+    };
     if status != windows_sys::Win32::Foundation::STATUS_SUCCESS {
         return None;
     }

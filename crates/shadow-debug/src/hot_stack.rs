@@ -793,11 +793,16 @@ mod windows {
         // ResumeThread is owed.
         let suspended = unsafe { SuspendThread(handle) };
         if suspended != u32::MAX {
+            // SAFETY: CONTEXT is a plain C struct of integers; all-zero is
+            // a valid bit pattern and the calls below initialize the fields
+            // they read.
             let mut context: CONTEXT = unsafe { std::mem::zeroed() };
             context.ContextFlags = CONTEXT_WALKED;
             // SAFETY: reads the suspended thread's registers into a
             // caller-owned CONTEXT.
-            if unsafe { GetThreadContext(handle, &mut context) } != 0 {
+            if unsafe { GetThreadContext(handle, std::ptr::from_mut(&mut context)) } != 0 {
+                // SAFETY: STACKFRAME64 is likewise plain integers; the fields
+                // that matter are assigned immediately below.
                 let mut frame: STACKFRAME64 = unsafe { std::mem::zeroed() };
                 frame.AddrPC.Offset = context.Rip;
                 frame.AddrPC.Mode = AddrModeFlat;
@@ -814,7 +819,7 @@ mod windows {
                             MACHINE_X64,
                             GetCurrentProcess(),
                             handle,
-                            &mut frame,
+                            std::ptr::from_mut(&mut frame),
                             std::ptr::from_mut(&mut context).cast(),
                             None,
                             None,
@@ -837,14 +842,10 @@ mod windows {
                 }
             }
             // SAFETY: undoing exactly the suspend taken above.
-            unsafe {
-                ResumeThread(handle);
-            }
+            unsafe { ResumeThread(handle) };
         }
         // SAFETY: the handle is closed exactly once.
-        unsafe {
-            CloseHandle(handle);
-        }
+        unsafe { CloseHandle(handle) };
         // Symbolization is deliberately NOT done here: dbghelp's symbol
         // lookup takes locks, and the bundle writer calls `render` after this
         // function has resumed the thread.
@@ -871,7 +872,7 @@ mod windows {
                 GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS
                     | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
                 address as *const u16,
-                &mut module,
+                std::ptr::from_mut(&mut module),
             )
         };
         if ok == 0 || module.is_null() {

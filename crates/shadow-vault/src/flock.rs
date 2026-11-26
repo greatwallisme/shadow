@@ -51,7 +51,15 @@ impl DirLock {
 #[cfg(not(unix))]
 pub(crate) struct DirLock;
 
+// The signatures mirror the unix face exactly (callers are shared), so the
+// no-op bodies trip `unnecessary_wraps` / `unused_self` on this platform only.
+// Keeping the signatures is the point: the alternative is a `cfg` at every
+// call site. Both expectations are scoped to this impl.
 #[cfg(not(unix))]
+#[expect(
+    clippy::unnecessary_wraps,
+    reason = "the unix face returns io::Result and shares these signatures; a different return type here would split every caller"
+)]
 impl DirLock {
     /// No-op lock acquisition on platforms without flock.
     ///
@@ -67,6 +75,10 @@ impl DirLock {
     /// # Errors
     ///
     /// Never.
+    #[expect(
+        clippy::unused_self,
+        reason = "the unix face reads self for the real fsync; the receiver is kept so call sites are identical on both platforms"
+    )]
     pub(crate) fn sync(&self) -> io::Result<()> {
         Ok(())
     }

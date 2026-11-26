@@ -301,8 +301,8 @@ impl Connection {
         #[cfg(windows)]
         {
             const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-            process.creation_flags(CREATE_NO_WINDOW);
-        }
+            process.creation_flags(CREATE_NO_WINDOW)
+        };
         let mut child = process.spawn().map_err(|error| LspError::Transport {
             server: server.to_owned(),
             message: format!("spawn failed: {error}"),

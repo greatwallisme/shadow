@@ -3767,9 +3767,7 @@ fn write_append_synced(path: &Path, line: &str) -> std::io::Result<()> {
     #[cfg(not(unix))]
     let mut options = OpenOptions::new();
     #[cfg(not(unix))]
-    {
-        options.create(true).append(true);
-    }
+    options.create(true).append(true);
     let mut file = options.open(path)?;
     writeln!(file, "{line}")?;
     file.sync_all()
@@ -3904,7 +3902,13 @@ fn fsync_dir(dir: &Path) -> std::io::Result<()> {
 }
 
 /// Fsync is a no-op for directories on platforms where it is not supported.
+// Signature parity with the unix face; there is no directory fsync here, so
+// the Result is always Ok.
 #[cfg(not(unix))]
+#[expect(
+    clippy::unnecessary_wraps,
+    reason = "the unix face returns io::Result and callers are shared; a different return type here would split them"
+)]
 fn fsync_dir(_dir: &Path) -> std::io::Result<()> {
     Ok(())
 }

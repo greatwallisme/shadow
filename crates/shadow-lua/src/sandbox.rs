@@ -243,10 +243,10 @@ pub fn thread_cpu_time() -> Option<Duration> {
         let ok = unsafe {
             GetThreadTimes(
                 GetCurrentThread(),
-                &mut created,
-                &mut exited,
-                &mut kernel,
-                &mut user,
+                std::ptr::from_mut(&mut created),
+                std::ptr::from_mut(&mut exited),
+                std::ptr::from_mut(&mut kernel),
+                std::ptr::from_mut(&mut user),
             )
         } != 0;
         if ok {

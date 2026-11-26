@@ -61,7 +61,13 @@ fn lock_history_best_effort(root: &Path) -> io::Result<Option<FlockGuard>> {
 /// limitation as the session face's `FlockGuard`. Every submission still
 /// publishes atomically (O_APPEND line or temp + rename); only concurrent
 /// cross-process submissions can lose a racing entry there.
+// Signature parity with the unix face (shared caller); no flock here means the
+// answer is always None, so the Result is never Err.
 #[cfg(not(unix))]
+#[expect(
+    clippy::unnecessary_wraps,
+    reason = "the unix face returns io::Result and the caller is shared; changing this signature would split it"
+)]
 fn lock_history_best_effort(_root: &Path) -> io::Result<Option<FlockGuard>> {
     Ok(None)
 }

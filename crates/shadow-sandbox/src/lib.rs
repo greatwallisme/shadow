@@ -644,7 +644,14 @@ impl Sandbox {
             // Deadline fired mid-collection: the guard (still armed)
             // group-kills on drop; in Container mode the direct kill
             // targets the runtime child. Then reap the direct child.
+            // The non-unix `ProcessGroupGuard` is a unit struct with no
+            // Drop impl, so `drop(...)` here only extends a lifetime and
+            // clippy rejects it. Taking the value is what releases the
+            // Option either way.
+            #[cfg(unix)]
             drop(group_guard.take());
+            #[cfg(not(unix))]
+            group_guard.take();
             let _ = child.kill().await;
             let _ = child.wait().await;
             if collected.truncated {
@@ -720,6 +727,10 @@ impl Drop for ProcessGroupGuard {
 /// because the natural-end path calls it unconditionally through the
 /// shared `Option`-shaped run code.
 #[cfg(not(unix))]
+#[expect(
+    clippy::unused_self,
+    reason = "the unix face reads self to kill the group; the receiver is kept so the shared call site is identical on both platforms"
+)]
 impl ProcessGroupGuard {
     fn disarm(&mut self) {}
 }

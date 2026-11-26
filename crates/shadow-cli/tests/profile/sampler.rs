@@ -149,7 +149,10 @@ pub fn cpu_percent(utime_ticks: u64, stime_ticks: u64, seconds: f64) -> f64 {
 
 /// Reads one live sample for `pid`. Missing source files degrade to `None`
 /// fields; only a non-linux target is an error.
-#[expect(
+// `allow`, not `expect`: each target compiles only one half of the cfg split,
+// so the lint fires on one and not the other, and a strict expectation
+// reports itself unfulfilled on the leg where it does not fire.
+#[allow(
     clippy::unnecessary_wraps,
     reason = "the non-linux twin returns Err(SamplingError::Unsupported); one signature for both targets"
 )]

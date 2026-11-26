@@ -257,7 +257,13 @@ fn set_key_permissions(key_path: &Path) -> Result<(), Error> {
     Ok(())
 }
 
+// Signature parity with the unix face (shared callers); Windows has no mode
+// bits to set, so the body is a no-op and the Result is always Ok.
 #[cfg(not(unix))]
+#[expect(
+    clippy::unnecessary_wraps,
+    reason = "the unix face returns Result and callers are shared; a different return type here would split the call site"
+)]
 fn set_key_permissions(_key_path: &Path) -> Result<(), Error> {
     Ok(())
 }
