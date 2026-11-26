@@ -107,11 +107,21 @@ bash scripts/spec-gate.sh --full     # CI：加上 agent-spec audit
   - `test`：`fmt --check` + `clippy -D warnings` + `cargo nextest run --workspace --profile ci`
     + `cargo test --workspace --doc`（nextest 不跑 doctest，所以单独一步）。
   - `webui-browser`：仅 `schedule`（每日）与 `workflow_dispatch` 触发，跑真浏览器套件。
-- **四个浏览器测试二进制在 CI 的 `test` job 里被排除**（`.config/nextest.toml` 的 `ci`
-  profile）：它们要真 Chromium，且截图基线依赖宿主字体栈，在默认 runner 上是必然红而非信号。
-  排除发生在 **CI 调用层**，不是给测试加 `#[ignore]`——两个截图测试是
-  `specs/generated/shadow-server.spec.md` 的合约见证，`#[ignore]` 会让本地 lifecycle 把它们
-  算成 skipped（=not passing）。**本地 `cargo test` 照常跑全部浏览器测试**，不受影响。
+- **CI 的 `test` job 排除两组测试**（`.config/nextest.toml` 的 `ci` profile），
+  理由都是「在默认 runner 上必然红而非信号」，且排除发生在 **CI 调用层**——不给源
+  码加 `#[ignore]`：
+  1. **四个浏览器二进制**：要真 Chromium，且截图基线依赖宿主字体栈。两个截图测试是
+     `specs/generated/shadow-server.spec.md` 的合约见证，`#[ignore]` 会让本地
+     lifecycle 把它们算成 skipped（=not passing）。
+  2. **`shadow-cli::pty_e2e`（68 个）**：每个都在 util-linux `script` 造的 pty 里
+     启动真 `shadow` 二进制，而 runner 上那个 pty 给不出终端——子进程打印
+     `interactive mode requires a terminal` 后退出（CI 日志实证：除一个不 spawn 的
+     测试与一个纯 mock gateway 测试外，67 个全红；不是慢——本地 `taskset -c 0,1`
+     2.1 秒过，把首屏等待从 10 s 放宽到 30 s 也毫无变化）。
+- **本地标准不因此降低**：排除只写在 `ci` profile。AGENTS.md 让贡献者跑的
+  `cargo test --workspace`、以及 `cargo nextest run --profile default`，都仍然执行
+  全部 68 个 pty 测试与全部浏览器测试（实测 `nextest list -p shadow-cli`：
+  `default` 68 个 pty_e2e、`ci` 0 个）。
 - **全量验证（`cargo test` / `clippy` / `lifecycle`）由提交者在提交流程里先行跑过**，
   hook 不重复。别指望 hook 替你跑测试。
 

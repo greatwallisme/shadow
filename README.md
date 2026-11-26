@@ -526,14 +526,19 @@ bash scripts/spec-gate.sh --full          # plus audit
 > `spec-gate.sh` only does the **static net** (seconds, no cargo). Full verification
 > goes through `agent-spec lifecycle` and `cargo test --workspace`, not this script.
 >
-> **CI split.** The four browser test binaries (`shadow-server::webui_e2e`,
-> `shadow-cli::webui_smoke`, `shadow-cli::webui_real_model_smoke`,
-> `shadow-webui::markdown_e2e`) do not run on every push: they need a real Chromium
-> and their screenshot baseline depends on the host font stack, so a default runner
-> would report a guaranteed failure rather than a signal. `.config/nextest.toml` splits
-> them — the `ci` profile runs everything headless, the `browser` profile runs exactly
-> those four, and a scheduled workflow runs the latter nightly. **Locally, plain
-> `cargo test --workspace` still runs all of them.**
+> **CI split.** Two groups do not run on every push, for the same reason: on a
+> default runner they are a guaranteed red rather than a signal.
+>
+> 1. The four browser binaries (`shadow-server::webui_e2e`, `shadow-cli::webui_smoke`,
+>    `shadow-cli::webui_real_model_smoke`, `shadow-webui::markdown_e2e`) — they need a
+>    real Chromium, and the screenshot baseline depends on the host font stack.
+> 2. `shadow-cli::pty_e2e` (68 tests) — each spawns the real `shadow` binary inside a
+>    pty made by util-linux `script`; on a runner that pty yields no terminal, so the
+>    child prints `interactive mode requires a terminal` and exits.
+>
+> `.config/nextest.toml` encodes both in the `ci` profile; the `browser` profile runs
+> the four browser binaries and a scheduled workflow runs it nightly. **Locally,
+> plain `cargo test --workspace` still runs all of them.**
 
 ---
 

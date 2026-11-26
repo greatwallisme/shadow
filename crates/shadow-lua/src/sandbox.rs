@@ -214,7 +214,7 @@ pub fn thread_cpu_time() -> Option<Duration> {
                 thread,
                 libc::THREAD_BASIC_INFO as u32,
                 std::ptr::from_mut(&mut info).cast(),
-                &mut count,
+                std::ptr::from_mut(&mut count),
             )
         } == 0;
         if ok {

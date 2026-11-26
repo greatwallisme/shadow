@@ -433,12 +433,18 @@ bash scripts/spec-gate.sh --full          # 加上 audit
 > `spec-gate.sh` 只做**静态网**（秒级、不跑 cargo）。全量验证走
 > `agent-spec lifecycle` 与 `cargo test --workspace`，不在这个脚本里。
 >
-> **CI 分层。** 四个浏览器测试二进制（`shadow-server::webui_e2e`、
-> `shadow-cli::webui_smoke`、`shadow-cli::webui_real_model_smoke`、
-> `shadow-webui::markdown_e2e`）不在每次 push 时跑：它们要真 Chromium，且截图基线
-> 依赖宿主字体栈，默认 runner 上只会得到必然红而非信号。`.config/nextest.toml` 把它们
-> 分成两档——`ci` profile 只跑无需浏览器的测试，`browser` profile 恰好跑这四份，由每日
-> 定时工作流执行。**本地 `cargo test --workspace` 照常全跑。**
+> **CI 分层。** 两组测试不在每次 push 时跑，理由相同：在默认 runner 上只会是必然红
+> 而非信号。
+>
+> 1. 四个浏览器二进制（`shadow-server::webui_e2e`、`shadow-cli::webui_smoke`、
+>    `shadow-cli::webui_real_model_smoke`、`shadow-webui::markdown_e2e`）——要真
+>    Chromium，且截图基线依赖宿主字体栈。
+> 2. `shadow-cli::pty_e2e`（68 个）——每个都在 util-linux `script` 造的 pty 里启动
+>    真 `shadow` 二进制；runner 上那个 pty 给不出终端，子进程打印
+>    `interactive mode requires a terminal` 后退出。
+>
+> 两者都写在 `.config/nextest.toml` 的 `ci` profile 里；`browser` profile 跑那四个
+> 浏览器二进制，由每日定时工作流执行。**本地 `cargo test --workspace` 照常全跑。**
 
 ---
 
