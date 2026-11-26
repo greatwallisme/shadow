@@ -671,7 +671,7 @@ impl AgentLoop {
                 // so the injection is immediately order-safe (the 172/174
                 // tail shape — consecutive user messages are an accepted
                 // face here).
-                if let HookVerdict::Feedback(reason) = verdict {
+                if let HookVerdict::Feedback { text: reason, .. } = verdict {
                     self.inject_subagent_feedback(&reason, &mut events, &turn_id);
                 }
             }
@@ -2235,7 +2235,7 @@ impl AgentLoop {
             // test_pre_tool_anchor_verdicts_stay_matrix_gated) and the stop
             // face fires only at the completion exit. The arms stay so a
             // future matrix widening cannot silently drop a verdict here.
-            | HookVerdict::Feedback(_)
+            | HookVerdict::Feedback { .. }
             | HookVerdict::StopContinuation { .. } => Some(verdict),
             // The rewrite is wire-visible (163 review fix F3): the
             // rewritten arguments ride a follow-up ToolCall event with the
@@ -2463,7 +2463,7 @@ impl AgentLoop {
                     match maybe_event {
                         Some(event) => {
                             let verdict = self.forward_live_event(events, event).await;
-                            if let HookVerdict::Feedback(reason) = verdict {
+                            if let HookVerdict::Feedback { text: reason, .. } = verdict {
                                 deferred_subagent_feedback.push(reason);
                             }
                         }
@@ -2503,7 +2503,7 @@ impl AgentLoop {
                                 while let Ok(event) = receiver.try_recv() {
                                     let verdict =
                                         self.forward_live_event(events, event).await;
-                                    if let HookVerdict::Feedback(reason) = verdict {
+                                    if let HookVerdict::Feedback { text: reason, .. } = verdict {
                                         deferred_subagent_feedback.push(reason);
                                     }
                                 }
@@ -2552,7 +2552,7 @@ impl AgentLoop {
                     if let Some(mut receiver) = live.take() {
                         while let Ok(event) = receiver.try_recv() {
                             let verdict = self.forward_live_event(events, event).await;
-                            if let HookVerdict::Feedback(reason) = verdict {
+                            if let HookVerdict::Feedback { text: reason, .. } = verdict {
                                 deferred_subagent_feedback.push(reason);
                             }
                         }
@@ -2590,7 +2590,7 @@ impl AgentLoop {
             if let Some(mut receiver) = live.take() {
                 while let Ok(event) = receiver.try_recv() {
                     let verdict = self.forward_live_event(events, event).await;
-                    if let HookVerdict::Feedback(reason) = verdict {
+                    if let HookVerdict::Feedback { text: reason, .. } = verdict {
                         deferred_subagent_feedback.push(reason);
                     }
                 }
@@ -2602,7 +2602,7 @@ impl AgentLoop {
                     }
                     event.seq = next_seq(events);
                     let verdict = self.emit_event(events, event).await;
-                    if let HookVerdict::Feedback(reason) = verdict {
+                    if let HookVerdict::Feedback { text: reason, .. } = verdict {
                         deferred_subagent_feedback.push(reason);
                     }
                 }
@@ -2765,7 +2765,7 @@ impl AgentLoop {
                 // messages for this batch are pushed by emit_outcome_results
                 // below, and a user message between the assistant tool_calls
                 // message and them breaks provider pairing (400).
-                if let HookVerdict::Feedback(reason) = verdict {
+                if let HookVerdict::Feedback { text: reason, .. } = verdict {
                     deferred_subagent_feedback.push(reason);
                 }
             }
@@ -2918,8 +2918,11 @@ impl AgentLoop {
         // Contract 064 批2修订: post_tool_use feedback records collect here
         // and float after the batch's last ToolResult (third-party review
         // N1 — an interleaved record splits the reconstructed tool-run
-        // adjacency on resume).
-        let mut feedback_records: Vec<String> = Vec::new();
+        // adjacency on resume). Each carries the verdict's OWN label: the
+        // record is what the timeline names, so the plugin attribution must
+        // travel with it rather than be re-derived (or, as before, replaced
+        // by the event name) at the emission site.
+        let mut feedback_records: Vec<(String, String)> = Vec::new();
         for outcome in outcomes {
             let tool_name = tool_calls
                 .iter()
@@ -2952,22 +2955,29 @@ impl AgentLoop {
             // APPENDED (claude-code additionalContext parity: never a
             // replacement of the real output).
             let hook_feedback = match verdict {
-                HookVerdict::Feedback(text) => {
+                HookVerdict::Feedback { label, text } => {
                     let cleaned = shadow_sanitize::sanitize_trusted_content(&text);
                     let wrapped = format!(
-                        "{}hook feedback from post_tool_use hook:{}{}",
+                        "{}hook feedback from {label} hook:{}{}",
                         shadow_instructions::REMINDER_OPEN,
                         cleaned,
                         shadow_instructions::REMINDER_CLOSE,
                     );
                     // Contract 229 review fix: the attachment PERSISTS — a
-                    // `HookContextInjected` record (hook=post_tool_use) rides
-                    // the stream, so the session JSONL and the audit carry
-                    // what the hook said and the resume replay reconstructs
-                    // the feedback (as the tail-injection family's user face;
-                    // the live shape stays the tool-attached one — the
-                    // recorded divergence). Zero wire change: the event kind
-                    // exists since v10.
+                    // `HookContextInjected` record rides the stream, so the
+                    // session JSONL and the audit carry what the hook said
+                    // and the resume replay reconstructs the feedback (as the
+                    // tail-injection family's user face; the live shape stays
+                    // the tool-attached one — the recorded divergence). Zero
+                    // wire change: the event kind exists since v10.
+                    //
+                    // The record's `hook` carries the VERDICT's own label
+                    // (`feedback_attribution`), never the event name: the
+                    // timeline prints this field as the plugin that spoke, and
+                    // a hardcoded `post_tool_use` there named the one thing
+                    // the row already shows while leaving every plugin on the
+                    // event indistinguishable.
+                    //
                     // Contract 064 批2修订 (third-party review N1): the
                     // record floats to the END of the batch instead of
                     // interleaving here — a record emitted between the
@@ -2978,7 +2988,7 @@ impl AgentLoop {
                     // bytes unchanged (the feedback still rides the tool
                     // result body it belongs to; the record's position only
                     // feeds the resume/audit replay face).
-                    feedback_records.push(wrapped.clone());
+                    feedback_records.push((label, wrapped.clone()));
                     Some(wrapped)
                 }
                 _ => None,
@@ -3116,7 +3126,7 @@ impl AgentLoop {
         // user message after the run's tool messages (the live assembly
         // order), never between two tool messages (contract 064 批2修订,
         // third-party review N1).
-        for record in feedback_records {
+        for (label, record) in feedback_records {
             self.emit_event_unhooked(
                 events,
                 Event {
@@ -3124,8 +3134,8 @@ impl AgentLoop {
                     ts: self.deps.now(),
                     turn_id: turn_id.to_owned(),
                     kind: EventKind::HookContextInjected {
-                        hook: "post_tool_use".to_owned(),
-                        event: "post_tool_use".to_owned(),
+                        hook: label.clone(),
+                        event: label,
                         content: record,
                     },
                     origin: None,

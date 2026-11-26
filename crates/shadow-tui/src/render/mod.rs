@@ -4518,15 +4518,60 @@ impl Model {
                 }
                 self.push_notice(notice);
             }
-            // Contract 184 F6 revision: hook-provided additional context
-            // folded to an info notice — the body itself is conversation
-            // content the model received (persisted + replayed elsewhere);
-            // the timeline only surfaces THAT it was injected.
-            EventKind::HookContextInjected { ref hook, .. } => {
-                self.push_notice(Notice::info(format!(
-                    "Hook context injected: {}",
-                    shadow_protocol::hook_attribution(hook)
-                )));
+            // Contract 184 F6 revision, 2026-11-26 revision: hook-provided
+            // additional context folds to an info notice whose DETAIL lines
+            // are what the hook actually said.
+            //
+            // The body was already conversation content the model received
+            // (persisted + replayed elsewhere), which is why the row must not
+            // re-render it as the operator's speech — but hiding it entirely
+            // left the operator unable to tell a configured plugin from a
+            // silent one: a `code-quality` run reported its findings to the
+            // model and showed one line naming the lifecycle event. The
+            // LSP-diagnostics notice established the right shape here: a
+            // headline carrying the attribution and the count, then the
+            // entries as dim detail lines.
+            //
+            // `hook` is the plugin attribution (`<module>#<hook>` for a Lua
+            // plugin), and `content` is the `<system-reminder>`-wrapped body;
+            // `display_reminder_body` strips the envelope the model needs and
+            // returns the attribution the stem carried, which outranks the
+            // event's own `hook` field when both are present (older events
+            // recorded the event name there).
+            EventKind::HookContextInjected {
+                ref hook,
+                ref content,
+                ..
+            } => {
+                let (stem_label, body) = shadow_protocol::display_reminder_body(content);
+                let attribution = stem_label
+                    .filter(|label| !label.is_empty())
+                    .map_or_else(|| shadow_protocol::hook_attribution(hook), |label| {
+                        shadow_protocol::hook_attribution(&label)
+                    });
+                let details: Vec<String> = body
+                    .lines()
+                    .filter(|line| !line.trim().is_empty())
+                    .map(str::to_owned)
+                    .collect();
+                let headline = match details.first() {
+                    // The hook's own headline (its first non-empty line) names
+                    // the subject — `Code quality issues in foo.rs (4 total)…`.
+                    // Truncating it would cut the counts off a long path.
+                    Some(first) if details.len() == 1 => {
+                        format!("Hook feedback from {attribution}: {first}")
+                    }
+                    Some(_) => format!(
+                        "Hook feedback from {attribution} ({} lines)",
+                        details.len()
+                    ),
+                    None => format!("Hook feedback from {attribution}"),
+                };
+                let mut notice = Notice::info(headline);
+                if details.len() > 1 {
+                    notice = notice.with_details(details);
+                }
+                self.push_notice(notice);
             }
             // Contract 225: an externally-changed tracked file folded to an
             // info notice — the body itself is conversation content the
@@ -13723,6 +13768,90 @@ mod tests {
         assert!(
             !joined.contains("was modified, either by the user"),
             "the notice body never renders as operator speech: {joined}"
+        );
+    }
+
+    #[test]
+    fn test_tui_hook_feedback_notice_shows_body() {
+        // 2026-11-26 revision: hook feedback folds to an info notice whose
+        // headline states the attribution and whose detail lines are what the
+        // hook actually said. The pre-fix arm printed one line naming the
+        // lifecycle event, so a `code-quality` run that reported four findings
+        // to the model looked identical to a plugin that never fired.
+        let mut model = Model::new();
+        model.apply(Event {
+            seq: 1,
+            ts: preview_ts(),
+            turn_id: "turn-1".to_owned(),
+            kind: EventKind::HookContextInjected {
+                // The recorded label (a Lua module label, as the loader derives
+                // it) — not the event name the pre-fix producer hardcoded.
+                hook: "code-quality#scan".to_owned(),
+                event: "post_tool_use".to_owned(),
+                content: "<system-reminder>\nContents of hook feedback from \
+                          code-quality#scan hook:Code quality issues in \
+                          target.py (2 total): Debug: 1, TODO: 1 |\n  → \
+                          target.py:2 - Found print/debug statement\n  → \
+                          target.py:6 - Marker: # TODO\n</system-reminder>"
+                    .to_owned(),
+            },
+            origin: None,
+        });
+        let joined = render_lines(&mut model, 100, 40).join("\n");
+        assert!(
+            joined.contains("Hook feedback from code-quality#scan"),
+            "the headline names the plugin that spoke: {joined}"
+        );
+        assert!(
+            joined.contains("target.py:2 - Found print/debug statement"),
+            "the hook's findings render as detail lines: {joined}"
+        );
+        assert!(
+            joined.contains("target.py:6 - Marker: # TODO"),
+            "every finding line renders, not just the first: {joined}"
+        );
+        assert!(
+            !joined.contains("system-reminder"),
+            "the model-facing envelope never renders: {joined}"
+        );
+        assert!(
+            !joined.contains("Contents of"),
+            "the envelope's stem is stripped with it: {joined}"
+        );
+    }
+
+    #[test]
+    fn test_tui_hook_context_injected_single_line_body_stays_one_row() {
+        // A one-line body (the common injecting hook) keeps its text in the
+        // headline instead of becoming a headline plus one indistinguishable
+        // detail row: "N lines" would be the only thing the operator saw.
+        let mut model = Model::new();
+        model.apply(Event {
+            seq: 1,
+            ts: preview_ts(),
+            turn_id: "turn-1".to_owned(),
+            kind: EventKind::HookContextInjected {
+                hook: "skill-forced-eval".to_owned(),
+                event: "user_prompt_submit".to_owned(),
+                content: "<system-reminder>\nContents of hook feedback from \
+                          skill-forced-eval hook:Evaluate every skill before \
+                          answering\n</system-reminder>"
+                    .to_owned(),
+            },
+            origin: None,
+        });
+        let joined = render_lines(&mut model, 100, 20).join("\n");
+        assert!(
+            joined.contains("Hook feedback from skill-forced-eval"),
+            "the headline names the plugin: {joined}"
+        );
+        assert!(
+            joined.contains("Evaluate every skill before answering"),
+            "a single-line body keeps its text: {joined}"
+        );
+        assert!(
+            !joined.contains("(1 lines)"),
+            "a single line is not described as a count: {joined}"
         );
     }
 

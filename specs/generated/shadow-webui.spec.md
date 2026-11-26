@@ -192,6 +192,35 @@ config 文件 + TUI `/debug` + webui 是调试仅有的三个开关载体。webu
     - `debug_gap` 与 `debug_unavailable` 两种控制帧都被渲染（不静默丢弃）
     - 行渲染 channel 与结构化字段
 
+### Rule: webui-extension-diagnostics — 插件与诊断帧在时间线上可见
+
+`handleEvent` 曾经只消费 20 个事件类型，其余全部落进 `traceEvent`——而它只在调试抽屉打开时渲染一行事件名。结果是整个 Web UI 无法回答「我配的 Lua 插件 / LSP 服务器到底生效了没有」：一个报了问题的 `code-quality`、一个注入了诊断的 `lsp`，与一个根本没装的东西，在页面上完全一样。
+
+所以这四类帧必须有各自的面，并且落在兜底臂**之前**（否则被 `traceEvent` 吞掉，代码还在、行为已死）：
+
+- `hook_context_injected` — 插件归因 + 正文按行；模型面 `<system-reminder>` 信封剥掉；
+- `lsp_diagnostics_injected` — 服务器名 + 严重度摘要 + 条目前 6 行；
+- `lua_run_report` — **只**渲染分类与成本形状（错误原文与 terminal 文本留在会话 JSONL，见 `shadow-tui` 的同名 Forbidden）；
+- `hook_failed` — 钩子名、事件与失败原因，按错误级别。
+
+场景: 四类插件诊断帧各自成行（critical）
+  标签: critical
+  测试:
+    过滤: test_app_js_renders_hook_feedback_row
+    过滤: test_app_js_renders_lsp_diagnostics_row
+    过滤: test_app_js_lua_report_shows_cost_shape_only
+    过滤: test_app_js_renders_hook_failed_row
+    过滤: test_app_js_extension_frames_precede_the_trace_fallback
+    层级: 单元
+  假设 内嵌 `app.js` 的 `handleEvent`，以及四类事件（钩子反馈、LSP 诊断、插件运行报告、钩子失败）
+  当 检查事件分派臂
+  那么 以下各条同时成立：
+    - 钩子反馈行由插件归因驱动（stem 优先、事件 `hook` 兜底），不是只报事件名
+    - 信封两半被识别并剥掉，正文才进时间线
+    - LSP 行同时具备带摘要与不带摘要两种标题、条目前提按数组形状设守卫
+    - 插件运行报告分支体内不出现 terminal 文本与错误原文（只成本形状）
+    - 四条臂都排在 `event.seq !== undefined` 兜底之前
+
 ### Rule: webui-client-behavior — 浏览器端行为（资产源面钉定）
 
 场景: 回合边界闭合 assistant 块 等 6 项见证

@@ -541,7 +541,13 @@ pub(super) enum HookVerdict {
     /// A `post_tool_use` hook's blocked announcement carries feedback text
     /// for the model-visible tool result (contract 229, claude-code
     /// additionalContext parity — attachment, never replacement).
-    Feedback(String),
+    ///
+    /// `label` names the hook that spoke (the operator-facing attribution),
+    /// because the announcement text alone cannot be attributed: every plugin
+    /// on one event produces an indistinguishable body, and the recorded
+    /// event used to name the EVENT instead of the plugin. The consumer
+    /// stamps it onto `HookContextInjected.hook`.
+    Feedback { label: String, text: String },
     /// A `stop` hook blocked the completion (contract 229): the turn does
     /// not finalize; the announced reason re-enters as a continuation
     /// instruction, bounded by the consumer's consecutive-block cap.
@@ -578,6 +584,37 @@ fn execution_label(
     } else {
         execution.label.as_str()
     }
+}
+
+/// The operator-facing attribution of the hook(s) that produced a feedback
+/// verdict.
+///
+/// The verdict itself is only the announcement text, so it carries no
+/// identity. Rebuilding it from the run summary is what lets every consumer
+/// say WHICH plugin spoke: without it the recorded `HookContextInjected`
+/// event named the lifecycle event (`post_tool_use`) as the hook, which is
+/// the one name the timeline already states and identical for every plugin on
+/// that event.
+///
+/// Selection mirrors [`denial_reason`]: the first execution that actually
+/// ANNOUNCED something wins (a blocked announcement carries the reason on a
+/// feedback face too), then the first that failed, then the event name. The
+/// result is the same label the diagnostics trail row uses, so one hook
+/// renders under one name on every operator surface.
+fn feedback_attribution(
+    summary: &shadow_hooks::HookRunSummary,
+    hook_event: shadow_hooks::HookEvent,
+) -> String {
+    let announcer = summary.executions.iter().find(|execution| {
+        matches!(
+            execution.status,
+            shadow_hooks::HookStatus::Blocked { .. } | shadow_hooks::HookStatus::Failed { .. }
+        )
+    });
+    announcer.map_or_else(
+        || hook_event.as_str().to_owned(),
+        |execution| execution_label(execution, hook_event).to_owned(),
+    )
 }
 
 /// Renders one hook's block reason for a single panel row: whitespace is
@@ -913,6 +950,10 @@ impl AgentLoop {
                         self.hook_plane.push_trail(render_hook_line(execution));
                     }
                     self.append_hook_failures(events, hook_event, &summary, turn_id);
+                    // The attribution is derived BEFORE the decision is moved
+                    // out of the summary: it reads `summary.executions`, which
+                    // a partial move would make unborrowable.
+                    let attribution = feedback_attribution(&summary, hook_event);
                     match summary.decision {
                         shadow_hooks::HookDecision::Block => {
                             return HookVerdict::Deny(denial_reason(&summary, hook_event));
@@ -921,7 +962,10 @@ impl AgentLoop {
                             return HookVerdict::Rewrite(input);
                         }
                         shadow_hooks::HookDecision::Feedback(text) => {
-                            return HookVerdict::Feedback(text);
+                            return HookVerdict::Feedback {
+                                label: attribution,
+                                text,
+                            };
                         }
                         shadow_hooks::HookDecision::Continue => {}
                     }
@@ -946,8 +990,12 @@ impl AgentLoop {
                         self.hook_plane.push_trail(render_hook_line(execution));
                     }
                     self.append_hook_failures(events, hook_event, &summary, turn_id);
+                    let attribution = feedback_attribution(&summary, hook_event);
                     if let shadow_hooks::HookDecision::Feedback(text) = summary.decision {
-                        return HookVerdict::Feedback(text);
+                        return HookVerdict::Feedback {
+                            label: attribution,
+                            text,
+                        };
                     }
                 }
                 Err(error) => {
@@ -969,7 +1017,10 @@ impl AgentLoop {
                     }
                     self.append_hook_failures(events, hook_event, &summary, turn_id);
                     if summary.decision == shadow_hooks::HookDecision::Block {
-                        return HookVerdict::Feedback(denial_reason(&summary, hook_event));
+                        return HookVerdict::Feedback {
+                            label: feedback_attribution(&summary, hook_event),
+                            text: denial_reason(&summary, hook_event),
+                        };
                     }
                 }
                 Err(error) => {
@@ -1208,7 +1259,10 @@ impl AgentLoop {
                         return HookVerdict::StopContinuation { reason };
                     }
                     if face == HookFace::SubagentStop {
-                        return HookVerdict::Feedback(reason);
+                        return HookVerdict::Feedback {
+                            label: feedback_attribution(&summary, hook_event),
+                            text: reason,
+                        };
                     }
                 }
             }

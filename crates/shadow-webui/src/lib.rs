@@ -1945,3 +1945,130 @@ mod history_replay_tests {
         );
     }
 }
+
+#[cfg(test)]
+mod plugin_face_tests {
+    //! The four extension-diagnostic frames the Web UI used to drop on the
+    //! floor. `handleEvent` consumed 20 event types and every other kind fell
+    //! into `traceEvent`, which renders nothing unless the debug drawer is
+    //! open — so a reader could not tell a configured Lua plugin or language
+    //! server from one that never fired. These pins hold each dedicated arm in
+    //! place and hold the two security-relevant projections: the envelope never
+    //! reaches the transcript, and the Lua run report never carries its error
+    //! body or terminal text (the TUI contract's rule, applied to this face).
+
+    #[test]
+    fn test_app_js_renders_hook_feedback_row() {
+        let app_js = include_str!("../assets/app.js");
+        assert!(
+            app_js.contains("event.type === \"hook_context_injected\""),
+            "the hook feedback frame has its own arm"
+        );
+        assert!(
+            app_js.contains("pushHookFeedbackNotice(kind)"),
+            "the arm routes through the projection helper"
+        );
+        // The body is model-facing; the envelope must be stripped before any
+        // line reaches the transcript.
+        assert!(
+            app_js.contains("REMINDER_OPEN") && app_js.contains("REMINDER_CLOSE"),
+            "the envelope halves are recognized for stripping"
+        );
+        assert!(
+            app_js.contains("unpackReminder(kind.content)"),
+            "the hook arm strips the envelope from the body it renders"
+        );
+        // The plugin attribution comes from the stem the producer stamped,
+        // falling back to the event's own hook field — never the event name
+        // alone, or every plugin on one event renders identically.
+        assert!(
+            app_js.contains("var attribution = unpacked.label || kind.hook || \"?\""),
+            "the row names the plugin, not just the event"
+        );
+    }
+
+    #[test]
+    fn test_app_js_renders_lsp_diagnostics_row() {
+        let app_js = include_str!("../assets/app.js");
+        assert!(
+            app_js.contains("event.type === \"lsp_diagnostics_injected\""),
+            "the LSP diagnostics frame has its own arm"
+        );
+        assert!(
+            app_js.contains("notice.lspDiagnostics")
+                && app_js.contains("notice.lspDiagnosticsBare"),
+            "both the summarised and the bare headline come from the language table"
+        );
+        assert!(
+            app_js.contains("Array.isArray(kind.preview)"),
+            "the entry preview is guarded on its array shape"
+        );
+    }
+
+    #[test]
+    fn test_app_js_lua_report_shows_cost_shape_only() {
+        let app_js = include_str!("../assets/app.js");
+        assert!(
+            app_js.contains("event.type === \"lua_run_report\""),
+            "the Lua run report frame has its own arm"
+        );
+        // Contract: only the classification and the cost shape render. The error
+        // body and the script's terminal text are post-mortem material. The
+        // assertions scope to THIS arm's body — `kind.error_kind` elsewhere
+        // would satisfy a whole-file `contains("kind.error")` and the guard
+        // would pass while the body leaked.
+        let start = app_js
+            .find("event.type === \"lua_run_report\"")
+            .expect("the arm is present");
+        let end = app_js[start..]
+            .find("} else if (event.type === \"hook_failed\")")
+            .map(|offset| start + offset)
+            .expect("the arm ends before the next one");
+        let arm = &app_js[start..end];
+        assert!(
+            !arm.contains("terminal_output") && !arm.contains("kind.error,"),
+            "neither the terminal text nor the raw error body renders: {arm}"
+        );
+        assert!(
+            arm.contains("notice.pluginRunCost") && arm.contains("notice.pluginRun"),
+            "the cost line and its no-duration form come from the language table"
+        );
+    }
+
+    #[test]
+    fn test_app_js_renders_hook_failed_row() {
+        let app_js = include_str!("../assets/app.js");
+        assert!(
+            app_js.contains("event.type === \"hook_failed\""),
+            "the hook failure frame has its own arm"
+        );
+        assert!(
+            app_js.contains("notice.hookFailed"),
+            "the failure row comes from the language table"
+        );
+    }
+
+    #[test]
+    fn test_app_js_extension_frames_precede_the_trace_fallback() {
+        let app_js = include_str!("../assets/app.js");
+        // The arms must sit BEFORE the catch-all, or the fallback swallows them
+        // and the whole change is dead code that still compiles.
+        let fallback = app_js
+            .find("} else if (event.seq !== undefined && !replay) {")
+            .expect("the trace fallback is present");
+        for needle in [
+            "event.type === \"hook_context_injected\"",
+            "event.type === \"lsp_diagnostics_injected\"",
+            "event.type === \"lua_run_report\"",
+            "event.type === \"hook_failed\"",
+        ] {
+            let at = app_js
+                .find(needle)
+                .unwrap_or_else(|| panic!("missing arm: {needle}"));
+            assert!(
+                at < fallback,
+                "the `{needle}` arm must precede the trace fallback"
+            );
+        }
+    }
+}

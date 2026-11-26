@@ -9024,7 +9024,7 @@ async fn test_subagent_stop_block_injects_parent_feedback() {
         )
         .await;
     let reason = match verdict {
-        crate::agent::HookVerdict::Feedback(reason) => reason,
+        crate::agent::HookVerdict::Feedback { text, .. } => text,
         other => panic!(
             "expected a feedback verdict, got {other:?}; trail={:?}",
             agent.hook_diagnostics()
@@ -9464,9 +9464,16 @@ fn test_task_store_session_root_anchored() {
 #[tokio::test]
 async fn test_post_tool_use_feedback_persisted_as_event() {
     // Contract 229 review fix: the attachment persists — a
-    // HookContextInjected record (hook=post_tool_use) rides the stream,
-    // so the session JSONL / audit carry what the hook said and the
-    // resume replay reconstructs the feedback.
+    // HookContextInjected record rides the stream, so the session JSONL /
+    // audit carry what the hook said and the resume replay reconstructs the
+    // feedback.
+    //
+    // 2026-11-26 revision: the record's `hook` is the ATTRIBUTION of the hook
+    // that spoke, not the lifecycle event name. The event name is what the
+    // timeline row already states, and hardcoding it there made every plugin
+    // on `post_tool_use` indistinguishable — the operator could not tell a
+    // configured gate from a silent one. A Lua plugin supplies exactly the
+    // label asserted below (`register_hook`'s module/hook name).
     let (cwd, _guard) = temp_cwd();
     let provider = Arc::new(CapturingScriptedProvider::new(
         "hooked",
@@ -9475,12 +9482,15 @@ async fn test_post_tool_use_feedback_persisted_as_event() {
     let registry = Arc::new(builtin_registry());
     let context = Arc::new(ToolContext::new(cwd, std::env::temp_dir()));
     let mut registry_hooks = shadow_hooks::HookRegistry::new();
-    registry_hooks.add(shadow_hooks::Hook::new(shadow_hooks::HookSpec::new(
-        shadow_hooks::HookEvent::PostToolUse,
-        shadow_hooks::HookCommand::Command(hook_shell_argv(
-            "echo '{\"decision\":\"blocked\",\"reason\":\"check the diff\"}'",
-        )),
-    )));
+    registry_hooks.add(shadow_hooks::Hook::new(
+        shadow_hooks::HookSpec::new(
+            shadow_hooks::HookEvent::PostToolUse,
+            shadow_hooks::HookCommand::Command(hook_shell_argv(
+                "echo '{\"decision\":\"blocked\",\"reason\":\"check the diff\"}'",
+            )),
+        )
+        .labeled("code-quality#scan"),
+    ));
     let mut agent = AgentLoop::new(
         Arc::clone(&provider) as Arc<dyn Provider>,
         registry,
@@ -9489,17 +9499,25 @@ async fn test_post_tool_use_feedback_persisted_as_event() {
     agent.enable_hooks(shadow_hooks::HookRunner::new(Arc::new(registry_hooks)));
     agent.inject("go").expect("injects");
     let events = agent.run_turn().await.expect("turn runs");
+    let record = events
+        .iter()
+        .find_map(|e| match &e.kind {
+            EventKind::HookContextInjected { hook, content, .. } => Some((hook, content)),
+            _ => None,
+        })
+        .expect("the feedback record rides the stream");
+    assert_eq!(
+        record.0, "code-quality#scan",
+        "the record names the hook that spoke, not the event"
+    );
+    assert_ne!(
+        record.0, "post_tool_use",
+        "the event name never stands in for the hook's identity"
+    );
     assert!(
-        events.iter().any(|e| matches!(
-            &e.kind,
-            EventKind::HookContextInjected { hook, content, .. }
-                if hook == "post_tool_use" && content.contains("check the diff")
-        )),
-        "the feedback record rides the stream: {:?}",
-        events
-            .iter()
-            .map(|e| e.kind.type_name())
-            .collect::<Vec<_>>()
+        record.1.contains("check the diff"),
+        "the record carries what the hook said: {}",
+        record.1
     );
 }
 

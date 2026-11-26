@@ -198,5 +198,12 @@
   "turn.retry": "重试",
   "composer.model": "模型 {model}",
   "composer.effort": "effort {level}",
-  "notice.retryUnavailable": "重试需要在空闲且已连接时进行"
+  "notice.retryUnavailable": "重试需要在空闲且已连接时进行",
+  "notice.hookFeedback": "钩子反馈 · {hook}",
+  "notice.hookFeedbackLines": "钩子反馈 · {hook}（{count} 行）",
+  "notice.lspDiagnostics": "LSP 诊断 · {server}（{summary}）",
+  "notice.lspDiagnosticsBare": "LSP 诊断 · {server}",
+  "notice.pluginRun": "插件运行 {tool}：{outcome}",
+  "notice.pluginRunCost": "插件运行 {tool}：{outcome}（耗时 {wall}ms{cpu}）",
+  "notice.hookFailed": "钩子 {hook} 在 {event} 上失败：{reason}"
 }

@@ -76,8 +76,8 @@ pub use rpc::{
 pub use session::{SessionFormat, SessionHeader, SessionVersion, StartupProfile};
 pub use subagent_log::{SUBAGENT_LOG_FORMAT_ID, SUBAGENT_LOG_VERSION, SubagentLogHeader};
 pub use text::{
-    EXTERNAL_DATA_BOUNDARY, SUSPICIOUS_CONTENT_PREFIX, count_phrase, display_result_body,
-    hook_attribution,
+    EXTERNAL_DATA_BOUNDARY, REMINDER_CLOSE, REMINDER_OPEN, SUSPICIOUS_CONTENT_PREFIX, count_phrase,
+    display_reminder_body, display_result_body, hook_attribution,
 };
 pub use uri::{file_path, file_url};
 

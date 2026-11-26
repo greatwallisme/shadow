@@ -136,9 +136,143 @@ pub fn display_result_body(text: &str) -> String {
     body.join("\n")
 }
 
+/// The `<system-reminder>` envelope's opening half, spelled here for the same
+/// reason [`EXTERNAL_DATA_BOUNDARY`] is: every renderer that shows an injected
+/// reminder has to RECOGNIZE the envelope to strip it, and a renderer must not
+/// depend on the instruction layer whose output it is projecting. The
+/// authoritative producers live in `shadow-instructions`; a test pins the two
+/// spellings equal so this copy cannot drift.
+pub const REMINDER_OPEN: &str = "<system-reminder>\nContents of ";
+/// The closing half of [`REMINDER_OPEN`].
+pub const REMINDER_CLOSE: &str = "\n</system-reminder>";
+
+/// Projects an injected `<system-reminder>` body onto its OPERATOR-facing
+/// text by removing the envelope itself.
+///
+/// The envelope is addressed to the model: it exists so the model can tell
+/// harness injections from the operator's words. Rendering it verbatim put
+/// `<system-reminder>` and `Contents of hook feedback from …:` onto a timeline
+/// row whose only reader is a person.
+///
+/// The producer's stem is removed with the envelope, and the label it carried
+/// is returned so the caller can render it as attribution rather than read it
+/// out of a sentence fragment. Three stems exist, one per injection face:
+///
+/// - `hook feedback from <label> hook:<body>` — the `post_tool_use` attachment;
+/// - `hook context from <label>:<body>` — the continuation / subagent faces;
+/// - `<path>:<body>` — the lazy instruction channel, whose attribution IS the
+///   file path the model was handed.
+///
+/// Text carrying no envelope returns `(None, text)` unchanged, so a body that
+/// merely MENTIONS `<system-reminder>` is never mutilated. `label` is `None`
+/// when the stem named nothing recognizable; callers fall back to the event's
+/// own `hook` field.
+#[must_use]
+pub fn display_reminder_body(text: &str) -> (Option<String>, String) {
+    const HOOK_FEEDBACK_STEM: &str = "hook feedback from ";
+    const HOOK_FEEDBACK_SUFFIX: &str = " hook:";
+    const HOOK_CONTEXT_STEM: &str = "hook context from ";
+    let Some(rest) = text.strip_prefix(REMINDER_OPEN) else {
+        return (None, text.to_owned());
+    };
+    let rest = rest.strip_suffix(REMINDER_CLOSE).unwrap_or(rest);
+    let (label, body) = if let Some(after) = rest.strip_prefix(HOOK_FEEDBACK_STEM) {
+        after
+            .find(HOOK_FEEDBACK_SUFFIX)
+            .map_or((None, after), |at| {
+                (
+                    Some(after[..at].to_owned()),
+                    after
+                        .get(at + HOOK_FEEDBACK_SUFFIX.len()..)
+                        .unwrap_or_default(),
+                )
+            })
+    } else if let Some(after) = rest.strip_prefix(HOOK_CONTEXT_STEM) {
+        // The continuation face spells the stem `… from <label> hook:` — the
+        // same ` hook:` suffix the feedback face uses — so both are tried
+        // before the bare `: ` form an in-code label would produce.
+        if let Some(at) = after.find(HOOK_FEEDBACK_SUFFIX) {
+            (
+                Some(after[..at].to_owned()),
+                after
+                    .get(at + HOOK_FEEDBACK_SUFFIX.len()..)
+                    .unwrap_or_default(),
+            )
+        } else {
+            after.find(": ").map_or((None, after), |at| {
+                (
+                    Some(after[..at].to_owned()),
+                    after.get(at + 2..).unwrap_or_default(),
+                )
+            })
+        }
+    } else {
+        rest.find(":\n").map_or((None, rest), |at| {
+            (
+                Some(rest[..at].to_owned()),
+                rest.get(at + 2..).unwrap_or_default(),
+            )
+        })
+    };
+    // The body starts after the stem's separator; the blank line between stem
+    // and body belongs to the envelope, not to what the hook said.
+    (label, body.trim_start_matches('\n').trim_end().to_owned())
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{EXTERNAL_DATA_BOUNDARY, count_phrase, display_result_body, hook_attribution};
+    use super::{
+        EXTERNAL_DATA_BOUNDARY, REMINDER_CLOSE, REMINDER_OPEN, count_phrase, display_reminder_body,
+        display_result_body, hook_attribution,
+    };
+
+    #[test]
+    fn test_display_reminder_body_strips_envelope_and_keeps_label() {
+        // The `post_tool_use` attachment form: the stem names the hook, the
+        // body is what it said. Both halves must survive as separate values so
+        // a renderer can show the attribution instead of quoting a fragment.
+        let wrapped = format!(
+            "{REMINDER_OPEN}hook feedback from code-quality#scan hook:\
+             Code quality issues in foo.rs (2 total) |\n  → foo.rs:2 - debug\
+             {REMINDER_CLOSE}"
+        );
+        let (label, body) = display_reminder_body(&wrapped);
+        assert_eq!(label.as_deref(), Some("code-quality#scan"));
+        assert_eq!(
+            body,
+            "Code quality issues in foo.rs (2 total) |\n  → foo.rs:2 - debug"
+        );
+        assert!(!body.contains("system-reminder"));
+        assert!(!body.contains("Contents of"));
+    }
+
+    #[test]
+    fn test_display_reminder_body_handles_context_and_lazy_stems() {
+        // The continuation face spells its stem the same `… hook:` way, and
+        // the lazy instruction channel's attribution IS the file path.
+        let continuation = format!(
+            "{REMINDER_OPEN}hook context from stop-gate hook:\nthe plan is \
+             incomplete{REMINDER_CLOSE}"
+        );
+        let (label, body) = display_reminder_body(&continuation);
+        assert_eq!(label.as_deref(), Some("stop-gate"));
+        assert_eq!(body, "the plan is incomplete");
+
+        let lazy = format!("{REMINDER_OPEN}/repo/AGENTS.md:\n\nrules body{REMINDER_CLOSE}");
+        let (label, body) = display_reminder_body(&lazy);
+        assert_eq!(label.as_deref(), Some("/repo/AGENTS.md"));
+        assert_eq!(body, "rules body");
+    }
+
+    #[test]
+    fn test_display_reminder_body_passes_through_unwrapped_text() {
+        // A body that only MENTIONS the tag is not an envelope: mutilating it
+        // would corrupt an operator's own words or a tool's output.
+        let plain = "my answer is plain text, unlike <system-reminder> quotes";
+        let (label, body) = display_reminder_body(plain);
+        assert_eq!(label, None);
+        assert_eq!(body, plain);
+    }
 
     #[test]
     fn test_count_phrase_singular_plural_forms() {

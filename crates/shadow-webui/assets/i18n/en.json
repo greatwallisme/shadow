@@ -198,5 +198,12 @@
   "turn.retry": "Retry",
   "composer.model": "model {model}",
   "composer.effort": "effort {level}",
-  "notice.retryUnavailable": "retry needs an idle turn and a live connection"
+  "notice.retryUnavailable": "retry needs an idle turn and a live connection",
+  "notice.hookFeedback": "hook feedback · {hook}",
+  "notice.hookFeedbackLines": "hook feedback · {hook} ({count} lines)",
+  "notice.lspDiagnostics": "LSP diagnostics · {server} ({summary})",
+  "notice.lspDiagnosticsBare": "LSP diagnostics · {server}",
+  "notice.pluginRun": "plugin run {tool}: {outcome}",
+  "notice.pluginRunCost": "plugin run {tool}: {outcome} (wall {wall}ms{cpu})",
+  "notice.hookFailed": "hook {hook} failed on {event}: {reason}"
 }

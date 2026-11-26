@@ -1373,6 +1373,32 @@ satisfies: [REQ-SHADOW-004, REQ-SHADOW-009, REQ-SHADOW-033-TUI, REQ-SHADOW-036-T
     - /vault 只读卡两态：解锁态列条目（scope/名称），锁定态仅出锁定提示，两态均无值（输出：卡面行可断言）
     - 遮蔽回显与历史零入：每字符仅以 `*` 出现且历史与回滚缓冲零口令字节（输出：帧断言仅见星号）
 
+### Rule: hook-feedback-visible — 插件反馈必须可见
+
+钩子（Lua 插件或配置钩子）的反馈是**唯一**能让操作者判断「配的插件到底有没有生效」的面。模型已收到完整正文，而操作者一行都看不到时，整条插件链路对人是不可验证的：`code-quality` 报了四条问题、`lsp` 注入了诊断，屏幕上都只剩一句事件名。
+
+因此 `HookContextInjected` 的渲染义务是**同时**给出三件事，缺一件就等于没修：
+
+1. **是谁说的**——插件归因（Lua 插件是 `<模块>#<钩子>`，配置钩子是 `config`），来自记录本身或正文的 stem，绝不回退成生命周期事件名（那是行上已有的信息，且同一事件上的每个插件都会撞成同一个名字）；
+2. **说了什么**——正文按行成为标题与明细行，而不是只报「注入发生了」；
+3. **不泄漏模型面信封**——`<system-reminder>` 包裹与 `Contents of …` stem 是给模型看的，必须剥掉再渲染。
+
+这条例外只对**模型面信封**成立：`LuaRunReport` 的错误原文与 `shadow.terminal.write` 文本仍只作为会话 JSONL 的事后材料，不作时间线内容（见下方 Forbidden）。
+
+场景: 钩子反馈渲染归因与正文（critical）
+  标签: critical
+  测试:
+    过滤: test_tui_hook_feedback_notice_shows_body
+    过滤: test_tui_hook_context_injected_single_line_body_stays_one_row
+    层级: 单元
+  假设 一条 `HookContextInjected`，正文为 `<system-reminder>\nContents of hook feedback from code-quality#scan hook:` 加一条标题行与两条明细行；另一条正文只有一行
+  当 渲染时间线
+  那么 以下各条同时成立：
+    - 标题行点明插件归因（`code-quality#scan`），不复用生命周期事件名
+    - 每条明细各占一行可见，不是只报「注入发生了」
+    - 模型面信封（`<system-reminder>` / `Contents of`）不出现
+    - 单行正文保留在标题行内，不退化成「(1 lines)」这种计数
+
 ### Rule: hook-rewake-activity-line — 完成活动行
 
 场景: 活动行渲染与 blocking 高亮（critical）
@@ -1688,7 +1714,9 @@ satisfies: [REQ-SHADOW-004, REQ-SHADOW-009, REQ-SHADOW-033-TUI, REQ-SHADOW-036-T
     过滤: test_tui_renders_cache_break_alert
     过滤: test_tui_renders_lua_run_report
     过滤: test_skill_activation_events_on_wire
-  假设 清空与折叠：`/clear`；一次带摘要的压缩；一次不带摘要的压缩；一次部分压缩（mode from/up_to）；一次空闲微压缩（携带 cleared 概览）；头部只管品牌：一次正常渲染；常驻通知：各类通知事件：lag、外部改动文件、流重试、记忆陈旧、provider 参数适配、钩子失败、一条 debug 追踪、缓存断裂告警、lua 运行报告、技能激活
+    过滤: test_tui_hook_feedback_notice_shows_body
+    过滤: test_tui_hook_context_injected_single_line_body_stays_one_row
+  假设 清空与折叠：`/clear`；一次带摘要的压缩；一次不带摘要的压缩；一次部分压缩（mode from/up_to）；一次空闲微压缩（携带 cleared 概览）；头部只管品牌：一次正常渲染；常驻通知：各类通知事件：lag、外部改动文件、流重试、记忆陈旧、provider 参数适配、钩子失败、一条 debug 追踪、缓存断裂告警、lua 运行报告、技能激活、一条带明细的钩子反馈、一条单行钩子反馈
   当 清空与折叠：处理；头部只管品牌：看头部与页脚；常驻通知：渲染
   那么 以下各条同时成立：
     - 清空与折叠：`/clear` 折叠时间线并清零会话计数；带摘要的压缩折叠时间线并只留一条压缩 notice（旧块与 文本归档清空）；不带摘要的保留时间线并给出详细 reason/strategy 行；部分压缩从不折叠时间线； 空闲微压缩保留时间线并渲染 `Idle compaction: N tool results elided, N tokens released`（会话没有被替换，丢的只是旧工具载荷）

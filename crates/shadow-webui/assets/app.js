@@ -373,6 +373,93 @@
     flush();
   }
 
+  // Projects one injected `<system-reminder>` body onto the operator's view:
+  // the envelope exists so the MODEL can tell harness injections from the
+  // reader's own words, and rendering it put `<system-reminder>` and
+  // `Contents of hook feedback from …:` into a transcript whose only reader is
+  // a person.
+  //
+  // Mirrors `shadow_protocol::display_reminder_body` — the Rust side owns the
+  // authoritative projection (the TUI consumes it); this is the same three
+  // stems, kept here because the browser has no way to call into Rust and a
+  // second round trip per event would be worse than the duplication. A body
+  // with no envelope passes through unchanged, so text that merely MENTIONS
+  // the tag is never mutilated.
+  var REMINDER_OPEN = "<system-reminder>\nContents of ";
+  var REMINDER_CLOSE = "\n</system-reminder>";
+
+  function unpackReminder(content) {
+    var text = typeof content === "string" ? content : "";
+    if (text.indexOf(REMINDER_OPEN) !== 0) {
+      return { label: null, body: text };
+    }
+    var rest = text.slice(REMINDER_OPEN.length);
+    if (rest.slice(-REMINDER_CLOSE.length) === REMINDER_CLOSE) {
+      rest = rest.slice(0, -REMINDER_CLOSE.length);
+    }
+    var label = null;
+    var body = rest;
+    var feedbackStem = "hook feedback from ";
+    var contextStem = "hook context from ";
+    var hookSuffix = " hook:";
+    if (rest.indexOf(feedbackStem) === 0) {
+      var afterFeedback = rest.slice(feedbackStem.length);
+      var at = afterFeedback.indexOf(hookSuffix);
+      if (at >= 0) {
+        label = afterFeedback.slice(0, at);
+        body = afterFeedback.slice(at + hookSuffix.length);
+      } else {
+        body = afterFeedback;
+      }
+    } else if (rest.indexOf(contextStem) === 0) {
+      var afterContext = rest.slice(contextStem.length);
+      var ctxAt = afterContext.indexOf(hookSuffix);
+      if (ctxAt >= 0) {
+        label = afterContext.slice(0, ctxAt);
+        body = afterContext.slice(ctxAt + hookSuffix.length);
+      } else {
+        body = afterContext;
+      }
+    } else {
+      // The lazy instruction channel: `<path>:\n\n<body>`.
+      var nl = rest.indexOf(":\n");
+      if (nl >= 0) {
+        label = rest.slice(0, nl);
+        body = rest.slice(nl + 2);
+      }
+    }
+    return { label: label, body: body.replace(/^\n+/, "").replace(/\s+$/, "") };
+  }
+
+  // One hook's feedback: the plugin attribution plus the body's own lines.
+  // A one-line body keeps its text on the headline; a multi-line body (a
+  // `code-quality` run's findings) becomes a headline naming the count and one
+  // notice row per line — the same shape the TUI's notice details render.
+  function pushHookFeedbackNotice(kind) {
+    var unpacked = unpackReminder(kind.content);
+    var attribution = unpacked.label || kind.hook || "?";
+    var lines = unpacked.body === "" ? [] : unpacked.body.split("\n");
+    lines = lines.filter(function (line) {
+      return line.trim() !== "";
+    });
+    if (lines.length === 0) {
+      pushNotice(t("notice.hookFeedback", { hook: attribution }));
+      return;
+    }
+    if (lines.length === 1) {
+      pushNotice(
+        t("notice.hookFeedback", { hook: attribution }) + " — " + lines[0]
+      );
+      return;
+    }
+    pushNotice(
+      t("notice.hookFeedbackLines", { hook: attribution, count: lines.length })
+    );
+    for (var i = 0; i < lines.length; i += 1) {
+      pushNotice(lines[i]);
+    }
+  }
+
   // A frame this client has no face for. It is a protocol detail, so it rides
   // the debug drawer (when one is open and the session emits rows) instead of
   // becoming a transcript line the reader has to scroll past.
@@ -1689,6 +1776,66 @@
       if (stopBlock !== null) {
         stopBlock.data.status = kind.ok === false ? "failed" : "ok";
       }
+    } else if (event.type === "hook_context_injected") {
+      // A hook (Lua plugin or config) injected context the model received.
+      // Before this arm the whole kind fell through to `traceEvent`, so the
+      // Web UI could not tell a configured plugin from a silent one — the
+      // exact question a reader opens the transcript to answer. The body is
+      // model-facing (`<system-reminder>`-wrapped); the visible line carries
+      // the plugin and what it said, never the envelope.
+      pushHookFeedbackNotice(kind);
+    } else if (event.type === "lsp_diagnostics_injected") {
+      // The language server reported findings into the model's next request.
+      // Same reasoning as the hook arm: without this row a project with a
+      // misconfigured server and one with no server look identical.
+      var lspHeadline =
+        typeof kind.summary === "string" && kind.summary !== ""
+          ? t("notice.lspDiagnostics", {
+              server: kind.server || "?",
+              summary: kind.summary
+            })
+          : t("notice.lspDiagnosticsBare", { server: kind.server || "?" });
+      pushNotice(lspHeadline);
+      if (Array.isArray(kind.preview)) {
+        for (var pi = 0; pi < kind.preview.length; pi += 1) {
+          pushNotice(String(kind.preview[pi]));
+        }
+      }
+    } else if (event.type === "lua_run_report") {
+      // The plugin tool's cost shape ONLY. The wire carries the error body and
+      // the script's terminal text too, and the TUI contract forbids either
+      // from becoming timeline content (they stay in the session JSONL where a
+      // post-mortem reads them).
+      var runOutcome =
+        kind.ok === true
+          ? "ok"
+          : typeof kind.error_kind === "string"
+            ? kind.error_kind + " failure"
+            : "failed";
+      var cpu =
+        typeof kind.cpu_ms === "number" ? " · cpu " + kind.cpu_ms + "ms" : "";
+      pushNotice(
+        typeof kind.wall_ms === "number" && kind.wall_ms > 0
+          ? t("notice.pluginRunCost", {
+              tool: kind.tool || "?",
+              outcome: runOutcome,
+              wall: kind.wall_ms,
+              cpu: cpu
+            })
+          : t("notice.pluginRun", { tool: kind.tool || "?", outcome: runOutcome })
+      );
+    } else if (event.type === "hook_failed") {
+      // A hook raised, timed out or returned a bad type. The operation's own
+      // outcome flowed elsewhere, so this row exists only to make the failure
+      // itself visible.
+      pushNotice(
+        t("notice.hookFailed", {
+          hook: kind.hook || "?",
+          event: kind.event || "?",
+          reason: kind.reason || ""
+        }),
+        "error"
+      );
     } else if (event.seq !== undefined && !replay) {
       // Not consumed by a dedicated face. It goes to the DEBUG drawer, never
       // into the transcript: `[1847] bash failed` is a protocol line with zero
