@@ -63,6 +63,15 @@ jobs:
   test:
     runs-on: ubuntu-latest
     timeout-minutes: 45
+    # CI builds are always from scratch, so incremental caches buy nothing and
+    # cost a great deal of disk: a full-workspace debug build leaves ~20 GB in
+    # `target/debug/incremental` (measured locally), and a runner has ~14 GB.
+    # Without this the run ends in `No space left on device` — first inside a
+    # C dependency's compiler temp files, then in the runner's own log writer,
+    # which is why the failure surfaced as an unhandled IOException rather than
+    # a test failure.
+    env:
+      CARGO_INCREMENTAL: "0"
     steps:
       - uses: actions/checkout@v4
 
@@ -115,6 +124,10 @@ jobs:
   # `cc: error: unrecognized command-line option '-arch'` when targeting macOS
   # from Linux).
   check-platforms:
+    # Same disk reasoning as the `test` job: `--all-targets` across the whole
+    # workspace leaves tens of GB of incremental cache that CI never reuses.
+    env:
+      CARGO_INCREMENTAL: "0"
     strategy:
       # A Windows failure must not hide the macOS result; the two surfaces are
       # independent and both are worth seeing on the same run.
