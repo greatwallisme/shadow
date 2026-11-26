@@ -63,15 +63,23 @@ jobs:
   test:
     runs-on: ubuntu-latest
     timeout-minutes: 45
-    # CI builds are always from scratch, so incremental caches buy nothing and
-    # cost a great deal of disk: a full-workspace debug build leaves ~20 GB in
-    # `target/debug/incremental` (measured locally), and a runner has ~14 GB.
-    # Without this the run ends in `No space left on device` — first inside a
-    # C dependency's compiler temp files, then in the runner's own log writer,
-    # which is why the failure surfaced as an unhandled IOException rather than
-    # a test failure.
+    # Disk budget on a `ubuntu-latest` runner is ~14 GB and the workspace's
+    # `--all-targets` build is right at that line, so two settings are set:
+    #
+    #  * CARGO_INCREMENTAL=0 — CI never reuses incremental state, and it costs
+    #    ~20 GB on its own (measured locally).
+    #  * CARGO_PROFILE_DEV_DEBUG=0 — debug-info symbols make each test binary
+    #    300-400 MB. Turning them off takes the whole `--all-targets` tree from
+    #    14 GB to 2.4 GB (measured), which is the difference between fitting and
+    #    not. CI failures are read from assertion messages, not symbolized
+    #    backtraces; reproducing locally keeps full symbols.
+    #
+    # Without these the run dies with `No space left on device` — first in a C
+    # dependency's compiler temp files, then in the runner's own log writer
+    # (which is why it surfaced as an unhandled IOException, not a test failure).
     env:
       CARGO_INCREMENTAL: "0"
+      CARGO_PROFILE_DEV_DEBUG: "0"
     steps:
       - uses: actions/checkout@v4
 
@@ -124,10 +132,10 @@ jobs:
   # `cc: error: unrecognized command-line option '-arch'` when targeting macOS
   # from Linux).
   check-platforms:
-    # Same disk reasoning as the `test` job: `--all-targets` across the whole
-    # workspace leaves tens of GB of incremental cache that CI never reuses.
+    # Same disk reasoning as the `test` job (see the comment there).
     env:
       CARGO_INCREMENTAL: "0"
+      CARGO_PROFILE_DEV_DEBUG: "0"
     strategy:
       # A Windows failure must not hide the macOS result; the two surfaces are
       # independent and both are worth seeing on the same run.
