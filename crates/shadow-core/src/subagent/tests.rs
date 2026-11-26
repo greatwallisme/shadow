@@ -9156,6 +9156,13 @@ async fn test_schema_rejection_names_the_run_log_path() {
         message.contains("did not answer with JSON"),
         "the rejection still names the shape problem: {message}"
     );
+    // The message is wrapped exactly ONCE: the transcript pointer must not
+    // cost a duplicated `tool task failed:` prefix (2026-11-26 review).
+    assert_eq!(
+        message.matches("tool task failed:").count(),
+        1,
+        "exactly one prefix on the annotated rejection: {message}"
+    );
     assert!(
         message.contains("full transcript: "),
         "the rejection names where the child's work landed: {message}"
@@ -9167,5 +9174,35 @@ async fn test_schema_rejection_names_the_run_log_path() {
     assert!(
         std::path::Path::new(path).exists(),
         "the named transcript actually exists: {path}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// The transcript-pointer map must stay bounded (2026-11-26 review): it
+// retains one path per delegation and is never read for an OLD key, so an
+// unbounded map is a slow leak in a long-lived process.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn test_transcript_pointer_map_stays_bounded() {
+    let runtime = runtime_with(vec![SubagentSpec::new("general-purpose")]);
+    let path = std::path::PathBuf::from("/tmp/child.jsonl");
+    // Push well past the cap; every write beyond it must evict, so the map
+    // cannot grow without bound.
+    for index in 0..(super::MAX_TRANSCRIPT_POINTERS + 100) {
+        runtime.record_transcript(Some(&format!("call-{index}")), Some(&path));
+    }
+    let len = shadow_protocol::lock::lock(&runtime.transcripts).len();
+    assert!(
+        len <= super::MAX_TRANSCRIPT_POINTERS,
+        "the pointer map stays under its cap, got {len}"
+    );
+    // The most recently recorded pointer is still readable (a rejection
+    // reads its own dispatch's entry right after the spawn returns).
+    let newest = format!("call-{}", super::MAX_TRANSCRIPT_POINTERS + 99);
+    assert_eq!(
+        runtime.run_log_path_of(Some(&newest)),
+        Some(path),
+        "the newest pointer survives eviction"
     );
 }

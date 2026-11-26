@@ -270,8 +270,9 @@ P0 红线：OpenAI 只走 `/chat/completions`，禁 Responses API（PRD §1.3）
     过滤: test_sse_error_terminates_stream
     过滤: test_adapters_share_sse_parser
     过滤: test_tool_call_without_function_name_rejected
+    过滤: test_anthropic_nameless_tool_block_is_bad_frame
     层级: 单元
-  假设 OpenAI 坏帧报 BadFrame：流中出现非 JSON 数据帧；非流响应被拒绝：200 响应体无任何 `data:` 载荷；工具调用缺函数名被拒绝：一整条流的全部 tool_call 增量帧只带 `index` / `id` / `arguments`，从不带 `function.name`
+  假设 OpenAI 坏帧报 BadFrame：流中出现非 JSON 数据帧；非流响应被拒绝：200 响应体无任何 `data:` 载荷；工具调用缺函数名被拒绝：一整条流的全部 tool_call 增量帧只带 `index` / `id` / `arguments`，从不带 `function.name`（OpenAI 形）或 `content_block_start` 的 `tool_use` 块从不带 `name`（Anthropic 形）
   当 OpenAI 坏帧报 BadFrame：parse 该帧；非流响应被拒绝：parse 该流；解析错误后流不再产出：解析器已产生一个错误；DeepSeek/OpenAI 共用同一解析实现：检查实现；工具调用缺函数名被拒绝：流结束冲刷累积的工具调用
   那么 以下各条同时成立：
     - OpenAI 坏帧报 BadFrame：返回 `BadFrame` 错误而非静默空结果

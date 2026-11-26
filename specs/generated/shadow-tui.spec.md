@@ -1162,6 +1162,30 @@ satisfies: [REQ-SHADOW-004, REQ-SHADOW-009, REQ-SHADOW-033-TUI, REQ-SHADOW-036-T
     - 手动上滚暂停自动跟随：滚动位置保持不变（不强制拉底）
     - 回到底部恢复自动跟随：自动滚动至最新行恢复
 
+场景: 只列最新一批派发
+  测试:
+    过滤: test_subagent_view_lists_only_the_newest_batch
+    层级: 单元
+  假设 时间线先有一批已结束的 task 卡（行均已结束），随后出现一次父级 TurnUsage 开启新的模型轮次，该轮次再派发一批新的 task 卡
+  当 按下 Ctrl-R
+  那么 视图行恰为新一批的全部子代理（同批多卡逐张可达），旧批的已结束行一行都不出现
+
+场景: 旧批仍在运行的子代理不得被批次过滤隐藏
+  测试:
+    过滤: test_subagent_view_keeps_running_rows_from_earlier_round
+    层级: 单元
+  假设 一个 `background: true` 的派发在较早轮次发起（其卡永远停留在那一轮），其子代理仍在运行；随后父级 TurnUsage 开启新的模型轮次并派发一批前台 task
+  当 按下 Ctrl-R
+  那么 视图同时包含新一批的全部行与旧批那条仍在运行的行（`x` 是操作者停止该委派的唯一入口，隐藏它等于让失控委托失去操作面）；旧批**已结束**的行仍一行都不出现
+
+场景: 最新一批尚无子代理行时不回退旧批
+  测试:
+    过滤: test_subagent_view_newest_batch_without_rows_inert
+    层级: 单元
+  假设 旧批已有子代理行，父级 TurnUsage 开启新的模型轮次后该轮次派发的 task 卡尚未收到任何 start 记录
+  当 按下 Ctrl-R
+  那么 视图不打开且不 panic，绝不拿旧批的行冒充当前派发
+
 场景: 缓冲超限丢弃最旧 等 6 项见证
   测试:
     过滤: test_subagent_view_buffer_bounded

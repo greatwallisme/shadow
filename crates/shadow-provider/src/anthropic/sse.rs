@@ -534,6 +534,37 @@ mod tests {
         assert!(!crate::backoff::is_retryable(error));
     }
 
+    /// A `tool_use` block whose `content_block_start` carries no `name` is a
+    /// bad frame: a nameless call cannot be dispatched, so emitting it moves
+    /// a wire defect onto the model (the 2026-11-15 gateway shape, same
+    /// policy as the shared OpenAI adapter's `flush_tool_fragments`).
+    #[tokio::test]
+    async fn test_anthropic_nameless_tool_block_is_bad_frame() {
+        let payloads = [
+            r#"{"type":"message_start","message":{"usage":{"input_tokens":10,"output_tokens":1}}}"#,
+            r#"{"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"toolu_1"}}"#,
+            r#"{"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{\"path\":\"a.rs\"}"}}"#,
+            r#"{"type":"content_block_stop","index":0}"#,
+            r#"{"type":"message_stop"}"#,
+        ];
+        let chunks: Vec<_> = parse_sse(stream_from(&payloads)).collect().await;
+        let error = chunks
+            .iter()
+            .find_map(|chunk| chunk.as_ref().err())
+            .expect("a nameless tool block surfaces");
+        assert!(
+            matches!(error, crate::error::ProviderError::BadFrame(_)),
+            "a nameless block is BadFrame, got {error:?}"
+        );
+        assert!(
+            !chunks
+                .iter()
+                .filter_map(|chunk| chunk.as_ref().ok())
+                .any(|chunk| matches!(chunk, ProviderChunk::ToolCall { .. })),
+            "no dispatchable call is emitted: {chunks:?}"
+        );
+    }
+
     #[test]
     fn test_anthropic_usage_mapping_93() {
         test_anthropic_usage_mapping();

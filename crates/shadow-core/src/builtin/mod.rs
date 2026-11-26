@@ -3798,14 +3798,21 @@ impl Tool for TaskTool {
             // completion and its full product is on disk. Name the transcript
             // so the caller can read it instead of concluding the work does
             // not exist and paying for a re-dispatch (2026-11-15: two finders
-            // burned 1.3 h + 2.3 h that way).
+            // burned 1.3 h + 2.3 h that way). The reason is wrapped exactly
+            // once here, so the rendered message carries a single
+            // `tool task failed:` prefix.
             let transcript = runner.run_log_path(ctx.call_id());
-            validate_structured_output(schema, &text).map_err(|error| match transcript {
-                Some(path) if path.exists() => ToolError::Execution {
+            validate_structured_output(schema, &text).map_err(|reason| {
+                let message = match transcript {
+                    Some(path) if path.exists() => {
+                        format!("{reason}\nfull transcript: {}", path.display())
+                    }
+                    _ => reason,
+                };
+                ToolError::Execution {
                     tool: crate::subagent::TASK_TOOL_NAME.to_owned(),
-                    message: format!("{error}\nfull transcript: {}", path.display()),
-                },
-                _ => error,
+                    message,
+                }
             })
         })
     }
@@ -3924,6 +3931,11 @@ fn structured_output_instruction(schema: &serde_json::Value) -> String {
 /// (it can re-dispatch with a narrower task); the error names the violations
 /// instead of erasing them.
 ///
+/// The return is the tool output on success and the BARE rejection reason on
+/// failure (no `tool … failed:` prefix). The caller wraps that reason exactly
+/// once — together with the transcript pointer — so the rendered message
+/// carries a single prefix no matter how many annotations ride it.
+///
 /// The validator is a deliberate SUBSET of JSON Schema — `type`, `required`,
 /// `properties`, `items`, `enum`, `minimum`/`maximum` and `additionalProperties`
 /// — implemented here rather than pulled from a crate. The full validator
@@ -3936,26 +3948,20 @@ fn structured_output_instruction(schema: &serde_json::Value) -> String {
 fn validate_structured_output(
     schema: &serde_json::Value,
     text: &str,
-) -> Result<ToolOutput, ToolError> {
+) -> Result<ToolOutput, String> {
     let parsed: serde_json::Value = serde_json::from_str(text.trim()).map_err(|error| {
-        ToolError::Execution {
-            tool: crate::subagent::TASK_TOOL_NAME.to_owned(),
-            message: format!(
-                "the child did not answer with JSON (schema was requested): {error}; answer head: {}",
-                text.chars().take(200).collect::<String>()
-            ),
-        }
+        format!(
+            "the child did not answer with JSON (schema was requested): {error}; answer head: {}",
+            text.chars().take(200).collect::<String>()
+        )
     })?;
     let mut violations = Vec::new();
     check_schema(schema, &parsed, "", &mut violations);
     if !violations.is_empty() {
-        return Err(ToolError::Execution {
-            tool: crate::subagent::TASK_TOOL_NAME.to_owned(),
-            message: format!(
-                "the child's answer does not satisfy the requested schema: {}",
-                violations.join("; ")
-            ),
-        });
+        return Err(format!(
+            "the child's answer does not satisfy the requested schema: {}",
+            violations.join("; ")
+        ));
     }
     Ok(ToolOutput::ok(parsed.to_string()))
 }

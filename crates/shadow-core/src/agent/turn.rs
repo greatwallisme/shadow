@@ -4067,6 +4067,20 @@ mod tests {
     }
 
     #[test]
+    fn test_missing_usage_enters_the_stream_retry_face() {
+        // 2026-11-15 field report: a stream that ended without its required
+        // usage frame killed a 38-round delegation whose reply was otherwise
+        // complete. The wire stopped, not the model, so a replay can complete
+        // the stream — this arm must stay wired. Its provider-side
+        // `is_retryable` sibling is not enough: the stream loop consults THIS
+        // predicate, and a deletion here would leave every core test green.
+        assert!(
+            is_transient_stream_error(&ProviderError::MissingUsage),
+            "a dropped usage frame must reach the stream retry arm"
+        );
+    }
+
+    #[test]
     fn test_interrupt_salvage_respects_aggregate_budget_197() {
         test_interrupt_salvage_respects_aggregate_budget();
     }

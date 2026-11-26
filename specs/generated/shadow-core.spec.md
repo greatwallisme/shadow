@@ -2824,10 +2824,11 @@ remote control、SDK 全是它的**投影**——所以这个 crate 里不能有
     过滤: test_failed_subagent_names_its_run_log_path
     过滤: test_successful_subagent_reports_no_path
     过滤: test_schema_rejection_names_the_run_log_path
+    过滤: test_transcript_pointer_map_stays_bounded
   层级: 集成
-  假设 一次委派在子代理内部失败（provider 错误、被终止、超时），该子代理有归属的 `parent_call_id` 因而写了自己的运行日志；以及一次正常成功的委派；以及一次带 schema 的委派，子代理**成功跑完**但最终答复不合 schema 形状而在父侧被拒
-  当 父 agent 收到 `task` 工具的返回值
-  那么 失败结果文本里出现该子代理运行日志的路径（形如 `sessions/<父会话>/subagents/<子代理>.jsonl`），且该路径在报告时**确实存在**；成功结果不携带该路径（不制造无意义的噪声）；带 schema 的答复被拒时**同样**携带该路径——"子代理失败"与"子代理跑完了但产物不可达"必须被区分开，后者要给出可读的去处（2026-11-15 实测：两个 finder 各跑 1.3 / 2.3 小时并产出完整的 15 / 12 条结果，只因答复前缀不合 JSON 形状被拒；父代理看不到日志路径，判定产物不存在并重派了两次）
+  假设 一次委派在子代理内部失败（provider 错误、被终止、超时），该子代理有归属的 `parent_call_id` 因而写了自己的运行日志；以及一次正常成功的委派；以及一次带 schema 的委派，子代理**成功跑完**但最终答复不合 schema 形状而在父侧被拒；以及一次进程内累计远超上限的派发
+  当 父 agent 收到 `task` 工具的返回值；以及连续记录超过上限的 transcript 指针
+  那么 失败结果文本里出现该子代理运行日志的路径（形如 `sessions/<父会话>/subagents/<子代理>.jsonl`），且该路径在报告时**确实存在**；成功结果不携带该路径（不制造无意义的噪声）；带 schema 的答复被拒时**同样**携带该路径——"子代理失败"与"子代理跑完了但产物不可达"必须被区分开，后者要给出可读的去处（2026-11-15 实测：两个 finder 各跑 1.3 / 2.3 小时并产出完整的 15 / 12 条结果，只因答复前缀不合 JSON 形状被拒；父代理看不到日志路径，判定产物不存在并重派了两次）；指针表**有界**——条目数不超过 `MAX_TRANSCRIPT_POINTERS`，超出时淘汰最旧项，最近一次派发的指针仍可读回（该表只按派发 call id 写入、从不删除，无界会让长驻进程无限增长）
 
 场景: 没有归属的 spawn 不伪造路径
   标签: critical
@@ -2940,7 +2941,7 @@ remote control、SDK 全是它的**投影**——所以这个 crate 里不能有
     - 发射锚计费面结构性移除：`with_tail_budgets` 与 `tail_budgets` 字段在生产源码零匹配且父循环无裁剪分支
 ### Rule: stream-retry-loop — 流中段 idle 有界重试
 
-场景: idle 杀流后同请求重发成功 等 6 项见证
+场景: idle 杀流后同请求重发成功 等 7 项见证
   标签: critical
   测试:
     过滤: test_stream_idle_retry_then_succeeds
@@ -2948,15 +2949,17 @@ remote control、SDK 全是它的**投影**——所以这个 crate 里不能有
     过滤: test_stream_retry_budget_rearms_each_dispatch_round
     过滤: test_network_stream_error_retries_then_succeeds
     过滤: test_in_band_upstream_error_skips_stream_retry
+    过滤: test_missing_usage_enters_the_stream_retry_face
     层级: 单元
-  假设 idle 杀流后同请求重发成功：第一次派发的流产出部分文本后以 `STREAM_IDLE_MESSAGE` idle 错误终止；预算耗尽保持 timeout 分类：`STREAM_RETRY_BUDGET` 预算 3 加末次共 4 次派发均以 `STREAM_IDLE_MESSAGE` idle 错误终止；跨轮派发预算重臂：第 1 轮派发两次中段停顿后以工具调用完成；流中传输错误重发成功：第一次派发的流以流中传输错误（连接重置族）终止；in-band 拒绝非瞬态不重发：派发流以 in-band 200 错误体（上游拒绝请求）终止；既有 idle 分类零回归：永不产出的挂起流（contract 044 基线）
-  当 idle 杀流后同请求重发成功：`drive_turn` phase 错误环消费到该错误且预算在；预算耗尽保持 timeout 分类：重试梯走完；跨轮派发预算重臂：第 2 轮派发再次两次中段停顿；流中传输错误重发成功：`drive_turn` phase 错误环判定该错误属瞬态传输族且预算在；in-band 拒绝非瞬态不重发：回合驱动消费到该错误；既有 idle 分类零回归：流相位预算耗尽后回合失败
+  假设 idle 杀流后同请求重发成功：第一次派发的流产出部分文本后以 `STREAM_IDLE_MESSAGE` idle 错误终止；预算耗尽保持 timeout 分类：`STREAM_RETRY_BUDGET` 预算 3 加末次共 4 次派发均以 `STREAM_IDLE_MESSAGE` idle 错误终止；跨轮派发预算重臂：第 1 轮派发两次中段停顿后以工具调用完成；流中传输错误重发成功：第一次派发的流以流中传输错误（连接重置族）终止；in-band 拒绝非瞬态不重发：派发流以 in-band 200 错误体（上游拒绝请求）终止；缺 usage 属瞬态流错误：一次派发以 `ProviderError::MissingUsage` 终止（流停在一个被要求必须有的帧之前）；既有 idle 分类零回归：永不产出的挂起流（contract 044 基线）
+  当 idle 杀流后同请求重发成功：`drive_turn` phase 错误环消费到该错误且预算在；预算耗尽保持 timeout 分类：重试梯走完；跨轮派发预算重臂：第 2 轮派发再次两次中段停顿；流中传输错误重发成功：`drive_turn` phase 错误环判定该错误属瞬态传输族且预算在；in-band 拒绝非瞬态不重发：回合驱动消费到该错误；缺 usage 属瞬态流错误：`is_transient_stream_error` 判定该错误；既有 idle 分类零回归：流相位预算耗尽后回合失败
   那么 以下各条同时成立：
     - idle 杀流后同请求重发成功：经 `ExponentialBackoff` 退避后恰发 2 次请求且事件面恰一条 `StreamRetried` attempt 1；`StreamRetried` 面先于重发派发的任何事件（先事件后睡）；无终态 Error 事件且持久化的助手回复为重生文本
     - 预算耗尽保持 timeout 分类：恰发 4 次请求且 `StreamRetried` 面恰 3 条（attempt 1..3）；终态 Error 事件 kind 为 timeout 且 `TurnCompleted` failure 同类
     - 跨轮派发预算重臂：两轮各自从 attempt 1 重新计梯（`StreamRetried` 面恰 4 条且 attempt 依次 1..2..1..2）且共 6 次派发后回合成功；预算作用域为每次派发轮：回合内前一轮的消耗不影响后一轮
     - 流中传输错误重发成功：恰发 2 次请求且事件面恰一条 `StreamRetried` attempt 1；重发后回合成功
     - in-band 拒绝非瞬态不重发：恰发 1 次请求且零 `StreamRetried` 面（重发只会重复拒绝）
+    - 缺 usage 属瞬态流错误：判定为瞬态，流级重试梯可重发同一请求（2026-11-15 实测：opencode 网关在 38 轮 / 60 次工具调用后以该错误终止一个 2270 秒的 finder 委派，重发本可成功；此臂是 core 的流级判据，provider 侧 `is_retryable` 单独存在不足以让 core 重发）
     - 既有 idle 分类零回归：终态错误事件 kind 仍为 timeout
 
 ### Rule: stream-retried-wire-face — stream_retried 词汇 wire v21 登记

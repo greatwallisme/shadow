@@ -633,6 +633,20 @@ pub struct ToolCard {
     /// on every pre-v34 session line (the record's vocabulary floor), where
     /// the card falls back to counting until its result lands.
     pub finished: Option<ToolFinished>,
+    /// The model round this card's call was announced in (2026-11-26,
+    /// contract 213 revision). A round is one provider request: it announces
+    /// all of its calls together, so every card from the same round shares
+    /// this number, and the live view opens over the highest one alone — the
+    /// CURRENT dispatch batch, never a finished delegation from an earlier
+    /// round.
+    ///
+    /// Recorded at fold time rather than re-derived from the timeline later:
+    /// a round's announcement and its execution interleave (a call can be
+    /// announced, run, and its result land before the next sibling is
+    /// announced), and a round can mix `task` with other tools, so no
+    /// arrangement of the surviving blocks tells "same round, second call"
+    /// apart from "next round, same tool".
+    pub round: u64,
 }
 
 /// The end boundary one tool card folded (contract 236).
@@ -732,11 +746,16 @@ pub enum SubagentState {
 
 impl ToolCard {
     /// Creates a collapsed card from a `ToolCall` event payload.
+    ///
+    /// `round` is the model round that announced the call
+    /// ([`Model::round`]); it groups the card into its dispatch batch for
+    /// the live subagent view.
     #[must_use]
     pub fn new(
         call_id: impl Into<String>,
         tool_name: impl Into<String>,
         arguments: serde_json::Value,
+        round: u64,
     ) -> Self {
         Self {
             call_id: call_id.into(),
@@ -754,6 +773,7 @@ impl ToolCard {
             started_at: None,
             live_elapsed_ms: None,
             finished: None,
+            round,
         }
     }
 
@@ -2781,6 +2801,18 @@ pub struct Model {
     /// Whether the view auto-follows the newest streamed content; a manual
     /// scroll pauses it (contract 052).
     follow: bool,
+    /// The model round currently being folded (2026-11-26, contract 213
+    /// revision): incremented on every PARENT `TurnUsage`, which core emits
+    /// exactly once per provider request. Cards stamped with this number
+    /// group into dispatch batches — the live view opens over the highest
+    /// group so an earlier round's finished delegations never appear beside
+    /// the current fan-out.
+    ///
+    /// `TurnUsage` and not an assistant-text block: a round can emit no
+    /// assistant text at all (a pure tool-call response), so only the usage
+    /// frame marks every round. Subagent usage never reaches this counter —
+    /// [`Self::apply`] routes origin-bearing events to the child fold first.
+    round: u64,
 }
 
 /// The blink half-cycle in ticks (contract 131 revision): every ticker that
@@ -3850,6 +3882,7 @@ impl Model {
             usage_in: 0,
             usage_out: 0,
             follow: true,
+            round: 0,
             cache: RenderCache::default(),
             tasks: Vec::new(),
             tasks_panel_open: false,
@@ -4129,11 +4162,19 @@ impl Model {
                 prompt_cache_miss_tokens,
                 completion_tokens,
                 ..
-            } => self.apply_turn_usage(
-                prompt_cache_hit_tokens,
-                prompt_cache_miss_tokens,
-                completion_tokens,
-            ),
+            } => {
+                // A parent usage frame closes one provider request: the next
+                // one is a new model round, whose calls form a fresh dispatch
+                // batch (contract 213 revision). Origin-bearing usage never
+                // reaches here — the child fold above returns first — so this
+                // counter tracks the PARENT's rounds only.
+                self.round = self.round.saturating_add(1);
+                self.apply_turn_usage(
+                    prompt_cache_hit_tokens,
+                    prompt_cache_miss_tokens,
+                    completion_tokens,
+                );
+            }
             EventKind::ToolCall {
                 call_id,
                 tool_name,
@@ -5054,12 +5095,42 @@ impl Model {
         stream
     }
 
-    /// Opens the live view over EVERY `task` card's subagent rows in
+    /// Opens the live view over the CURRENT dispatch's subagent rows in
     /// timeline order, flattened (contract 213): a parallel fan-out spans
     /// several cards, and per-card-only navigation would strand every
-    /// delegation but the newest one. `false` when there are no rows at
-    /// all — the key is inert rather than an empty shell.
+    /// delegation but one. `false` when that dispatch owns no rows yet — the
+    /// key is inert rather than an empty shell, and it never falls back to
+    /// an earlier batch's FINISHED rows.
+    ///
+    /// "Batch" is the current model round's dispatch, NOT the whole session
+    /// (2026-11-26 operator report: three dispatches showed five rows — two
+    /// delegations from an earlier round that had already finished and
+    /// reported). Ctrl-R answers "what is the CURRENT dispatch doing", so the
+    /// batch is the highest [`ToolCard::round`] among the `task` cards.
+    ///
+    /// A STILL-RUNNING row from an earlier round is the exception, and it is
+    /// load-bearing (2026-11-26 review): `x` in this view is the only
+    /// operator-facing stop face for a running delegation besides the
+    /// model-side `TaskStop` tool. A `background: true` card is stamped with
+    /// the round that dispatched it and never gets a later one, so a pure
+    /// round filter drops a long-lived detached child the moment the parent
+    /// starts a new round — leaving a runaway delegation with no operator
+    /// stop at all. Running rows therefore ride along from any round;
+    /// FINISHED rows from earlier rounds never do.
     pub fn open_subagent_view(&mut self) -> bool {
+        // One provider request announces one response's calls, so grouping by
+        // round is exactly grouping by dispatch batch.
+        let newest = self
+            .blocks
+            .iter()
+            .filter_map(|block| match block {
+                TimelineBlock::Tool { card, .. } if card.tool_name == "task" => Some(card.round),
+                _ => None,
+            })
+            .max();
+        let Some(newest) = newest else {
+            return false;
+        };
         let mut rows: Vec<SubagentViewRow> = Vec::new();
         for block in &self.blocks {
             let TimelineBlock::Tool { card, .. } = block else {
@@ -5077,14 +5148,23 @@ impl Model {
             // in a picker without the task summary. The summary is the bounded
             // description face — never the prompt.
             let description = tool_arg_summary("task", &card.arguments);
-            rows.extend(card_rows.iter().map(|row| SubagentViewRow {
-                subagent_id: row.subagent_id.clone(),
-                label: if description.is_empty() {
-                    row.label.clone()
-                } else {
-                    format!("{} \u{b7} {}", row.label, description)
-                },
-            }));
+            rows.extend(
+                card_rows
+                    .iter()
+                    // The newest batch in full; an older batch only for the
+                    // delegations still running (their `x` is unreachable
+                    // otherwise — a detached card never advances past its
+                    // dispatch round).
+                    .filter(|row| card.round == newest || row.state == SubagentState::Running)
+                    .map(|row| SubagentViewRow {
+                        subagent_id: row.subagent_id.clone(),
+                        label: if description.is_empty() {
+                            row.label.clone()
+                        } else {
+                            format!("{} \u{b7} {}", row.label, description)
+                        },
+                    }),
+            );
         }
         if rows.is_empty() {
             return false;
@@ -5347,7 +5427,7 @@ impl Model {
     /// Folds a `ToolCall` event into the card set, evicting the oldest card
     /// when the set exceeds its bound so memory stays linear (contract 052).
     fn push_tool_card(&mut self, call_id: String, tool_name: String, arguments: serde_json::Value) {
-        let card = ToolCard::new(call_id, tool_name, arguments);
+        let card = ToolCard::new(call_id, tool_name, arguments, self.round);
         self.blocks.push_back(TimelineBlock::Tool {
             card: Box::new(card),
             height: BlockHeight::default(),
@@ -9781,6 +9861,16 @@ mod tests {
             }]));
         }
 
+        /// One PARENT `TurnUsage` frame (no origin): core emits exactly one
+        /// per provider request, so this closes one model round and makes
+        /// every call announced afterwards a new dispatch batch.
+        fn round_turn_usage(seq: u64) -> Event {
+            super::event(
+                seq,
+                r#"{"type":"turn_usage","prompt_cache_hit_tokens":1,"prompt_cache_miss_tokens":1,"completion_tokens":1,"is_first":false,"is_post_compact":false,"prefix":{"system_prompt":0,"tool_schema":0,"latches":0,"conversation":0,"model":"m"}}"#,
+            )
+        }
+
         /// A pending `task` card plus one live-bound child row with the
         /// standard three-event history (text, action, result).
         fn seeded(model: &mut Model, id: &str) {
@@ -10823,10 +10913,12 @@ mod tests {
 
         #[test]
         fn test_subagent_view_flattens_all_task_cards() {
-            // A parallel fan-out spans SEVERAL task cards: the view flattens
-            // every card's rows in timeline order, so no delegation is
-            // stranded behind per-card navigation (the 213 review repro —
-            // two parallel children, only one reachable).
+            // A parallel fan-out spans SEVERAL task cards announced in the
+            // SAME model round: the view flattens every card's rows in
+            // timeline order, so no delegation is stranded behind per-card
+            // navigation (the 213 review repro — two parallel children, only
+            // one reachable). Both calls share round 0 (no usage frame in
+            // between), so this pins that a batch is not "one card".
             let mut model = Model::new();
             open_card_fixture(&mut model);
             model.apply(typed(
@@ -10892,6 +10984,165 @@ mod tests {
             assert_eq!(
                 subagent_view_key(&press(KeyCode::Char('r'), KeyModifiers::CONTROL)),
                 Some(SubagentViewKey::Close)
+            );
+        }
+
+        #[test]
+        fn test_subagent_view_lists_only_the_newest_batch() {
+            // 2026-11-26 operator report: three dispatches showed five rows in
+            // the live view — two of them delegations from an earlier round
+            // that had already finished and reported. Ctrl-R answers "what is
+            // the CURRENT dispatch doing", so walking every `task` card ever
+            // folded is the defect: the batch boundary is the model's own
+            // next round (the assistant reply that followed the old batch).
+            let mut model = Model::new();
+            model.apply(super::event(
+                1,
+                r#"{"type":"tool_call","call_id":"call-old","tool_name":"task","arguments":{"description":"old batch","prompt":"p"}}"#,
+            ));
+            model.apply(typed(
+                2,
+                EventKind::SubagentStart {
+                    agent_name: "worker".to_owned(),
+                    subagent_id: "sub-old".to_owned(),
+                    depth: 1,
+                    fingerprint: 7,
+                },
+                "sub-old",
+                "call-old",
+            ));
+            model.apply(typed(
+                3,
+                EventKind::SubagentStop {
+                    subagent_id: "sub-old".to_owned(),
+                    ok: true,
+                },
+                "sub-old",
+                "call-old",
+            ));
+            // The provider's next usage frame opens a new model round: the
+            // calls announced after it are a different dispatch batch.
+            model.apply(round_turn_usage(4));
+            model.apply(super::event(
+                5,
+                r#"{"type":"tool_call","call_id":"call-new","tool_name":"task","arguments":{"description":"new batch","prompt":"p"}}"#,
+            ));
+            model.apply(typed(
+                6,
+                EventKind::SubagentStart {
+                    agent_name: "worker".to_owned(),
+                    subagent_id: "sub-new".to_owned(),
+                    depth: 1,
+                    fingerprint: 7,
+                },
+                "sub-new",
+                "call-new",
+            ));
+            assert!(model.open_subagent_view());
+            let panel = model.subagent_view.as_ref().expect("open");
+            assert_eq!(
+                panel.rows.len(),
+                1,
+                "only the newest batch's rows: {:?}",
+                panel.rows
+            );
+            assert_eq!(
+                panel.selected_row().map(|row| row.subagent_id.as_str()),
+                Some("sub-new")
+            );
+        }
+
+        #[test]
+        fn test_subagent_view_newest_batch_without_rows_inert() {
+            // The newest batch owns no rows yet (its starts have not arrived).
+            // The view must stay inert rather than fall back to the FINISHED
+            // rows of the previous batch — those are a different dispatch.
+            // (A still-RUNNING old row would ride along on purpose: its `x`
+            // stop face must stay reachable; see
+            // `test_subagent_view_keeps_running_rows_from_earlier_round`.)
+            let mut model = Model::new();
+            model.apply(super::event(
+                1,
+                r#"{"type":"tool_call","call_id":"call-old","tool_name":"task","arguments":{"description":"old batch","prompt":"p"}}"#,
+            ));
+            model.apply(typed(
+                2,
+                EventKind::SubagentStart {
+                    agent_name: "worker".to_owned(),
+                    subagent_id: "sub-old".to_owned(),
+                    depth: 1,
+                    fingerprint: 7,
+                },
+                "sub-old",
+                "call-old",
+            ));
+            model.apply(typed(
+                3,
+                EventKind::SubagentStop {
+                    subagent_id: "sub-old".to_owned(),
+                    ok: true,
+                },
+                "sub-old",
+                "call-old",
+            ));
+            model.apply(round_turn_usage(4));
+            model.apply(super::event(
+                5,
+                r#"{"type":"tool_call","call_id":"call-new","tool_name":"task","arguments":{"description":"new batch","prompt":"p"}}"#,
+            ));
+            assert!(!model.open_subagent_view());
+            assert!(model.subagent_view.is_none());
+        }
+
+        #[test]
+        fn test_subagent_view_keeps_running_rows_from_earlier_round() {
+            // 2026-11-26 review: a `background: true` delegation is stamped
+            // with the round that dispatched it and never receives a later
+            // one, so a pure round filter silently drops a STILL-RUNNING
+            // detached child as soon as the parent opens a new round. `x` in
+            // this view is the only operator-facing stop face for a running
+            // delegation besides the model-side `TaskStop`, so dropping it
+            // strands a runaway child with no operator control.
+            let mut model = Model::new();
+            model.apply(super::event(
+                1,
+                r#"{"type":"tool_call","call_id":"call-bg","tool_name":"task","arguments":{"description":"detached","prompt":"p","background":true}}"#,
+            ));
+            // The poll seeds the detached card's row (its start record never
+            // reaches the model), and it stays Running.
+            model.sync_running_delegations(&[shadow_core::subagent::RunningDelegation {
+                subagent_id: "sub-bg".to_owned(),
+                agent_name: "finder-bg".to_owned(),
+                parent_call_id: Some("call-bg".to_owned()),
+                started_at: chrono::DateTime::from_timestamp(1_000, 0).expect("fixed epoch"),
+            }]);
+            // A new round, then a foreground dispatch in it.
+            model.apply(round_turn_usage(2));
+            model.apply(super::event(
+                3,
+                r#"{"type":"tool_call","call_id":"call-fg","tool_name":"task","arguments":{"description":"foreground","prompt":"p"}}"#,
+            ));
+            model.apply(typed(
+                4,
+                EventKind::SubagentStart {
+                    agent_name: "worker".to_owned(),
+                    subagent_id: "sub-fg".to_owned(),
+                    depth: 1,
+                    fingerprint: 7,
+                },
+                "sub-fg",
+                "call-fg",
+            ));
+            assert!(model.open_subagent_view());
+            let panel = model.subagent_view.as_ref().expect("open");
+            let ids: Vec<&str> = panel.rows.iter().map(|r| r.subagent_id.as_str()).collect();
+            assert!(
+                ids.contains(&"sub-bg"),
+                "a still-running detached delegation stays reachable for `x`: {ids:?}"
+            );
+            assert!(
+                ids.contains(&"sub-fg"),
+                "the current batch's own row still leads the view: {ids:?}"
             );
         }
 
@@ -14192,7 +14443,7 @@ mod tests {
         // The expanded card's cached argument lines equal a fresh
         // to_string_pretty serialization — the cache never serves stale or
         // divergent output (contract 071).
-        let card = super::ToolCard::new("c1", "bash", serde_json::json!({ "cmd": "ls -la" }));
+        let card = super::ToolCard::new("c1", "bash", serde_json::json!({ "cmd": "ls -la" }), 0);
         let cached = card.arg_lines();
         let fresh = serde_json::to_string_pretty(&card.arguments).expect("serializes");
         let fresh_lines: Vec<String> = fresh.lines().map(str::to_owned).collect();
@@ -16194,6 +16445,7 @@ mod tests {
                 one_finding("wedged submitter stalls the turn", 655),
                 { "file": "a.rs", "summary": "no line face", "failure_scenario": "f" }
             ])),
+            0,
         );
         assert!(!card.expanded);
         let rows = super::tool_card_row_texts(&card, &[], 100);
@@ -16220,6 +16472,7 @@ mod tests {
             "call-2",
             "report_findings",
             report_findings_args(&serde_json::Value::Array(findings)),
+            0,
         );
         let rows = super::tool_card_row_texts(&card, &[], 100);
         assert_eq!(rows.len(), 1 + super::REPORT_FINDINGS_COLLAPSED_CAP + 1);
@@ -16251,6 +16504,7 @@ mod tests {
                     "outcome": "fixed"
                 }
             ])),
+            0,
         );
         let mut expanded = card.clone();
         expanded.expanded = true;
@@ -16286,6 +16540,7 @@ mod tests {
             "call-4",
             "report_findings",
             report_findings_args(&serde_json::Value::Array(findings.clone())),
+            0,
         );
         let mut expanded = collapsed.clone();
         expanded.expanded = true;
@@ -19688,6 +19943,7 @@ mod command_text_render_177 {
                 "old_string": "A\nB\nC",
                 "new_string": "A\nX\nC"
             }),
+            0,
         );
         card.result = Some(super::ToolResultView::from_reference(
             true,
@@ -19710,6 +19966,7 @@ mod command_text_render_177 {
                 "old_string": "A\nB\nC",
                 "new_string": "A\nX\nC"
             }),
+            0,
         );
         let preview = card.edit_write_preview().expect("a diff");
         let faces: Vec<(super::DiffLineKind, &str)> = preview
@@ -19731,6 +19988,7 @@ mod command_text_render_177 {
             "c2",
             "write",
             serde_json::json!({ "path": "f.rs", "content": "a\nb" }),
+            0,
         );
         let preview = card.edit_write_preview().expect("a diff");
         assert!(
@@ -19750,14 +20008,16 @@ mod command_text_render_177 {
             "c3",
             "edit",
             serde_json::json!({ "path": "f", "old_string": "x", "new_string": "x" }),
+            0,
         );
         assert!(noop.edit_write_preview().is_none());
-        let missing = super::ToolCard::new("c4", "edit", serde_json::json!({ "path": "f" }));
+        let missing = super::ToolCard::new("c4", "edit", serde_json::json!({ "path": "f" }), 0);
         assert!(missing.edit_write_preview().is_none());
         let other = super::ToolCard::new(
             "c5",
             "read",
             serde_json::json!({ "path": "f", "old_string": "a", "new_string": "b" }),
+            0,
         );
         assert!(other.edit_write_preview().is_none());
     }
@@ -19793,6 +20053,7 @@ mod command_text_render_177 {
             "c6",
             "edit",
             serde_json::json!({ "path": "f.rs", "old_string": "a", "new_string": "b" }),
+            0,
         );
         let rows = super::tool_card_rows(&card, &[], 100);
         assert_eq!(rows.len(), 3, "head + the two diff rows");
@@ -19835,6 +20096,7 @@ mod command_text_render_177 {
                 "old_string": "a",
                 "new_string": "b"
             }),
+            0,
         );
         card.result = Some(super::ToolResultView::from_reference(
             false,
@@ -19887,7 +20149,8 @@ mod command_text_render_177 {
         );
         // The dim face still exists: an expanded read card's argument row
         // is dim (call preview, never brightened).
-        let mut read_card = super::ToolCard::new("c7", "read", serde_json::json!({ "path": "f" }));
+        let mut read_card =
+            super::ToolCard::new("c7", "read", serde_json::json!({ "path": "f" }), 0);
         read_card.expanded = true;
         let rows = super::tool_card_rows(&read_card, &[], 100);
         let lines = renderer.styled_card_rows(&read_card, rows, None);

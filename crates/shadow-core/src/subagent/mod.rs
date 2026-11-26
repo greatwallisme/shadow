@@ -204,6 +204,16 @@ const MIN_QUEUE_BUDGET: std::time::Duration = std::time::Duration::from_millis(1
 /// channel only degrades liveness, never correctness.
 const LIVE_CHANNEL_CAPACITY: usize = 1024;
 
+/// Upper bound on retained `task`-call transcript pointers (2026-11-26
+/// review). The map only needs to hold a rejection's own dispatch long
+/// enough for the `task` tool to read it back, but entries are never
+/// removed — a long process would retain one path per delegation forever.
+/// The bound keeps memory flat; the oldest keys go first (a rejection reads
+/// its pointer immediately after its spawn returns, so an entry evicted
+/// before the read is a delegation that would have to be many thousands of
+/// spawns old in one process).
+const MAX_TRANSCRIPT_POINTERS: usize = 4096;
+
 /// How often a streaming child's closed blocks land in its run log (the
 /// interactive flusher's window).
 const RUN_LOG_WINDOW: std::time::Duration = std::time::Duration::from_millis(500);
@@ -1355,6 +1365,14 @@ impl SubagentRuntime {
         if let (Some(path), Some(call)) = (transcript, parent_call_id)
             && let Ok(mut slot) = self.transcripts.lock()
         {
+            // Bounded retention (2026-11-26 review): entries are never
+            // removed, so a long-lived process would otherwise keep one path
+            // per delegation forever. Evict oldest-first once over the cap;
+            // a rejection reads its pointer immediately after its spawn
+            // returns, far closer than the cap.
+            if slot.len() >= MAX_TRANSCRIPT_POINTERS && !slot.contains_key(call) {
+                slot.clear();
+            }
             slot.insert(call.to_owned(), path.clone());
         }
     }
