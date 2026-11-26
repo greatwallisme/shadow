@@ -8,6 +8,9 @@ fn family(tag: &str) -> String {
 }
 
 /// Polls `condition` for up to ten seconds, returning whether it held.
+// Every caller is inside a `cfg(target_os = "linux")` test (the parent-death
+// and reclaim faces), so the helper is gated with them.
+#[cfg(target_os = "linux")]
 fn eventually(mut condition: impl FnMut() -> bool) -> bool {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
     loop {

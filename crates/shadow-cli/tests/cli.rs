@@ -975,6 +975,10 @@ fn test_serve_fires_session_end_on_server_exit() {
     );
 }
 
+// Unix-only: graceful shutdown is delivered with `libc::kill(SIGTERM)`, the
+// documented signal for the serve entry on unix. Windows has no `kill` and no
+// SIGTERM, and `serve` shutdown there is not signal-driven.
+#[cfg(unix)]
 #[test]
 fn test_serve_reports_failed_session_end_hook() {
     // Contract 229 review fix: the funnel surfaces execution-level failures

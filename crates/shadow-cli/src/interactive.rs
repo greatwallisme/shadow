@@ -80,10 +80,15 @@ pub(crate) use gates::{
 
 // The host-loop cluster is re-exported at the parent path.
 pub(crate) use host_loop::{
-    DrawDecision, FlushLane, IdleWake, LiveTurnFlusher, MemoryArms, ProbeFd, ProbeFdKind, WakeKind,
-    is_ctrl_c, is_live_only, probe_fd_kind, refresh_stats, render_policy, request_reader_shutdown,
-    spawn_event_reader, spawn_torn_tty_watchdog, surface_diag_alert, toolset_changed_notices,
+    DrawDecision, FlushLane, IdleWake, LiveTurnFlusher, MemoryArms, WakeKind, is_ctrl_c,
+    is_live_only, refresh_stats, render_policy, request_reader_shutdown, spawn_event_reader,
+    surface_diag_alert, toolset_changed_notices,
 };
+// The hangup-probe cluster is Unix-only (fd link state on devtmpfs). Naming it
+// in the unconditional re-export above made the Windows build look for symbols
+// that do not exist there.
+#[cfg(unix)]
+pub(crate) use host_loop::{ProbeFd, ProbeFdKind, probe_fd_kind, spawn_torn_tty_watchdog};
 
 /// Re-derive `Model::ide_pill` from the shared selection cache
 /// (REQ-SHADOW-049-PILL).
@@ -2185,7 +2190,13 @@ async fn event_loop(
     // It polls with a short timeout and exits as soon as the channel closes
     // (the loop returned) — a plain blocking `read` would keep the tokio
     // runtime's blocking pool from ever draining on exit (contract 131).
+    // The `probe` argument is `#[cfg(unix)]` on the callee, so the call site
+    // must carry the same gate: on Windows the parameter does not exist and
+    // `probe` is never bound.
+    #[cfg(unix)]
     let _reader = spawn_event_reader(probe, shutdown_rx.clone(), hangup_tx.clone(), tx.clone());
+    #[cfg(not(unix))]
+    let _reader = spawn_event_reader(shutdown_rx.clone(), hangup_tx.clone(), tx.clone());
     // shadow-166 WATCHDOG: independent of the reader task on purpose — the
     // orphaned-pty shape wedges the reader INSIDE crossterm's own readiness
     // loop where no further probe code ever runs. It watches an owned

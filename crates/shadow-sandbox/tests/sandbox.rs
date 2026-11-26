@@ -1024,6 +1024,9 @@ async fn test_sandbox_container_timeout_honest() {
 /// Contract 126 R8 / 127 R8 reap-deadline group kill over an independent
 /// magic probe per binding: the pgrep cross-check must not observe a sibling
 /// instance's grandchild, so each binding owns its own magic argument.
+// Both callers are `cfg(unix)`: the reap-deadline group kill is a unix
+// process-group concept. Without the gate this helper was dead code on Windows.
+#[cfg(unix)]
 async fn sandbox_daemonize_reap_deadline_with_magic(magic: &str) {
     let sandbox = Sandbox::init(SandboxConfig::default())
         .await

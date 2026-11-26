@@ -918,6 +918,8 @@ fn test_shadow_process_timeout_not_false_positive() {
     );
 }
 
+// The target below is `cfg(unix)`, so the wrapper carries the same gate.
+#[cfg(unix)]
 #[test]
 fn test_shadow_process_output_capped_128() {
     test_shadow_process_output_capped();

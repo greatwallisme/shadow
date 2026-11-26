@@ -5844,6 +5844,7 @@ pub(crate) mod tests {
     fn test_platform_global_config_home_shape() {
         // The home shape pins the user decision of 2026-09-01:
         // <HOME>/.shadow/shadow.toml — not the legacy ~/.config layout.
+        #[cfg(not(target_os = "windows"))]
         let env = BTreeMap::from([("HOME".to_owned(), "/home/op".to_owned())]);
         #[cfg(target_os = "windows")]
         let env = BTreeMap::from([("USERPROFILE".to_owned(), r"C:\Users\op".to_owned())]);

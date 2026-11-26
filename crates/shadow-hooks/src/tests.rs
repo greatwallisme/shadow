@@ -2123,6 +2123,8 @@ fn test_hook_bare_name_resolves_via_seeded_path() {
 /// `test_sandbox_unbounded_output_capped_with_magic`): each instance gets its
 /// own token, and the token is neither a prefix nor a suffix of any existing
 /// magic string.
+// Only the unix process-group fixture reads this.
+#[cfg(unix)]
 const PROCESS_GROUP_PROBE_TOKEN: &str = "hooks-pgroup-tk";
 
 #[cfg(unix)]

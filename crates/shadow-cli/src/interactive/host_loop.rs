@@ -158,6 +158,10 @@ pub(crate) fn fd_link_broken(fd: libc::c_int) -> bool {
     }
 }
 
+// Unix-only: the watchdog's premise is `st_nlink == 0` on a devtmpfs pts, and
+// `fd_link_broken` it calls is `cfg(unix)`. Windows has no equivalent
+// torn-terminal shape, so the function is absent there rather than a no-op.
+#[cfg(unix)]
 #[allow(
     clippy::exit,
     reason = "torn-terminal last resort: the pts is unlinked so raw-mode restore has no target; termination beats an immortal burning process"

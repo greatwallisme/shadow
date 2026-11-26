@@ -671,6 +671,10 @@ async fn shutdown_signal(
     }
     let _ = tokio::signal::ctrl_c().await;
     shutting_down.store(true, std::sync::atomic::Ordering::SeqCst);
+    // `sources` carries the SIGTERM receiver, a unix-only arm; naming it here
+    // keeps the parameter used on Windows, where nothing reads it.
+    #[cfg(not(unix))]
+    let _ = sources;
 }
 
 /// The signal arm's drain sequence (contract 162, decision D-2=a): the

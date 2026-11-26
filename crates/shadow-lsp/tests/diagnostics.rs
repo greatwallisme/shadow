@@ -315,7 +315,11 @@ async fn test_lsp_session_exit_reaps_all_servers() {
     let manager = Arc::new(LspRouter::new(configs, 50));
     let client_a = manager.open_document(&a).await.expect("a opens").client;
     let client_b = manager.open_document(&b).await.expect("b opens").client;
+    // Only the linux belt-and-braces block below reads these; computing them
+    // on every platform left them unused elsewhere.
+    #[cfg(target_os = "linux")]
     let pid_a = client_a.child_id().expect("a has a child");
+    #[cfg(target_os = "linux")]
     let pid_b = client_b.child_id().expect("b has a child");
     manager.shutdown_all().await;
     assert!(

@@ -600,6 +600,15 @@ fn spawn_signal_face(share: DiagShare) {
 #[cfg(not(unix))]
 fn spawn_signal_face(_share: DiagShare) {}
 
+// The no-op twin, needed whenever the real one is compiled out. It is
+// reached only from `spawn_signal_face`, which is `cfg(unix)`; on Windows
+// nothing calls it, so the binding is unix-only to avoid dead code there.
+#[cfg(all(
+    unix,
+    not(all(feature = "profiling", target_os = "linux", target_env = "gnu"))
+))]
+fn maybe_pprof_capture(_share: &DiagShare) {}
+
 #[cfg(all(feature = "profiling", target_os = "linux", target_env = "gnu"))]
 fn maybe_pprof_capture(share: &DiagShare) {
     if std::env::var("SHADOW_PPROF").ok().as_deref() != Some("1") {
@@ -625,9 +634,6 @@ fn maybe_pprof_capture(share: &DiagShare) {
         }
     });
 }
-
-#[cfg(not(all(feature = "profiling", target_os = "linux", target_env = "gnu")))]
-fn maybe_pprof_capture(_share: &DiagShare) {}
 
 /// The `/status` panel's hook-execution section (C3).
 ///

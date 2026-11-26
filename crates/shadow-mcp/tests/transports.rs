@@ -411,6 +411,9 @@ async fn test_stdio_empty_command_errors_not_panics() {
     );
 }
 
+// The target below is `cfg(unix)`, so the wrapper carries the same gate: a
+// wrapper without it names a function that does not exist on Windows.
+#[cfg(unix)]
 #[test]
 fn test_stdio_notification_skipped_not_fatal_89() {
     test_stdio_notification_skipped_not_fatal();

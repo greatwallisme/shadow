@@ -5683,6 +5683,9 @@ fn test_temp_dir_guard_cleans_on_drop() {
     assert!(!path.exists(), "guard cleaned up after a panic unwind");
 }
 
+// Unix-only: the fixture proves a reaped pid via `libc::kill(pid, 0) != 0`,
+// which is the unix liveness probe. Windows has no `kill` in libc.
+#[cfg(unix)]
 #[test]
 fn test_temp_dir_guard_reaps_dead_run_dirs() {
     // A Drop guard cannot run when the test binary is SIGKILLed, so the

@@ -5,10 +5,14 @@
 //! inode is stable). Lock POLICY (hard error vs best-effort degrade) lives
 //! at the call sites, not here.
 
+use std::io;
 #[cfg(unix)]
 use std::os::unix::io::AsRawFd;
 use std::path::Path;
-use std::{fs, io};
+// `fs` is only touched by the unix implementation (the Windows face is a
+// no-op struct), so it is gated with the code that uses it.
+#[cfg(unix)]
+use std::fs;
 
 /// An exclusive advisory lock held on an open file or directory for the
 /// duration of a read→write critical section.
@@ -80,17 +84,14 @@ impl Drop for FlockGuard {
 #[cfg(not(unix))]
 pub(crate) struct FlockGuard;
 
+/// No-op: no flock on this platform.
+///
+/// Only `lock_creatable` exists here. The unix twin also has
+/// `lock_existing`, but its sole caller (`history::lock_history_best_effort`)
+/// is itself `cfg(unix)` — carrying a Windows no-op that nothing calls made
+/// the symbol dead code on the only platform it compiled for.
 #[cfg(not(unix))]
 impl FlockGuard {
-    /// No-op: no flock on this platform.
-    ///
-    /// # Errors
-    ///
-    /// Never fails.
-    pub(crate) fn lock_existing(_path: &Path) -> io::Result<Self> {
-        Ok(Self)
-    }
-
     /// No-op: no flock on this platform.
     ///
     /// # Errors

@@ -247,6 +247,24 @@ pub use unix::{
     capture_signal, capture_thread_stack, handler_tid, install_signal_handler, is_armed,
 };
 
+/// Whether a stack-capture signal handler is installed in this process.
+///
+/// The Unix face installs a real handler and records the fact; Windows has no
+/// equivalent signal round-trip, so this is always `false` there. It exists on
+/// every platform because callers (`panic_hook`) ask the question
+/// unconditionally — gating the export behind `cfg(unix)` compiled on Linux and
+/// broke only the Windows build.
+#[cfg(not(unix))]
+#[must_use]
+pub const fn is_armed() -> bool {
+    false
+}
+
+/// No signal handler exists to install on this platform; the panic hook's
+/// `backtrace` fallback covers the same ground without a round-trip.
+#[cfg(not(unix))]
+pub const fn install_signal_handler() {}
+
 /// Captures the stack of an arbitrary thread when the platform supports it.
 ///
 /// Returns `None` on platforms without a capture face (and on any capture
@@ -256,7 +274,10 @@ pub use unix::{
 #[must_use]
 pub fn capture(target: ThreadTarget) -> Option<CapturedStack> {
     match target {
+        #[cfg(unix)]
         ThreadTarget::Unix(tid) => capture_thread_stack(tid),
+        #[cfg(not(unix))]
+        ThreadTarget::Unix(_) => None,
         #[cfg(windows)]
         ThreadTarget::Windows(tid) => windows::capture_thread_stack(tid),
         #[cfg(not(windows))]
@@ -314,6 +335,33 @@ pub enum ThreadTarget {
 mod unix {
     use super::{CapturedStack, MAX_FRAMES, ModuleSite};
     use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+
+    /// The calling thread's own id, in the platform's native coordinate.
+    ///
+    /// The signal handler needs this, and it runs where a `libc::SYS_gettid`
+    /// syscall is only correct on Linux: macOS names threads by Mach port and
+    /// has no `SYS_gettid` at all (the constant does not exist, so referencing
+    /// it fails the build rather than returning a wrong number). Keeping the
+    /// platform split here means every caller reads one name.
+    #[must_use]
+    pub(super) fn current_tid() -> u64 {
+        #[cfg(target_os = "linux")]
+        {
+            // SAFETY: `gettid` is a plain syscall with no pointer arguments.
+            unsafe { libc::syscall(libc::SYS_gettid) }.cast_unsigned()
+        }
+        #[cfg(target_os = "macos")]
+        {
+            // SAFETY: both calls take and return the current thread's own handles.
+            (unsafe { libc::pthread_mach_thread_np(libc::pthread_self()) }) as u64
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        {
+            // Other unix targets have neither face; the same value
+            // `current_target` reports (no target) is the honest answer.
+            0
+        }
+    }
 
     /// The signal used to interrupt a target thread.
     ///
@@ -466,10 +514,9 @@ mod unix {
             chain_to_previous();
             return;
         }
-        // SAFETY: gettid takes no arguments and reports the calling thread's
-        // own kernel id; storing it is one atomic write.
-        let own = unsafe { libc::syscall(libc::SYS_gettid) };
-        HANDLER_TID.store(own as u64, Ordering::SeqCst);
+        // Signal-safe: the platform helper is a syscall or a libc accessor,
+        // no allocation, no lock.
+        HANDLER_TID.store(current_tid(), Ordering::SeqCst);
         let mut count = 0usize;
         let mut truncated = false;
         // The closure allocates nothing and only writes into the static
@@ -853,6 +900,11 @@ mod windows {
 )]
 mod tests {
     use super::*;
+    // The tests below call the platform thread-id helper directly; it lives in
+    // the private `unix` module and is not re-exported (nothing in src/ needs
+    // it at this level). Importing it here keeps the test bodies on one name.
+    #[cfg(unix)]
+    use super::unix::current_tid;
 
     #[test]
     fn test_module_offset_is_stable_across_runs() {
@@ -969,11 +1021,9 @@ mod tests {
         // The capture face's own contract: a live thread produces frames.
         // Target is THIS thread, which is guaranteed to be running.
         install_signal_handler();
-        // SAFETY: gettid takes no arguments and cannot fail for the calling
-        // thread; the return is the caller's own kernel id.
-        let tid = unsafe { libc::syscall(libc::SYS_gettid) };
-        assert!(tid > 0, "gettid must succeed on linux");
-        let captured = capture_thread_stack(tid as u64);
+        let tid = current_tid();
+        assert!(tid > 0, "the calling thread must be nameable");
+        let captured = capture_thread_stack(tid);
         #[cfg(target_os = "linux")]
         {
             let stack = captured.unwrap_or_else(|| panic!("capture must succeed on linux"));
@@ -1015,9 +1065,7 @@ mod tests {
             // uninstalling a handler, which would corrupt the other tests.
             return;
         }
-        // SAFETY: gettid takes no arguments and reports the calling thread's
-        // own kernel id.
-        let tid = unsafe { libc::syscall(libc::SYS_gettid) } as u64;
+        let tid = current_tid();
         assert!(
             capture_thread_stack(tid).is_none(),
             "an unarmed capture declines instead of delivering a fatal signal"
@@ -1032,9 +1080,7 @@ mod tests {
         // is the whole point of removing the lazy install.
         install_signal_handler();
         assert!(unix::is_armed(), "install marks the process armed");
-        // SAFETY: gettid takes no arguments and reports the calling thread's
-        // own kernel id.
-        let tid = unsafe { libc::syscall(libc::SYS_gettid) } as u64;
+        let tid = current_tid();
         assert!(
             capture_thread_stack(tid).is_some(),
             "an armed capture succeeds"
@@ -1120,10 +1166,7 @@ mod tests {
 
         #[inline(never)]
         fn burn_loop() {
-            // SAFETY: gettid takes no arguments and reports this thread's own
-            // kernel id; the store publishes it to the capturing thread.
-            let own = unsafe { libc::syscall(libc::SYS_gettid) };
-            TID.store(own as usize, AtomicOrdering::SeqCst);
+            TID.store(current_tid() as usize, AtomicOrdering::SeqCst);
             let mut spun = 0u64;
             while STOP.load(AtomicOrdering::SeqCst) == 0 {
                 spun = spun.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
@@ -1145,9 +1188,7 @@ mod tests {
             std::hint::spin_loop();
         }
         let target = TID.load(AtomicOrdering::SeqCst) as u64;
-        // SAFETY: gettid takes no arguments and reports the calling thread's
-        // own kernel id; the value is only compared against the target.
-        let caller = unsafe { libc::syscall(libc::SYS_gettid) } as u64;
+        let caller = current_tid();
         assert_ne!(target, caller, "the probe must run on a different thread");
         let stack = capture_thread_stack(target).expect("capturing a spinning thread must succeed");
         STOP.store(1, AtomicOrdering::SeqCst);

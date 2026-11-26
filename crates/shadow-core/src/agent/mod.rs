@@ -1764,6 +1764,9 @@ pub(crate) mod testutil {
     /// debris then accumulates across runs — measured 2026-11-02 on the pty
     /// family (16 stale roots from one interrupted workspace run). Reaping at
     /// CREATION is the one point every run reaches.
+    // The only callers live in `cfg(unix)` tests (the dead-pid probe needs
+    // `libc::kill`), so the helper is gated with them.
+    #[cfg(unix)]
     pub(crate) fn reap_stale_temp_dirs(family: &str) -> usize {
         shadow_testkit::reap_stale(family)
     }

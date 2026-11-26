@@ -339,7 +339,10 @@ fn read_passphrase_silent() -> std::io::Result<String> {
     if ok == 0 {
         return Err(std::io::Error::last_os_error());
     }
-    struct Restore(isize, u32);
+    // The field type is windows-sys's `HANDLE` (`*mut c_void`), not an
+    // integer. Declaring it `isize` compiled only because this module is
+    // `cfg(windows)` and so was never type-checked on the Linux dev host.
+    struct Restore(windows_sys::Win32::Foundation::HANDLE, u32);
     impl Drop for Restore {
         fn drop(&mut self) {
             // SAFETY: mirror of the mode set above on the same handle.

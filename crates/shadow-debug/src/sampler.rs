@@ -833,6 +833,8 @@ mod tests {
     use super::*;
     use std::time::Duration;
 
+    // Both fixtures feed the `/proc` parser test, which is linux-only.
+    #[cfg(target_os = "linux")]
     const STATUS_FIXTURE: &str = "Name:\tshadow\n\
         Umask:\t0022\n\
         State:\tS (sleeping)\n\
@@ -842,6 +844,7 @@ mod tests {
         Threads:\t12\n\
         SigQ:\t0/128000\n";
 
+    #[cfg(target_os = "linux")]
     const STAT_FIXTURE: &str = "1234 (shadow worker) S 1000 2000 3000 0 -1 4194304 500 0 2 0 140 60 0 0 20 0 12 0 900 104857600 4800 18446744073709551615 1 1 0 0 0 0 0 0 0 0 0 0 17 1 0 0 0 0 0";
 
     #[cfg(target_os = "linux")]

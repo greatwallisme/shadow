@@ -193,8 +193,13 @@ pub fn key_path_for(project_dir: &Path) -> PathBuf {
 ///
 /// Returns `Error::Key` when permissions are not 0600.
 pub fn check_key_permissions(key_path: &Path) -> Result<(), Error> {
+    // Both bindings feed the unix mode check below and nothing else. On
+    // Windows this function has no permission face to inspect, so they are
+    // gated with their consumer rather than left unused.
+    #[cfg(unix)]
     let metadata = std::fs::metadata(key_path)
         .map_err(|e| Error::Key(format!("cannot stat key file {}: {e}", key_path.display())))?;
+    #[cfg(unix)]
     let permissions = metadata.permissions();
     #[cfg(unix)]
     {
@@ -206,6 +211,11 @@ pub fn check_key_permissions(key_path: &Path) -> Result<(), Error> {
             )));
         }
     }
+    // Windows has no POSIX mode bits, so there is nothing to verify. The
+    // parameter is still named for the signature, but `_` keeps it from
+    // reading as an unused binding.
+    #[cfg(not(unix))]
+    let _ = key_path;
     Ok(())
 }
 
@@ -342,6 +352,10 @@ mod hex_tests {
     }
 }
 
-#[cfg(test)]
+// The key-permission tests assert POSIX mode bits (`0o600` on a generated
+// key, rejection of a world-readable one). Windows has no mode bits, and the
+// behaviour they pin (unix permission enforcement) does not exist there, so
+// the module is gated rather than rewritten.
+#[cfg(all(test, unix))]
 #[path = "tests/key_tests.rs"]
 mod tests;

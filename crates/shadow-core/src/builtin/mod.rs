@@ -3377,12 +3377,18 @@ impl Tool for BashTool {
                     })?;
                 (outcome.output, outcome.success)
             } else {
+                // Every field feeds `local_shell`'s POSIX body; the Windows
+                // twin takes `_identity` and reads none of them, so the
+                // snapshots are only taken where they are consumed.
+                #[cfg(not(target_os = "windows"))]
                 let identity = BashIdentity {
                     session_id: ctx.session_id_snapshot(),
                     effort: ctx.effort_snapshot(),
                     subagent: ctx.origin().is_subagent(),
                     env_dir: ctx.session_env_dir_snapshot(),
                 };
+                #[cfg(target_os = "windows")]
+                let identity = BashIdentity::default();
                 let collected =
                     Box::pin(local_shell(&input, &spawn_cwd, per_call_timeout, &identity)).await?;
                 (collected.output, collected.success)
@@ -3434,6 +3440,13 @@ impl Tool for BashTool {
 /// effort flip reaches the very next command. `env_dir` is the harvest-chain
 /// root (`None` = the chain is off and the child sources nothing).
 #[derive(Debug, Default, Clone)]
+#[cfg_attr(
+    target_os = "windows",
+    expect(
+        dead_code,
+        reason = "the Windows `local_shell` accepts `_identity` for signature parity and reads none of these fields; they exist so the same construction site compiles on both platforms"
+    )
+)]
 struct BashIdentity {
     session_id: Option<String>,
     effort: Option<String>,
@@ -3449,8 +3462,13 @@ struct BashIdentity {
 /// hazard exists. The `; ` tail keeps the user command's exit code
 /// authoritative. A compile-time constant — every Bash call reads it, none
 /// allocates it.
+// Bash-only: the only consumer is `local_shell`, which is
+// `cfg(not(target_os = "windows"))`. Without the same gate the constant is
+// dead code on Windows.
+#[cfg(not(target_os = "windows"))]
 const HARVEST_PREFIX: &str = "if [ -n \"${SHADOW_ENV_DIR:-}\" ]; then for f in \"$SHADOW_ENV_DIR\"/*.sh; do [ -f \"$f\" ] && . \"$f\"; done; fi; ";
 
+#[cfg(not(target_os = "windows"))]
 #[must_use]
 fn harvest_prefix(enabled: bool) -> &'static str {
     if enabled { HARVEST_PREFIX } else { "" }
@@ -5236,8 +5254,11 @@ mod tests {
     /// Records the paths handed to the LSP edit-sync hook, so a test can pin
     /// the spelling the tool reports (lexical vs canonical).
     #[derive(Debug)]
+    // Constructed only by the `cfg(unix)` file-tools test below.
+    #[cfg(unix)]
     struct CaptureEditHook(std::sync::Mutex<Vec<std::path::PathBuf>>);
 
+    #[cfg(unix)]
     impl crate::toolkit::LspEditHook for CaptureEditHook {
         fn file_edited<'a>(
             &'a self,
@@ -5309,6 +5330,9 @@ mod tests {
     /// `yes` probe before the group kill lands, and the next run's `pgrep`
     /// assertion would match the stale process. Best effort — no match is
     /// not an error (pkill exits 1).
+    // Both callers are `cfg(unix)` fixtures (they `pgrep` a stale process
+    // group), so the helper is gated with them.
+    #[cfg(unix)]
     fn kill_stale_probe(token: &str) {
         let _ = std::process::Command::new("pkill")
             .args(["-9", "-f", token])
@@ -5447,11 +5471,14 @@ mod tests {
         );
     }
 
+    // The target below is `cfg(unix)`; the wrapper needs the same gate.
+    #[cfg(unix)]
     #[test]
     fn test_collect_child_output_drain_discards_133() {
         test_collect_child_output_drain_discards();
     }
 
+    #[cfg(unix)]
     #[test]
     fn test_collect_child_output_drain_discards_128() {
         test_collect_child_output_drain_discards();
@@ -5494,11 +5521,13 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[test]
     fn test_collect_child_output_daemonize_reap_bounded_133() {
         test_collect_child_output_daemonize_reap_bounded();
     }
 
+    #[cfg(unix)]
     #[test]
     fn test_collect_child_output_daemonize_reap_bounded_128() {
         test_collect_child_output_daemonize_reap_bounded();
@@ -5629,11 +5658,15 @@ mod tests {
         let _ = child.wait().await;
     }
 
+    // Unix-only: the fixture spawns with `process_group(0)` and reaps with
+    // `kill -9 -- -<pgid>`, both unix process-group concepts.
+    #[cfg(unix)]
     #[test]
     fn test_collect_child_output_post_cap_grace_kills_immortal_133() {
         test_collect_child_output_post_cap_grace_kills_immortal();
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn test_collect_child_output_post_cap_grace_kills_immortal() {
         // An immortal producer (`yes`) under a generous 10 s deadline: the

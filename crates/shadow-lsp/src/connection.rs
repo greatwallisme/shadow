@@ -697,6 +697,9 @@ async fn wait_on_child(mut child: Child, shared: Arc<Shared>) {
             // Signal the GROUP, not just the direct child: an `npx` wrapper's
             // grandchild inherits the pipes and would keep stdout open, so
             // waiting on the direct child alone never unblocks the reader.
+            // `pid` feeds the group kill, which is unix-only; computing it
+            // unconditionally left it unused on Windows.
+            #[cfg(unix)]
             let pid = child.id();
             let _ = child.start_kill();
             #[cfg(unix)]

@@ -5660,6 +5660,8 @@ mod tests {
     /// takes a named path — the readable form the units-choice lint asks
     /// for, with no suppression attribute anywhere.
     const RETENTION_SECS: u64 = 30 * 24 * 60 * 60;
+    // Read only by the unix stale-reclaim test.
+    #[cfg(unix)]
     const STALE_AGE_SECS: u64 = 40 * 24 * 60 * 60;
 
     /// Backdates a session file's mtime so sweep tests can age one file
@@ -6994,6 +6996,10 @@ mod tests {
     /// the same lock — the probes measure a global, not their own reads.
     static RCHAR_PROBE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
+    // The wrapper below delegates to a test that reads /proc, so it carries the
+    // same gate as its target. Without it the wrapper exists on Windows while
+    // the function it calls does not, which fails the Windows build.
+    #[cfg(target_os = "linux")]
     #[test]
     fn test_warm_cache_appends_do_not_reread_file_57() {
         // The rchar probe lock is taken inside the original test body —

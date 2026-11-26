@@ -4,16 +4,24 @@
 //! the burning thread by name, and leave an incident bundle whose thread
 //! table names it — the exact localization the user could not get before.
 
+// The whole file is a single `cfg(target_os = "linux")` test (it reads
+// /proc and signals a burner thread), so every import below is linux-only.
+#[cfg(target_os = "linux")]
 use std::sync::Arc;
+#[cfg(target_os = "linux")]
 use std::sync::atomic::{AtomicBool, Ordering};
+#[cfg(target_os = "linux")]
 use std::time::Duration;
 
+#[cfg(target_os = "linux")]
 use shadow_debug::{AlertRecord, DiagConfig};
+#[cfg(target_os = "linux")]
 use shadow_protocol::event::RESOURCE_ALERT_SPIN_SUSPECTED;
 
 /// The burner publishes its own kernel tid here (a process-wide atomic, not a
 /// `thread_local`: the test thread reads it, and a thread_local set on the
 /// burner is invisible to every other thread).
+#[cfg(target_os = "linux")]
 static BURNER_TID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 #[cfg(target_os = "linux")]

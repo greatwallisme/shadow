@@ -186,6 +186,8 @@ pub fn read_proc_sample(pid: u32) -> Result<ProcFields, SamplingError> {
 }
 
 /// Counts the open fds under `/proc/<pid>/fd`; an unreadable dir is `None`.
+/// `/proc` is linux-only and the sole caller sits in the linux block above.
+#[cfg(target_os = "linux")]
 fn count_fds(dir: &str) -> Option<u64> {
     let entries = std::fs::read_dir(dir).ok()?;
     Some(u64::try_from(entries.count()).unwrap_or(u64::MAX))

@@ -142,6 +142,11 @@ windows-sys = { version = "0.59.0", features = [
     "Win32_System_Diagnostics_ToolHelp",
     "Win32_System_Diagnostics_Debug",
     "Win32_System_Kernel",
+    # `hot_stack::windows` resolves module base addresses with
+    # GetModuleHandleExW / GetModuleFileNameW. Both live under LibraryLoader,
+    # which the base crate features do not pull in — omitting it compiled fine
+    # on Linux (the module is `cfg(windows)`) and failed only on Windows.
+    "Win32_System_LibraryLoader",
 ] }
 
 # Release profile tuned for static-binary distribution (musl targets, see

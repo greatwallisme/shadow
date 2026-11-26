@@ -45,8 +45,13 @@ jobs:
             ~/.cargo/registry
           key: spec-gates-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
 
+      # `--force`: the cargo cache (`~/.cargo/bin`) is restored before this
+      # step, so a previous run's binary is already present and a plain
+      # `install` aborts with "binary `agent-spec` already exists". The cache
+      # key includes Cargo.lock, not the installed tool, so the version pin
+      # alone does not guarantee a miss.
       - name: Install agent-spec
-        run: cargo install agent-spec --locked --version 1.4.0
+        run: cargo install agent-spec --locked --version 1.4.0 --force
 
       - name: Contract gate suite
         run: bash scripts/spec-gate.sh --full

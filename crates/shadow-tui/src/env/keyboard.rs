@@ -46,6 +46,10 @@ pub fn keyboard_probe_applicable(input_is_tty: bool, output_is_tty: bool) -> boo
 /// sustained input (a paste or a held key during the window) cannot extend
 /// the probe past its window: the old loop only checked the deadline on the
 /// WouldBlock path and spun while data kept flowing.
+// Unix-only: the sole production caller sits inside the `cfg(unix)` block of
+// `probe_keyboard_enhancement` (the probe drives a non-blocking fd via fcntl).
+// The unit tests that exercise it carry the same gate.
+#[cfg(unix)]
 fn probe_read_loop(
     mut read_chunk: impl FnMut(&mut [u8]) -> std::io::Result<usize>,
     deadline: std::time::Instant,
@@ -158,7 +162,9 @@ pub async fn probe_keyboard_enhancement() -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{csi_u_response_supported, keyboard_probe_applicable, probe_read_loop};
+    #[cfg(unix)]
+    use super::probe_read_loop;
+    use super::{csi_u_response_supported, keyboard_probe_applicable};
 
     #[test]
     fn test_keyboard_probe_parses_supported() {
@@ -201,6 +207,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[test]
     fn test_probe_read_loop_response_found() {
         // Contract 132: a CSI-u frame on the first read answers the query
@@ -216,6 +223,7 @@ mod tests {
         assert!(supported, "a complete frame on the first read is support");
     }
 
+    #[cfg(unix)]
     #[test]
     fn test_probe_read_loop_split_frame() {
         // Contract 132: the frame may arrive split across reads (terminal
@@ -235,6 +243,7 @@ mod tests {
         assert!(supported, "a frame split across reads is recognized");
     }
 
+    #[cfg(unix)]
     #[test]
     fn test_probe_read_loop_deadline_while_data_flows() {
         // Contract 132 C1 regression: sustained data without a frame must
@@ -256,6 +265,7 @@ mod tests {
         assert!(reads >= 2, "the data path must iterate: {reads}");
     }
 
+    #[cfg(unix)]
     #[test]
     fn test_probe_read_loop_would_block_until_deadline() {
         // Contract 132: a terminal that never answers keeps the probe
@@ -268,6 +278,7 @@ mod tests {
         assert!(!supported, "no reply within the window is not support");
     }
 
+    #[cfg(unix)]
     #[test]
     fn test_probe_read_loop_eof_and_error() {
         // Contract 132: EOF and hard read errors end the probe immediately.
