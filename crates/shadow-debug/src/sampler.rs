@@ -479,16 +479,24 @@ mod macos {
     }
 
     fn read_threads() -> Option<Vec<RawThread>> {
-        let mut list: *mut libc::mach_port_t = std::ptr::null_mut();
-        let mut count: libc::mach_msg_type_number_t = 0;
-        // mach_port_deallocate is not re-exported by `libc`; both parameters
-        // are Mach's 32-bit `natural_t` on every 64-bit Apple ABI.
+        // Declared before any statement: `items_after_statements` rejects an
+        // item sandwiched between statements. mach_port_deallocate is not
+        // re-exported by `libc`; both parameters are Mach's 32-bit `natural_t`
+        // on every 64-bit Apple ABI.
         unsafe extern "C" {
             fn mach_port_deallocate(task: u32, name: u32) -> i32;
         }
+        let mut list: *mut libc::mach_port_t = std::ptr::null_mut();
+        let mut count: libc::mach_msg_type_number_t = 0;
         // SAFETY: task_threads fills a caller-owned array pointer + count; on
         // success both are ours to free (vm_deallocate + one port right each).
-        let kr = unsafe { libc::task_threads(task_self(), &mut list, &mut count) };
+        let kr = unsafe {
+            libc::task_threads(
+                task_self(),
+                std::ptr::from_mut(&mut list),
+                std::ptr::from_mut(&mut count),
+            )
+        };
         if kr != 0 || list.is_null() {
             return None;
         }
@@ -496,6 +504,8 @@ mod macos {
         for index in 0..count as usize {
             // SAFETY: `count` entries were written by task_threads.
             let port = unsafe { *list.add(index) };
+            // SAFETY: thread_basic_info is plain integers; all-zero is a
+            // valid bit pattern and thread_info below fills the fields read.
             let mut info: libc::thread_basic_info = unsafe { std::mem::zeroed() };
             let mut info_count = libc::THREAD_BASIC_INFO_COUNT;
             // SAFETY: thread_info writes at most THREAD_BASIC_INFO_COUNT ints
@@ -505,7 +515,7 @@ mod macos {
                     port,
                     libc::THREAD_BASIC_INFO as u32,
                     std::ptr::from_mut(&mut info).cast(),
-                    &mut info_count,
+                    std::ptr::from_mut(&mut info_count),
                 )
             };
             if info_kr == 0 {
@@ -513,6 +523,8 @@ mod macos {
                 let system = time_value_ns(info.system_time);
                 // A Mach port maps to a pthread handle for the NAME lookup
                 // only; the sampler's own attribution key stays the port id.
+                // SAFETY: the port is a live thread port from task_threads;
+                // the call takes no ownership and returns the pthread handle.
                 let pthread = unsafe { libc::pthread_from_mach_thread_np(port) };
                 threads.push(RawThread {
                     tid: u64::from(port),
@@ -522,9 +534,7 @@ mod macos {
             }
             // SAFETY: releasing the right we were just granted; done for every
             // port including the ones whose info read failed.
-            unsafe {
-                mach_port_deallocate(task_self(), port);
-            }
+            unsafe { mach_port_deallocate(task_self(), port) };
         }
         // SAFETY: frees the array task_threads allocated via vm_allocate;
         // `vm_address_t` is a plain integer address, not a pointer.
@@ -533,8 +543,8 @@ mod macos {
                 task_self(),
                 list as libc::vm_address_t,
                 count as usize * std::mem::size_of::<libc::mach_port_t>(),
-            );
-        }
+            )
+        };
         Some(threads)
     }
 

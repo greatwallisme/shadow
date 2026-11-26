@@ -201,6 +201,17 @@ fn spawn_shadow_in(dir: &std::path::Path, trust_project: bool) -> (Child, Output
     (child, reader)
 }
 
+/// How long a fresh child gets to paint its first frame.
+///
+/// This is a budget for a SLOW MACHINE, not a wait for correctness: the poll
+/// below is bounded and returns as soon as the needle appears, so the value
+/// only decides when to give up. It was 10 s at every boot site, which a
+/// 2-core GitHub runner intermittently exceeded while painting the first
+/// frame (observed: three consecutive retries timing out at 10 s on a test
+/// that finishes in ~2 s locally). 30 s keeps a genuine hang failing the test
+/// while giving a loaded runner room to schedule the child.
+const BOOT_TIMEOUT: Duration = Duration::from_secs(30);
+
 /// Polls the reader until `needle` appears or the deadline passes.
 fn wait_for(reader: &OutputReader, needle: &str, timeout: Duration) -> String {
     let deadline = Instant::now() + timeout;
@@ -409,7 +420,7 @@ fn test_pty_e2e_session_scripted_keys() {
 
     // The TUI boots through the real backend: footer hint, input line and
     // header appear.
-    let boot = wait_for(&reader, "default", Duration::from_secs(10));
+    let boot = wait_for(&reader, "default", BOOT_TIMEOUT);
     assert!(
         boot.contains("default") && boot.contains("ask"),
         "footer hint rendered through the real backend: {boot:?}"
@@ -450,7 +461,7 @@ fn test_pty_handled_command_never_runs_turn() {
     let (child, reader) = spawn_shadow();
     let mut guard = ChildGuard(Some(child));
     let child = guard.0.as_mut().expect("child");
-    wait_for(&reader, "default", Duration::from_secs(10));
+    wait_for(&reader, "default", BOOT_TIMEOUT);
 
     child
         .stdin
@@ -510,7 +521,7 @@ fn test_pty_e2e_bracketed_paste_chinese_input() {
     let (child, reader) = spawn_shadow();
     let mut guard = ChildGuard(Some(child));
     let child = guard.0.as_mut().expect("child");
-    let boot = wait_for(&reader, "default", Duration::from_secs(10));
+    let boot = wait_for(&reader, "default", BOOT_TIMEOUT);
     assert!(boot.contains('❯'), "input line rendered: {boot:?}");
 
     child
@@ -605,7 +616,7 @@ fn test_pty_burst_keys_all_delivered() {
     let (child, reader) = spawn_shadow();
     let mut guard = ChildGuard(Some(child));
     let child = guard.0.as_mut().expect("child");
-    wait_for(&reader, "default", Duration::from_secs(10));
+    wait_for(&reader, "default", BOOT_TIMEOUT);
 
     child
         .stdin
@@ -644,7 +655,7 @@ fn test_pty_quit_exits_without_stray_input() {
     let pgid = child.id() as libc::pid_t;
     let mut guard = ChildGuard(Some(child));
     let child = guard.0.as_mut().expect("child");
-    wait_for(&reader, "default", Duration::from_secs(10));
+    wait_for(&reader, "default", BOOT_TIMEOUT);
     assert!(
         tree_has_shadow_binary(pgid),
         "the TUI booted into its idle loop"
@@ -750,7 +761,7 @@ fn test_pty_completion_menu_renders_live() {
     let (child, reader) = spawn_shadow();
     let mut guard = ChildGuard(Some(child));
     let child = guard.0.as_mut().expect("child");
-    wait_for(&reader, "default", Duration::from_secs(10));
+    wait_for(&reader, "default", BOOT_TIMEOUT);
 
     child
         .stdin
@@ -789,7 +800,7 @@ fn test_pty_mcp_panel_opens_navigates_and_closes() {
     let pgid = child.id() as libc::pid_t;
     let mut guard = ChildGuard(Some(child));
     let child = guard.0.as_mut().expect("child");
-    wait_for(&reader, "default", Duration::from_secs(10));
+    wait_for(&reader, "default", BOOT_TIMEOUT);
 
     child
         .stdin
@@ -861,7 +872,7 @@ fn test_pty_status_pane_opens_and_dismisses() {
     let pgid = child.id() as libc::pid_t;
     let mut guard = ChildGuard(Some(child));
     let child = guard.0.as_mut().expect("child");
-    wait_for(&reader, "default", Duration::from_secs(10));
+    wait_for(&reader, "default", BOOT_TIMEOUT);
 
     child
         .stdin
@@ -950,7 +961,7 @@ fn test_pty_skill_submission_expands_at_submit() {
     let (child, reader) = spawn_shadow_in(&dir, true);
     let mut guard = ChildGuard(Some(child));
     let child = guard.0.as_mut().expect("child");
-    wait_for(&reader, "default", Duration::from_secs(10));
+    wait_for(&reader, "default", BOOT_TIMEOUT);
 
     child
         .stdin
@@ -2463,7 +2474,7 @@ async fn test_pty_screen_shows_delta_during_suspended_turn() {
     let mut guard = ChildGuard(Some(child));
     let child = guard.0.as_mut().expect("child");
 
-    let boot = wait_for(&reader, "default", Duration::from_secs(10));
+    let boot = wait_for(&reader, "default", BOOT_TIMEOUT);
     assert!(boot.contains('❯'), "input line rendered: {boot:?}");
 
     // Submit a prompt; the turn starts against the gateway.
@@ -2508,7 +2519,7 @@ async fn test_pty_submit_leaves_bare_input_bar_mid_turn() {
     let mut guard = ChildGuard(Some(child));
     let child = guard.0.as_mut().expect("child");
 
-    let boot = wait_for(&reader, "default", Duration::from_secs(10));
+    let boot = wait_for(&reader, "default", BOOT_TIMEOUT);
     assert!(boot.contains('❯'), "input line rendered: {boot:?}");
 
     // Type the probe text, then Enter. The gateway parks the finish frame,
@@ -2560,7 +2571,7 @@ fn booted_child(
 ) -> (ChildGuard, OutputReader, String) {
     let (child, reader) = spawn(port);
     let guard = ChildGuard(Some(child));
-    let boot = wait_for(&reader, "default", Duration::from_secs(10));
+    let boot = wait_for(&reader, "default", BOOT_TIMEOUT);
     assert!(boot.contains('\u{276f}'), "input line rendered: {boot:?}");
     (guard, reader, boot)
 }
@@ -2701,7 +2712,7 @@ async fn test_mid_turn_up_recalls_history() {
     let (child, reader) = spawn_shadow_with_gateway_wide_in(gateway.port, &root);
     let mut guard = ChildGuard(Some(child));
     let child = guard.0.as_mut().expect("child");
-    wait_for(&reader, "default", Duration::from_secs(10));
+    wait_for(&reader, "default", BOOT_TIMEOUT);
     child
         .stdin
         .as_mut()
@@ -3881,7 +3892,7 @@ fn test_pty_ime_commit_full_word_visible() {
     let (child, reader) = spawn_shadow();
     let mut guard = ChildGuard(Some(child));
     let child = guard.0.as_mut().expect("child");
-    let boot = wait_for(&reader, "default", Duration::from_secs(10));
+    let boot = wait_for(&reader, "default", BOOT_TIMEOUT);
     assert!(boot.contains('\u{276f}'), "input line rendered: {boot:?}");
 
     child
@@ -3922,7 +3933,7 @@ async fn test_burst_renders_at_most_tick_rate() {
     let (child, reader) = spawn_shadow_with_gateway(gateway.port);
     let mut guard = ChildGuard(Some(child));
     let child = guard.0.as_mut().expect("child");
-    let boot = wait_for(&reader, "default", Duration::from_secs(10));
+    let boot = wait_for(&reader, "default", BOOT_TIMEOUT);
     assert!(boot.contains('\u{276f}'), "input rendered: {boot:?}");
 
     child
@@ -3966,7 +3977,7 @@ async fn test_first_delta_visible_within_one_tick() {
     let (child, reader) = spawn_shadow_with_gateway(gateway.port);
     let mut guard = ChildGuard(Some(child));
     let child = guard.0.as_mut().expect("child");
-    let boot = wait_for(&reader, "default", Duration::from_secs(10));
+    let boot = wait_for(&reader, "default", BOOT_TIMEOUT);
     assert!(boot.contains('\u{276f}'), "input rendered: {boot:?}");
 
     child
@@ -4093,7 +4104,7 @@ async fn test_long_session_streaming_cpu_bounded() {
     let (child, reader) = spawn_shadow_with_gateway_wide_in(gateway.port, &project_dir);
     let mut guard = ChildGuard(Some(child));
     let child = guard.0.as_mut().expect("child");
-    let boot = wait_for(&reader, "default", Duration::from_secs(10));
+    let boot = wait_for(&reader, "default", BOOT_TIMEOUT);
     assert!(boot.contains('\u{276f}'), "input rendered: {boot:?}");
     let session_dir = project_dir.join(".shadow/sessions");
     let before_rounds = completed_turns_in(&session_dir) as u64;
@@ -4351,7 +4362,7 @@ async fn test_pty_ask_dialog_y_allows_and_completes() {
     let mut guard = ChildGuard(Some(child));
     let child = guard.0.as_mut().expect("child");
 
-    let boot = wait_for(&reader, "default", Duration::from_secs(10));
+    let boot = wait_for(&reader, "default", BOOT_TIMEOUT);
     assert!(boot.contains('❯'), "input line rendered: {boot:?}");
 
     child
@@ -4415,7 +4426,7 @@ async fn test_pty_ask_dialog_n_denies() {
         spawn_shadow_with_gateway_env(gateway.port, &[("SHADOW_PERMISSIONS__MODE", "ask")]);
     let mut guard = ChildGuard(Some(child));
     let child = guard.0.as_mut().expect("child");
-    let _boot = wait_for(&reader, "default", Duration::from_secs(10));
+    let _boot = wait_for(&reader, "default", BOOT_TIMEOUT);
     child
         .stdin
         .as_mut()
@@ -4461,7 +4472,7 @@ async fn test_pty_caret_edit_lands_mid_word() {
     let (child, reader) = spawn_shadow_with_gateway(gateway.port);
     let mut guard = ChildGuard(Some(child));
     let child = guard.0.as_mut().expect("child");
-    let _boot = wait_for(&reader, "default", Duration::from_secs(10));
+    let _boot = wait_for(&reader, "default", BOOT_TIMEOUT);
 
     let paste = "\u{1b}[200~你好世界\u{1b}[201~";
     child
@@ -4551,7 +4562,7 @@ fn test_minimal_interactive_assembles_with_profile() {
     let (dir, _root_guard) = hermetic_root("minimal-cwd");
     let (child, reader) = spawn_shadow_with_args_in(&dir, &["--minimal"], "minimal");
     let guard = ChildGuard(Some(child));
-    let boot = wait_for(&reader, "default", Duration::from_secs(10));
+    let boot = wait_for(&reader, "default", BOOT_TIMEOUT);
     assert!(
         boot.contains("minimal"),
         "the minimal marker rides the footer at boot: {boot:?}"
@@ -4587,7 +4598,7 @@ fn test_full_profile_interactive_renders_no_marker() {
     // "minimal" segment (byte-identical to the pre-205 bar).
     let (child, reader) = spawn_shadow();
     let guard = ChildGuard(Some(child));
-    let boot = wait_for(&reader, "default", Duration::from_secs(10));
+    let boot = wait_for(&reader, "default", BOOT_TIMEOUT);
     assert!(
         !boot.contains("minimal"),
         "Full renders no marker: {boot:?}"
@@ -4618,7 +4629,7 @@ fn test_pty_up_recall_does_not_open_completion_menu() {
     let pgid = child.id() as libc::pid_t;
     let mut guard = ChildGuard(Some(child));
     let child = guard.0.as_mut().expect("child");
-    wait_for(&reader, "default", Duration::from_secs(10));
+    wait_for(&reader, "default", BOOT_TIMEOUT);
 
     child
         .stdin
@@ -4705,7 +4716,7 @@ fn test_pty_recall_after_edit_does_not_reopen_completion_menu() {
     let pgid = child.id() as libc::pid_t;
     let mut guard = ChildGuard(Some(child));
     let child = guard.0.as_mut().expect("child");
-    wait_for(&reader, "default", Duration::from_secs(10));
+    wait_for(&reader, "default", BOOT_TIMEOUT);
 
     // "/" then Up inside ONE write: both keys land inside the 120ms
     // debounce window, so the completion refresh never runs before the
@@ -4826,7 +4837,7 @@ async fn test_prompt_command_expansion_lands_in_session_jsonl_pty() {
     let mut guard = ChildGuard(Some(child));
     let child = guard.0.as_mut().expect("child");
 
-    let boot = wait_for(&reader, "default", Duration::from_secs(10));
+    let boot = wait_for(&reader, "default", BOOT_TIMEOUT);
     assert!(boot.contains('\u{276f}'), "input line rendered: {boot:?}");
 
     // The landing registers the prompt commands BEFORE the timeline notices
@@ -5034,7 +5045,7 @@ async fn test_task_reminder_fires_inside_one_long_turn_pty() {
     let mut guard = ChildGuard(Some(child));
     let child = guard.0.as_mut().expect("child");
 
-    let boot = wait_for(&reader, "default", Duration::from_secs(10));
+    let boot = wait_for(&reader, "default", BOOT_TIMEOUT);
     assert!(boot.contains('❯'), "input line rendered: {boot:?}");
     child
         .stdin
