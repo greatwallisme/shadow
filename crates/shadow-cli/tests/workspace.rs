@@ -9,6 +9,17 @@ use std::process::Command;
 
 use shadow_protocol::{Event, EventKind};
 
+/// Serializes the tests that shell out to `cargo build`.
+///
+/// Each such test drives a real cargo invocation against the shared target
+/// directory. Run concurrently they contend on cargo's package-cache file lock
+/// ("Blocking waiting for file lock on package cache") and, on a loaded runner,
+/// time out — observed in CI as `test_three_platform_build` and
+/// `test_workspace_cargo_build` failing on all three attempts. Serializing them
+/// costs a few seconds and removes the contention entirely; the assertions
+/// themselves are unchanged.
+static CARGO_BUILD_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 fn workspace_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
         .parent()
@@ -20,6 +31,10 @@ fn workspace_root() -> PathBuf {
 
 #[test]
 fn test_workspace_cargo_build() {
+    // Hold for the whole build: see CARGO_BUILD_LOCK.
+    let _serial = CARGO_BUILD_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let root = workspace_root();
     let status = Command::new("cargo")
         .args(["build", "--workspace"])
@@ -145,6 +160,10 @@ fn test_idle_rss_allocator_policy_is_pinned() {
 
 #[test]
 fn test_three_platform_build() {
+    // Hold for the whole build: see CARGO_BUILD_LOCK.
+    let _serial = CARGO_BUILD_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     // Per-platform leg of the three-platform CI matrix: each runner verifies its
     // own target. On Linux this validates the Linux build of the same source.
     let root = workspace_root();
