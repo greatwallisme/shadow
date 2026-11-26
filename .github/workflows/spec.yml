@@ -13,6 +13,12 @@ on:
     - cron: "0 3 * * *"
   workflow_dispatch:
 
+# The `package` job creates GitHub releases, which needs a write-scoped token.
+# Scoping it at workflow level and granting read elsewhere would be tighter, but
+# `action-gh-release` runs inside `package`, so the grant lives here.
+permissions:
+  contents: write
+
 jobs:
   # Static contract net: the four agent-spec gates plus the three structure
   # guards. Seconds to run, needs no cargo build, no browser. Kept as its own
@@ -145,6 +151,153 @@ jobs:
 
       - name: Clippy (zero warnings is a hard standard)
         run: cargo clippy --workspace --all-targets -- -D warnings
+
+  # Release artifacts. Tag-only (or manual): packaging on every push would build
+  # four release binaries per commit for no consumer.
+  #
+  # Per-platform notes that are NOT interchangeable with the check job:
+  #  * linux x86_64/aarch64 build against musl with crt-static (`.cargo/config.toml`
+  #    already pins the linker/flags) — the result is a truly static-pie binary
+  #    with no loader. `musl-tools` is NOT on ubuntu-latest, so it is installed;
+  #    the aarch64 leg additionally needs a cross C toolchain for mlua/ring/aws-lc.
+  #  * macOS cannot link libSystem statically. The binary is a normal dynamic
+  #    executable against the system frameworks — that is the platform's rule,
+  #    not a shortfall of this job.
+  #  * Windows: `+crt-static` is passed explicitly so the exe does not need
+  #    vcruntime140.dll. The repo has no `[target.*-pc-windows-msvc]` block, so
+  #    without this flag the default MSVC build is dynamically linked.
+  package:
+    if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-musl
+            archive: linux-x86_64.tar.gz
+          - os: ubuntu-latest
+            target: aarch64-unknown-linux-musl
+            archive: linux-aarch64.tar.gz
+          - os: macos-latest
+            target: aarch64-apple-darwin
+            archive: macos-aarch64.tar.gz
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            archive: windows-x86_64.zip
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.96.0"
+          targets: ${{ matrix.target }}
+
+      # aarch64-musl cross C toolchain for mlua(vendored)/ring/aws-lc objects.
+      # Installed only on that leg; x86_64-musl uses the distro `musl-gcc`.
+      - name: Install musl-tools (Linux x86_64)
+        if: runner.os == 'Linux' && matrix.target == 'x86_64-unknown-linux-musl'
+        run: sudo apt-get update && sudo apt-get install -y musl-tools
+
+      - name: Install aarch64 musl cross toolchain (Linux aarch64)
+        if: runner.os == 'Linux' && matrix.target == 'aarch64-unknown-linux-musl'
+        run: |
+          set -eu
+          curl -fsSL https://musl.cc/aarch64-linux-musl-cross.tgz -o /tmp/aarch64-musl.tgz
+          sudo tar zxf /tmp/aarch64-musl.tgz -C /opt
+          echo "/opt/aarch64-linux-musl-cross/bin" >> "$GITHUB_PATH"
+
+      - name: Install NASM (aws-lc-sys assembly on Windows)
+        if: runner.os == 'Windows'
+        uses: ilammy/setup-nasm@v1
+
+      - name: Cache cargo
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: package-${{ matrix.os }}-${{ matrix.target }}-${{ hashFiles('Cargo.lock') }}
+
+      - name: Build release binary
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          set -eu
+          # Windows gets a static CRT so the exe ships without vcruntime140.dll;
+          # the musl targets carry crt-static from .cargo/config.toml already.
+          case "$TARGET" in
+            *windows-msvc) export RUSTFLAGS="-C target-feature=+crt-static" ;;
+          esac
+          cargo build --release --target "$TARGET" -p shadow-cli
+
+      - name: Stage the archive
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+          ARCHIVE_KIND: ${{ matrix.archive }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          set -eu
+          # A tag gives a real version; a manual dispatch has none, so fall back
+          # to the short SHA instead of shipping a file named after a branch.
+          case "$REF_NAME" in
+            v*) tag="$REF_NAME" ;;
+            *)  tag="dev-${GITHUB_SHA:0:7}" ;;
+          esac
+
+          bin="target/${TARGET}/release/shadow"
+          if [ -f "${bin}.exe" ]; then bin="${bin}.exe"; fi
+          if [ ! -f "$bin" ]; then
+            echo "release binary not found at $bin" >&2
+            exit 1
+          fi
+
+          mkdir -p dist
+          cp "$bin" dist/
+          cp LICENSE README.md README.zh.md dist/
+
+          out="shadow-${tag}-${ARCHIVE_KIND}"
+          case "$out" in
+            *.zip) (cd dist && 7z a "../${out}" . >/dev/null) ;;
+            *)     tar -C dist -czf "$out" . ;;
+          esac
+          echo "ARCHIVE=${out}" >> "$GITHUB_ENV"
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.archive }}
+          path: ${{ env.ARCHIVE }}
+
+  # Release publication is a separate job on purpose. `action-gh-release`
+  # creates the release if absent, so four `package` legs running in parallel
+  # race on that creation and intermittently fail with "already_exists". This
+  # job waits for all four artifacts and attaches them in one pass, so the
+  # release is created exactly once.
+  release:
+    needs: package
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Download the four archives
+        uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+
+      - name: Publish release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: artifacts/*
+          # The tag message is the release body's source when it exists; this is
+          # the same text `git tag -a` recorded, so notes and tag agree.
+          generate_release_notes: true
 
   # The browser suites, on an image that pins Chromium and its fonts. Scheduled
   # and manual only; the `browser` profile selects exactly these four binaries.
