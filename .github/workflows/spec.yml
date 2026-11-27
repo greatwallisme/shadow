@@ -401,11 +401,27 @@ jobs:
       # The harness runs `chromium` from PATH unless SHADOW_WEBUI_BROWSER names
       # another binary. The Playwright image ships Chromium under its own path,
       # so point the harness at it rather than depending on a system package.
+      # Must be the FULL Chromium, not `headless_shell`.
+      #
+      # The Playwright image ships only `chromium_headless_shell-*`, the
+      # stripped headless binary. It does not create the per-launch
+      # `org.chromium.Chromium.*` singleton directory under $TMPDIR that the
+      # harness's private-temp-root tests assert on, so those tests fail on a
+      # premise that only holds for full Chromium (observed on the runner: the
+      # temp root stayed empty even after 10 s of polling). Installing the full
+      # build is the fix; the image already has node/npx for it.
+      - name: Install full Chromium (headless_shell is not enough)
+        run: npx --yes playwright install --with-deps chromium
+
       - name: Point the harness at Chromium
         run: |
           set -eu
-          browser="$(find /ms-playwright -type f \( -name chrome -o -name headless_shell \) 2>/dev/null | head -1)"
-          test -n "$browser" || { echo "no chromium under /ms-playwright"; exit 1; }
+          browser="$(find /ms-playwright -type f -name chrome 2>/dev/null | head -1)"
+          if [ -z "$browser" ]; then
+            echo "no full Chromium (chrome) under /ms-playwright after install" >&2
+            exit 1
+          fi
+          echo "found: $browser"
           echo "SHADOW_WEBUI_BROWSER=$browser" >> "$GITHUB_ENV"
 
       - name: Browser suites
