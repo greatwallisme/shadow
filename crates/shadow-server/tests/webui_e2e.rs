@@ -1091,6 +1091,15 @@ fn test_webui_browser_tmp_entries_stay_inside_the_profile() {
     let shared_before = shared_browser_temp_dirs();
     let browser = rt.block_on(Browser::launch()).expect("launch browser");
     let tmp = browser.profile_tmp_path();
+    // Same async-write race as the sibling below: wait for the first entry
+    // instead of reading once right after launch.
+    assert!(
+        eventually(std::time::Duration::from_secs(10), || {
+            std::fs::read_dir(&tmp).is_ok_and(|mut entries| entries.next().is_some())
+        }),
+        "the browser must create its temp entries inside its private root {}",
+        tmp.display()
+    );
     let entries: Vec<String> = std::fs::read_dir(&tmp)
         .expect("read the profile's temp root")
         .flatten()
@@ -1122,7 +1131,9 @@ fn test_webui_browser_tmp_entries_are_reclaimed_with_the_profile() {
     let profile = browser.profile_path().to_path_buf();
     let tmp = browser.profile_tmp_path();
     assert!(
-        std::fs::read_dir(&tmp).is_ok_and(|mut entries| entries.next().is_some()),
+        eventually(std::time::Duration::from_secs(10), || {
+            std::fs::read_dir(&tmp).is_ok_and(|mut entries| entries.next().is_some())
+        }),
         "fixture premise: the browser created something in {}",
         tmp.display()
     );
@@ -1133,6 +1144,26 @@ fn test_webui_browser_tmp_entries_are_reclaimed_with_the_profile() {
          profile: {} still exists",
         profile.display()
     );
+}
+
+/// Polls `check` until it is true or `limit` passes.
+///
+/// The browser writes its profile temp entries asynchronously after the
+/// process is spawned, so reading the directory the instant `launch()` returns
+/// is a race: on a fast dev box the write has usually landed, inside a
+/// container it has not. The deadline is what bounds the wait; the poll period
+/// only sets how often the condition is re-tested.
+fn eventually(limit: std::time::Duration, mut check: impl FnMut() -> bool) -> bool {
+    let deadline = std::time::Instant::now() + limit;
+    loop {
+        if check() {
+            return true;
+        }
+        if std::time::Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    }
 }
 
 /// Browser singleton directories currently sitting in the shared temp root.
