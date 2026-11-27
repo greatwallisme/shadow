@@ -227,12 +227,38 @@ jobs:
         if: runner.os == 'Linux' && matrix.target == 'x86_64-unknown-linux-musl'
         run: sudo apt-get update && sudo apt-get install -y musl-tools
 
+      # musl.cc is a single hobbyist host and it does go down (observed: curl
+      # exit 28, "Failed to connect to musl.cc port 443 after 135 s"). Try it
+      # with bounded retries, then fall back to the mirrored release asset on
+      # the musl-cross-make GitHub org, which is served by GitHub itself.
+      #
+      # The aarch64 C toolchain is needed because mlua(vendored), ring and
+      # aws-lc-sys compile C, so `rustup target add` alone is not enough.
       - name: Install aarch64 musl cross toolchain (Linux aarch64)
         if: runner.os == 'Linux' && matrix.target == 'aarch64-unknown-linux-musl'
         run: |
           set -eu
-          curl -fsSL https://musl.cc/aarch64-linux-musl-cross.tgz -o /tmp/aarch64-musl.tgz
-          sudo tar zxf /tmp/aarch64-musl.tgz -C /opt
+          out=/tmp/aarch64-musl.tgz
+          urls="
+            https://musl.cc/aarch64-linux-musl-cross.tgz
+            https://github.com/OpenListTeam/musl-compilers/releases/download/2025-06-12/aarch64-linux-musl-cross.tgz
+          "
+          ok=""
+          for url in $urls; do
+            for attempt in 1 2 3; do
+              echo "fetching $url (attempt $attempt)"
+              if curl -fsSL --connect-timeout 20 --max-time 300 "$url" -o "$out"; then
+                ok="$url"; break 2
+              fi
+              sleep $((attempt * 5))
+            done
+          done
+          if [ -z "$ok" ]; then
+            echo "could not fetch an aarch64 musl cross toolchain from any source" >&2
+            exit 1
+          fi
+          echo "fetched from $ok"
+          sudo tar zxf "$out" -C /opt
           echo "/opt/aarch64-linux-musl-cross/bin" >> "$GITHUB_PATH"
 
       - name: Install NASM (aws-lc-sys assembly on Windows)
@@ -349,6 +375,14 @@ jobs:
             ~/.cargo/registry
             target
           key: browser-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
+
+      # The Playwright image ships Chromium and its fonts but not a C toolchain,
+      # and the workspace needs one: aws-lc-sys / ring / mlua(vendored) compile
+      # C at build time (observed: `error: linker \`cc\` not found`, exit 101).
+      - name: Install a C toolchain
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends build-essential cmake
 
       - name: Install cargo-nextest
         uses: taiki-e/install-action@nextest
