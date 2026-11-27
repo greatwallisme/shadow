@@ -3,6 +3,11 @@ name: ci
 on:
   push:
     branches: [main, master]
+    # Tags are what the `package`/`release` jobs key off. Without this entry a
+    # `git push origin vX.Y.Z` starts no workflow at all, so the release never
+    # gets built — the jobs' `if: startsWith(github.ref, 'refs/tags/v')` would
+    # never be evaluated.
+    tags: ["v*"]
   pull_request:
   # The browser suites run here, not on every push: they need a pinned Chromium
   # and font stack (see the `webui-browser` job), which a default runner does
