@@ -1356,10 +1356,21 @@ satisfies: [REQ-SHADOW-002-CLI, REQ-SHADOW-003, REQ-SHADOW-005, REQ-SHADOW-030, 
     过滤: test_line_edit_caret_up_down_between_lines
     过滤: test_caret_up_clamps_to_char_boundary
     过滤: test_caret_up_down_multibyte_lines
+    过滤: test_caret_moves_between_visual_rows_of_a_soft_wrap
   层级: 单元
   假设 多行输入、反斜杠续行、多字节行
   当 编辑
-  那么 只有被要求时才吃掉反斜杠插入换行；上下移动在行间工作、在多字节行上被钳到字符边界
+  那么 只有被要求时才吃掉反斜杠插入换行；上下移动在**视觉行**间工作（显示列保持、多字节
+    钳到字符边界——软换行段不再整段读作一行）
+
+场景: 软换行段的上下键不再误触历史
+  测试:
+    过滤: test_key_router_soft_wrap_up_moves_caret_not_history
+  层级: 单元
+  假设 一条超过换行宽度的单硬行段落（80 格行宽下 200 格 = 3 个视觉行）
+  当 段中按 ↑/↓
+  那么 段中上下移动光标（CaretUp/CaretDown），不落入历史召回（旧行为把整段读作一行，
+    按历史会**整缓冲替换**正在编辑的输入）；首/末视觉行保持历史回落（contract 195）
 
 场景: 历史导航
   测试:
@@ -2290,10 +2301,13 @@ satisfies: [REQ-SHADOW-002-CLI, REQ-SHADOW-003, REQ-SHADOW-005, REQ-SHADOW-030, 
     过滤: test_interactive_wires_question_gate
     过滤: test_route_question_paste_captured_by_other_row
     过滤: test_question_view_key_classification
+    过滤: test_question_view_key_left_right_split_by_other_focus
   层级: 单元
-  假设 一次提问
+  假设 一次提问；Other 行被聚焦与未聚焦两种光标位
   当 处理
-  那么 载荷形状正确；提问门接线；粘贴被 Other 行捕获；键分类正确
+  那么 载荷形状正确；提问门接线；粘贴被 Other 行捕获；键分类正确；←/→ 在 Other 行上
+    移动文本光标（CaretLeft/CaretRight）、行外仍翻页（PrevPage/NextPage），
+    Tab/Shift+Tab/BackTab 永远翻页
 
 <!-- 来源: shadow-193/194 回滚 -->
 

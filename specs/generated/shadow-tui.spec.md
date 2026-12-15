@@ -1609,6 +1609,14 @@ satisfies: [REQ-SHADOW-004, REQ-SHADOW-009, REQ-SHADOW-033-TUI, REQ-SHADOW-036-T
     - Esc 与帮助行：Esc 报 Decline（视图只报，park 的解析是 core 的业务）；帮助行按布局变化（预览布局只对带 预览的单选启用）；页脚项（数字或 Enter）结束 Clarify 并带上已答列表
     - 视图与导航栏布局：导航栏显示每问的 header chip（已答带勾）与 Submit 页签；带预览的单选渲染并排预览面板； 对话框打开时编辑器被挂起（半截输入不渲染），关闭后恢复
 
+场景: Other 输入获得真实光标
+  测试:
+    过滤: test_other_input_caret_moves_and_edits_mid_string
+  层级: 单元
+  假设 Other 行被选中并已输入文本（append-only 时代改中间一个字要整段重打）
+  当 在 Other 行输入、退格与移动光标
+  那么 Other 输入获得真实文本光标：插入落在光标处、退格删光标前字符、两端钳制不 panic
+
 ### Rule: tui-approval — 审批对话框
 
 场景: 从 park 信号渲染 等 5 项见证
@@ -1695,6 +1703,15 @@ satisfies: [REQ-SHADOW-004, REQ-SHADOW-009, REQ-SHADOW-033-TUI, REQ-SHADOW-036-T
   假设 裸回车粘贴：输入缓冲为 `a\rb│`、caret 在文末（裸 `\r` 归一成换行但字节数不变）；陈旧偏移：caret 落在多字节字符 `│` 的中间字节上；绘制路径：`a\r意` 的模型用 `TestBackend` 走完整 `draw`
   当 计算光标投影
   那么 裸回车粘贴：caret 落在规范化后的文末，不 panic（旧实现把所有 `\r` 都从偏移里减掉，错位后切在 `│` 中间）；陈旧偏移：caret 向下钳到最近的字符边界后照常投影，不 panic；绘制路径：完整 `draw` 不 panic，`意` 出现在帧里——渲染异常只允许降级，不允许崩溃
+
+场景: 视觉行布局与渲染同源（编辑器消费）
+  测试:
+    过滤: test_input_visual_rows_matches_the_render_walk
+  层级: 单元
+  假设 一条软换行的长提示（80 格行宽下 200 格首行 + CJK 尾行）与一个空提示
+  当 求视觉行分解（input_visual_rows，编辑器 ↑/↓ 的布局源）
+  那么 行界与渲染行走法一致：200 格折成 3 行、硬换行跳过换行字节、CJK 尾行一行、空缓冲
+    为单个空行——编辑器的 ↑/↓ 与屏幕所画的行永不分离
 
 ### Rule: tui-footer — 页脚
 

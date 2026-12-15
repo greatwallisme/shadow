@@ -158,6 +158,99 @@ fn normalize_prompt_and_caret(prompt: &str, caret: usize) -> (String, usize) {
     (normalized, mapped)
 }
 
+/// The input's VISUAL-row decomposition: byte-offset ranges `[start, end)`
+/// of every rendered row over the ORIGINAL prompt buffer, the SAME walk
+/// [`Renderer::input_lines`] uses (first-row prefix budget, CRLF/CR
+/// normalization semantics, degenerate-width guards) — so caret movement
+/// in the editor and the rows the screen actually draws can never
+/// disagree (community bug #3: the former hard-line check let a
+/// soft-wrapped long line read as one row, and ↑/↓ hijacked into prompt
+/// history mid-edit). Offsets stay in the caller's buffer coordinates;
+/// a prompt carrying `\r` maps through the same break rules the render
+/// normalizes with.
+#[must_use]
+pub fn input_visual_rows(prompt: &str, width: u16, pill: Option<&str>) -> Vec<(usize, usize)> {
+    let max_cells = usize::from(width.max(1));
+    let pill = pill.map(|text| clipped_pill(text, width));
+    let first_row_prefix = input_prefix_cells(pill);
+    let mut bounds: Vec<(usize, usize)> = Vec::new();
+    let mut line_start = 0usize;
+    let mut first = true;
+    let mut chars = prompt.char_indices().peekable();
+    loop {
+        // Split the next logical line at `\n`, CRLF, or a lone CR —
+        // mirroring the render's normalization — while tracking the
+        // ORIGINAL byte offsets.
+        let mut line_end = prompt.len();
+        let mut next_start = prompt.len();
+        while let Some((idx, ch)) = chars.next() {
+            if ch == '\n' {
+                line_end = idx;
+                next_start = idx + 1;
+                break;
+            }
+            if ch == '\r' {
+                if chars.peek().is_some_and(|(_, next)| *next == '\n') {
+                    chars.next();
+                    next_start = idx + 2;
+                } else {
+                    next_start = idx + 1;
+                }
+                line_end = idx;
+                break;
+            }
+        }
+        let logical = &prompt[line_start..line_end];
+        let mut remaining = logical;
+        let mut row_is_first = first;
+        loop {
+            if remaining.is_empty() && !row_is_first {
+                break;
+            }
+            // A terminal narrower than the prefix still wraps at >= 1
+            // cell, exactly like the render walk.
+            let budget = if row_is_first {
+                max_cells
+                    .saturating_sub(first_row_prefix)
+                    .max(max_cells.min(1))
+            } else {
+                max_cells
+            };
+            let chunk = wrap_cells_prefix(remaining, budget);
+            let stuck = chunk.is_empty();
+            let row_start = line_start + (logical.len() - remaining.len());
+            bounds.push((row_start, row_start + chunk.len()));
+            remaining = &remaining[chunk.len()..];
+            row_is_first = false;
+            first = false;
+            if remaining.is_empty() || stuck {
+                break;
+            }
+        }
+        if line_end >= prompt.len() {
+            break;
+        }
+        line_start = next_start;
+    }
+    bounds
+}
+
+/// The visual row index holding `caret` over a layout from
+/// [`input_visual_rows`]: the single source for the editor's move verbs
+/// and the router's history fallback. A caret parked at a row's END
+/// belongs to the NEXT row on a soft wrap (the next row starts at that
+/// offset) and to THIS row at a hard-line break (the break byte sits
+/// outside every row, so `End` on that line stays on that line).
+#[must_use]
+pub fn input_caret_row(rows: &[(usize, usize)], caret: usize) -> usize {
+    rows.iter()
+        .position(|(start, end)| caret >= *start && caret <= *end)
+        .map_or(rows.len().saturating_sub(1), |index| {
+            let next_starts_here = rows.get(index + 1).is_some_and(|(next, _)| *next == caret);
+            if next_starts_here { index + 1 } else { index }
+        })
+}
+
 /// The cell width of the input row's leading prefix: the `❯ ` marker plus
 /// the IDE pill, when one is showing (REQ-SHADOW-049-PILL).
 ///
@@ -2768,6 +2861,12 @@ pub struct Model {
     /// event-projected display state, the status bar renders a yellow
     /// `dreaming...` while it holds.
     pub dreaming: bool,
+    /// The input band's width in terminal cells, as the renderer's LAST
+    /// draw saw it (community bug #3): the editor's ↑/↓ visual-row
+    /// decision needs the same wrap width the screen draws with — a
+    /// stale or default width would move the caret along rows the
+    /// operator cannot see. 80 before the first frame.
+    pub input_width: u16,
     /// The cumulative dropped-event count of the live event bus (community
     /// bug #8): the coalesced "live view lagged" notice is transient — the
     /// timeline budget evicts it like any other block — so the footer keeps
@@ -3865,6 +3964,7 @@ impl Model {
             question: None,
             turn_count: 0,
             dreaming: false,
+            input_width: 80,
             live_view_lag_total: 0,
             permission_mode: PermissionMode::Ask,
             startup_profile: shadow_protocol::StartupProfile::Full,
@@ -6442,6 +6542,10 @@ impl Renderer {
         let input_rows = if short {
             Vec::new()
         } else {
+            // The editor's ↑/↓ visual-row movement reads this width back
+            // (community bug #3): the decision and the draw share one
+            // number, so the caret never moves along invisible rows.
+            model.input_width = area.width;
             self.input_lines(&model.prompt, area.width, model.ide_pill.as_deref())
         };
         let input_height = if short {
@@ -8110,7 +8214,32 @@ impl Renderer {
                     if state.other_text.is_empty() {
                         spans.push(self.span("Type something.", Some(self.palette.dim)));
                     } else {
-                        spans.push(self.span(state.other_text.clone(), None));
+                        // The text caret renders BETWEEN the split halves
+                        // (community bug #3): the glyph under the caret
+                        // draws REVERSED so the edit point is visible mid
+                        // -string, and a caret parked at the tail closes
+                        // the row with a dim block. The offset clamps onto
+                        // a char boundary, so a stale value can never
+                        // slice mid-glyph.
+                        let mut caret = state.other_caret.min(state.other_text.len());
+                        while caret > 0 && !state.other_text.is_char_boundary(caret) {
+                            caret -= 1;
+                        }
+                        let (before, after) = state.other_text.split_at(caret);
+                        spans.push(self.span(before, None));
+                        match after.chars().next() {
+                            Some(head) => {
+                                let head_len = head.len_utf8();
+                                spans.push(Span::styled(
+                                    &after[..head_len],
+                                    Style::new().add_modifier(Modifier::REVERSED),
+                                ));
+                                spans.push(self.span(&after[head_len..], None));
+                            }
+                            None => {
+                                spans.push(self.span("\u{2588}", Some(self.palette.dim)));
+                            }
+                        }
                     }
                     left.push(Line::from(spans));
                 }
@@ -9374,7 +9503,7 @@ mod tier_underflow_regression {
             view.summary
         );
         assert!(
-            view.summary.contains("second"),
+            !view.summary.contains("second"),
             "only the first line is summarized: {:?}",
             view.summary
         );
@@ -9387,8 +9516,8 @@ mod tier_underflow_regression {
         // must SAY the cut with the same "(truncated)" badge the `!`
         // bash-exec row already uses. A clean body carries no badge.
         let mut body = String::from("line one");
-        for i in 0..40 {
-            body.push_str(&format!("\nfiller {i}"));
+        for _ in 0..40 {
+            body.push_str("\nfiller");
         }
         body.push('\n');
         body.push_str(shadow_protocol::TRUNCATION_MARKER);
@@ -16559,7 +16688,10 @@ mod tests {
             clamped.width() <= super::MAX_SUMMARY_CELLS,
             "the clamp honors the cell cap: {clamped:?}"
         );
-        assert!(clamped.ends_with('\u{2026}'), "the clip is marked: {clamped:?}");
+        assert!(
+            clamped.ends_with('\u{2026}'),
+            "the clip is marked: {clamped:?}"
+        );
         // An exact-fit string passes through untouched (no ellipsis tax on
         // a string that already fits the grid).
         let fits = "\u{4ff5}".repeat(40);
@@ -16577,7 +16709,63 @@ mod tests {
             "the ASCII cut mirrors the CJK cut cell for cell"
         );
         // A zero cap degenerates honestly to empty.
-        assert_eq!(super::truncate_width(&ascii, 0), "", "zero cells, zero output");
+        assert_eq!(
+            super::truncate_width(&ascii, 0),
+            "",
+            "zero cells, zero output"
+        );
+    }
+
+    #[test]
+    fn test_input_visual_rows_matches_the_render_walk() {
+        // Community bug #3: the editor's layout helper mirrors the render
+        // walk — the first-row prefix budget, the wrap grid, and the
+        // hard-line breaks all land on the same offsets, so caret
+        // movement and the drawn rows can never disagree.
+        let prompt = format!("{}\n{}", "a".repeat(200), "短い");
+        // The `❯ ` prefix takes 2 cells out of the FIRST row's budget, so
+        // the 200-cell first line wraps 78 + 80 + 42; the CJK tail (4
+        // cells) is one row after the break byte.
+        let rows = super::input_visual_rows(&prompt, 80, None);
+        assert_eq!(
+            rows.len(),
+            4,
+            "200 cells wrap into 3 rows + the CJK line: {rows:?}"
+        );
+        assert_eq!(rows[0], (0, 78), "the prefix eats 2 of the first budget");
+        assert_eq!(rows[1], (78, 158));
+        assert_eq!(rows[2], (158, 200), "the row ends at the hard break");
+        assert_eq!(
+            rows[3],
+            (201, prompt.len()),
+            "the break skips the newline byte; the CJK tail is one row"
+        );
+        // An empty prompt still yields the single empty first row.
+        assert_eq!(
+            super::input_visual_rows("", 80, None),
+            vec![(0, 0)],
+            "the empty buffer is one empty row"
+        );
+        // The caret-row single source: a caret at a SOFT-wrap boundary
+        // belongs to the next row, at a HARD-line break it stays on the
+        // row above (the break byte sits outside every row — `End` on
+        // that line must not jump to the next line's row).
+        assert_eq!(super::input_caret_row(&rows, 2), 0, "caret inside row 0");
+        assert_eq!(
+            super::input_caret_row(&rows, 78),
+            1,
+            "soft wrap: the boundary starts the next row"
+        );
+        assert_eq!(
+            super::input_caret_row(&rows, 200),
+            2,
+            "hard break: the break byte stays on row 2"
+        );
+        assert_eq!(
+            super::input_caret_row(&rows, 201),
+            3,
+            "the CJK tail row holds its first byte"
+        );
     }
 
     #[test]
@@ -22002,8 +22190,8 @@ mod subagent_identity_038 {
         let rows = tool_card_row_texts(tool_card_of(&model), &[], 100);
         assert_eq!(
             rows[0].matches('\u{4ff5}').count(),
-            79,
-            "exactly 79 glyphs survive the cell clamp: {:?}",
+            39,
+            "exactly 39 glyphs (78 cells) + the ellipsis = the 79-cell digest: {:?}",
             rows[0]
         );
         assert!(

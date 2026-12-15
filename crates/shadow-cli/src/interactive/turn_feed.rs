@@ -1803,6 +1803,9 @@ pub(crate) async fn drive_loop(
                     }
                     continue;
                 }
+                // The ↑/↓ visual-row decision needs the same wrap width
+                // the last draw used (community bug #3) — sync first.
+                router.input_width = model.input_width;
                 let action = key_router(&event, router, true, prompt.text(), prompt.cursor());
                 match action {
                     UiAction::Interrupt => {
@@ -1881,10 +1884,22 @@ pub(crate) async fn drive_loop(
                     // timeline scrolling keeps its dedicated keys
                     // (PageUp/PageDown, the wheel — the 195 contract).
                     UiAction::CaretUp => {
-                        prompt.caret_up();
+                        // Visual rows (community bug #3): the layout the
+                        // render draws — width from the last frame.
+                        let rows = shadow_tui::render::input_visual_rows(
+                            prompt.text(),
+                            model.input_width,
+                            model.ide_pill.as_deref(),
+                        );
+                        prompt.caret_up(&rows);
                     }
                     UiAction::CaretDown => {
-                        prompt.caret_down();
+                        let rows = shadow_tui::render::input_visual_rows(
+                            prompt.text(),
+                            model.input_width,
+                            model.ide_pill.as_deref(),
+                        );
+                        prompt.caret_down(&rows);
                     }
                     UiAction::HistoryPrevious | UiAction::HistoryNext => {
                         // The same walk the idle arm runs (contract 196):

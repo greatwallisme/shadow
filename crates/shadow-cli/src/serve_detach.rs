@@ -100,9 +100,7 @@ fn read_ready(path: &Path) -> Option<String> {
 /// PREVIOUS run's tail stays on disk while the fresh child starts on a
 /// fresh-or-capped file. `Ok(false)` = under the cap, nothing to do.
 fn rotate_serve_log(log_path: &Path) -> std::io::Result<bool> {
-    let oversized = std::fs::metadata(log_path)
-        .map(|meta| meta.len() >= SERVE_LOG_MAX_BYTES)
-        .unwrap_or(false);
+    let oversized = std::fs::metadata(log_path).is_ok_and(|meta| meta.len() >= SERVE_LOG_MAX_BYTES);
     if !oversized {
         return Ok(false);
     }
@@ -130,9 +128,7 @@ fn rotate_serve_log(log_path: &Path) -> std::io::Result<bool> {
 /// spawn-time rotation preserves the PREVIOUS run's tail as `.1`.
 /// Returns whether a truncation happened.
 fn truncate_serve_log_if_oversized(log_path: &Path) -> bool {
-    let oversized = std::fs::metadata(log_path)
-        .map(|meta| meta.len() >= SERVE_LOG_MAX_BYTES)
-        .unwrap_or(false);
+    let oversized = std::fs::metadata(log_path).is_ok_and(|meta| meta.len() >= SERVE_LOG_MAX_BYTES);
     if !oversized {
         return false;
     }
@@ -150,12 +146,14 @@ fn truncate_serve_log_if_oversized(log_path: &Path) -> bool {
 pub(crate) fn spawn_log_cap_watch() {
     let spawned = std::thread::Builder::new()
         .name("serve-log-cap".to_owned())
-        .spawn(|| loop {
-            std::thread::sleep(SERVE_LOG_CHECK_INTERVAL);
-            let Ok(project) = std::env::current_dir() else {
-                continue;
-            };
-            truncate_serve_log_if_oversized(&log_path_for(&project));
+        .spawn(|| {
+            loop {
+                std::thread::sleep(SERVE_LOG_CHECK_INTERVAL);
+                let Ok(project) = std::env::current_dir() else {
+                    continue;
+                };
+                truncate_serve_log_if_oversized(&log_path_for(&project));
+            }
         });
     let _ = spawned;
 }
@@ -458,8 +456,8 @@ pub(crate) fn log_path_for(project: &Path) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::{
-        log_path_for, rotate_serve_log, take_line, truncate_serve_log_if_oversized,
-        SERVE_LOG_MAX_BYTES,
+        SERVE_LOG_MAX_BYTES, log_path_for, rotate_serve_log, take_line,
+        truncate_serve_log_if_oversized,
     };
 
     /// A guarded temp project dir (the interactive tests' TempDirGuard
@@ -524,10 +522,7 @@ mod tests {
             rotate_serve_log(&log_path).expect("rotation succeeds"),
             "an at-cap log rotates"
         );
-        assert!(
-            !log_path.exists(),
-            "the live file moved away: {log_path:?}"
-        );
+        assert!(!log_path.exists(), "the live file moved away: {log_path:?}");
         let generation = log_path.with_file_name("serve.log.1");
         assert_eq!(
             std::fs::read(&generation).expect("the generation survives"),
@@ -561,7 +556,9 @@ mod tests {
             "an at-cap log truncates"
         );
         assert_eq!(
-            std::fs::metadata(&log_path).expect("the file survives").len(),
+            std::fs::metadata(&log_path)
+                .expect("the file survives")
+                .len(),
             0,
             "the in-place truncation empties the file"
         );
