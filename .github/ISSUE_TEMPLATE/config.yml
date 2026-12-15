@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: 贡献者指南
+    url: https://github.com/greatwallisme/shadow/blob/master/doc/manual/contributing.md
+    about: 改代码或合约前必读：合约驱动流程、七步验证、门禁与验收清单
+  - name: 使用问题
+    url: https://github.com/greatwallisme/shadow/blob/master/README.md
+    about: 安装、配置、常见用法先查 README（中英双语）；确认是缺陷或提案再开 issue
