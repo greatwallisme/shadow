@@ -36,8 +36,9 @@ pub use subagent_view::{
 
 /// Maximum number of streamed text lines kept in memory.
 const DEFAULT_TEXT_BUFFER_LINES: usize = 5000;
-/// Maximum length of a collapsed tool result summary.
-const MAX_SUMMARY_CHARS: usize = 80;
+/// Maximum display-cell width of a collapsed tool result summary (width,
+/// not codepoints: unicode-width cells so CJK summaries stay on the grid).
+const MAX_SUMMARY_CELLS: usize = 80;
 /// How many activity lines an expanded `task` card shows per delegation
 /// (REQ-SHADOW-038-TUI): the live tail of the child's projected stream, not
 /// the prompt (the expanded prompt face is retired — the delegation's WHAT
@@ -948,7 +949,7 @@ impl ToolResultView {
                 // "edited path (+N -M)" text the model sees.
                 let summary = edit_write_count_summary(&body).unwrap_or_else(|| {
                     let first = body.lines().next().unwrap_or_default();
-                    truncate(first, MAX_SUMMARY_CHARS)
+                    truncate_width(first, MAX_SUMMARY_CELLS)
                 });
                 let diff = parse_unified_diff(&body);
                 Self {
@@ -1054,22 +1055,6 @@ impl ToolResultView {
             _ => vec![self.summary.clone()],
         }
     }
-}
-
-/// Result rows for a collapsed card, tiered by output volume (contract 151):
-/// 1-4 lines render whole; 5-32 render head+tail 4 with an elision marker;
-/// 33+ (and Spilled) render the summary line only; a unified diff preview
-/// takes precedence over text tiering. The card keeps the full text so an
-/// expanded card renders everything.
-/// Truncates `text` to at most `max_chars` characters on codepoint boundaries.
-#[must_use]
-pub fn truncate(text: &str, max_chars: usize) -> String {
-    if text.chars().count() <= max_chars {
-        return text.to_owned();
-    }
-    let mut truncated: String = text.chars().take(max_chars).collect();
-    truncated.push('…');
-    truncated
 }
 
 /// The chain-of-thought row texts (contract 137): a `✻ ` prefix on the
@@ -3135,19 +3120,13 @@ pub fn command_digest(command: &str) -> String {
 
 /// The bounded description digest for the `task` card head
 /// (REQ-SHADOW-038-TUI): [`command_digest`]'s first-line + line-count
-/// elision shape, additionally clamped to [`MAX_SUMMARY_CHARS`] — the
+/// elision shape, additionally clamped to [`MAX_SUMMARY_CELLS`] — the
 /// model-written description is prose with no length guarantee, and an
 /// unbounded head would rebuild the text wall through the very channel
 /// this face was created to replace.
 #[must_use]
 fn description_digest(text: &str) -> String {
-    let digest = command_digest(text);
-    if digest.chars().count() <= MAX_SUMMARY_CHARS {
-        return digest;
-    }
-    let mut clipped: String = digest.chars().take(MAX_SUMMARY_CHARS).collect();
-    clipped.push('\u{2026}');
-    clipped
+    truncate_width(&command_digest(text), MAX_SUMMARY_CELLS)
 }
 
 /// Cap for the expanded card's bash command row family (contract 177):
@@ -9345,6 +9324,36 @@ mod tier_underflow_regression {
         );
     }
 
+    #[test]
+    fn test_tool_result_summary_clamps_by_display_cells() {
+        // The collapsed-card summary face: a single-line CJK body over the
+        // cap clamps to the CELL grid (the former char-count form let 80 CJK
+        // chars render as 160 cells and wrap the collapsed row sideways).
+        let body = format!("{}\nsecond line", "\u{53e5}".repeat(100));
+        let view = ToolResultView::from_reference(
+            true,
+            shadow_protocol::ToolResultRef::Inline(body),
+            None,
+            None,
+        );
+        let cells = unicode_width::UnicodeWidthStr::width(view.summary.as_str());
+        assert!(
+            cells <= super::MAX_SUMMARY_CELLS,
+            "the summary stays within the cap, got {cells} cells: {:?}",
+            view.summary
+        );
+        assert!(
+            view.summary.ends_with('\u{2026}'),
+            "the clip is marked: {:?}",
+            view.summary
+        );
+        assert!(
+            view.summary.contains("second"),
+            "only the first line is summarized: {:?}",
+            view.summary
+        );
+    }
+
     /// A structured notice closes the ladder as its OWN row: it keeps the
     /// `⎿` marker (every notice on a card reads as its own marked row) and
     /// must not consume the ladder's first-row slot.
@@ -9628,6 +9637,28 @@ fn truncate_to_width(text: &str, max_cells: usize) -> String {
         cells += width;
         out.push(ch);
     }
+    out
+}
+
+/// Display-width clamp with an ellipsis: keeps at most `max_cells`
+/// terminal cells INCLUDING the appended `…` when clipping fired. The
+/// accounting is unicode-width cells, never codepoints or bytes, so CJK
+/// summaries cut on their own character grid instead of rendering a
+/// double-wide row past the panel edge (the crate contract forbids
+/// char/byte width accounting). The single source for every summary face
+/// — tool card, task head, rewind picker, memory trail; cell-count
+/// callers that want a silent cut use [`truncate_to_width`] instead.
+#[must_use]
+pub fn truncate_width(text: &str, max_cells: usize) -> String {
+    use unicode_width::UnicodeWidthStr as _;
+    if max_cells == 0 {
+        return String::new();
+    }
+    if text.width() <= max_cells {
+        return text.to_owned();
+    }
+    let mut out = truncate_to_width(text, max_cells - 1);
+    out.push('\u{2026}');
     out
 }
 
@@ -16443,6 +16474,45 @@ mod tests {
     }
 
     #[test]
+    fn test_truncate_width_clamps_by_display_cells() {
+        // The single-source summary clamp: cells, never codepoints. 60 CJK
+        // glyphs are 60 chars but 120 cells — over an 80-cell cap the cut
+        // lands on the glyph grid and the total stays <= 80 cells including
+        // the ellipsis.
+        use unicode_width::UnicodeWidthStr as _;
+        let cjk = "\u{4ff5}".repeat(60);
+        let clamped = super::truncate_width(&cjk, super::MAX_SUMMARY_CELLS);
+        assert_eq!(
+            clamped.chars().count(),
+            40,
+            "39 glyphs + the ellipsis: {clamped:?}"
+        );
+        assert!(
+            clamped.width() <= super::MAX_SUMMARY_CELLS,
+            "the clamp honors the cell cap: {clamped:?}"
+        );
+        assert!(clamped.ends_with('\u{2026}'), "the clip is marked: {clamped:?}");
+        // An exact-fit string passes through untouched (no ellipsis tax on
+        // a string that already fits the grid).
+        let fits = "\u{4ff5}".repeat(40);
+        assert_eq!(
+            super::truncate_width(&fits, super::MAX_SUMMARY_CELLS),
+            fits,
+            "80 cells fit an 80-cell cap verbatim"
+        );
+        // ASCII behaves on the same grid: 90 cells over an 80-cell cap =
+        // 79 kept + the ellipsis.
+        let ascii = "x".repeat(90);
+        assert_eq!(
+            super::truncate_width(&ascii, 80),
+            format!("{}{}", "x".repeat(79), '\u{2026}'),
+            "the ASCII cut mirrors the CJK cut cell for cell"
+        );
+        // A zero cap degenerates honestly to empty.
+        assert_eq!(super::truncate_width(&ascii, 0), "", "zero cells, zero output");
+    }
+
+    #[test]
     fn test_queue_preview_yields_on_eight_row_terminal() {
         // Contract 223 2026-09-29b revision (review F-9): at exactly 8 rows
         // (the shortest non-short height) the band stack plus the content
@@ -16727,8 +16797,8 @@ mod tests {
                 "task",
                 &serde_json::json!({ "description": long_description, "prompt": "work" })
             ),
-            format!("{}{}", "a".repeat(super::MAX_SUMMARY_CHARS), "\u{2026}"),
-            "an over-long description is clamped at the summary cap: the head stays one bounded line"
+            format!("{}{}", "a".repeat(super::MAX_SUMMARY_CELLS - 1), "\u{2026}"),
+            "an over-long description is clamped at the summary cap BY CELLS: 79 ASCII cells + the ellipsis = the 80-cell cap"
         );
         assert_eq!(
             super::tool_arg_summary(
@@ -21824,6 +21894,32 @@ mod subagent_identity_038 {
         assert!(
             !rows[0].contains("行)"),
             "a description-bearing record shows no line-count fallback: {rows:?}"
+        );
+    }
+
+    #[test]
+    fn test_tool_card_task_head_clamps_to_display_cells() {
+        // The task head rides the same cell-grid clamp as every summary
+        // face: a CJK description over the cap clamps the digest to 79
+        // glyphs + the ellipsis (159 cells), never 80 glyphs = 160 cells
+        // of digest rendering double-wide past the panel edge.
+        let mut model = Model::new();
+        model.apply(task_call(
+            1,
+            "call-1",
+            serde_json::json!({ "description": "\u{4ff5}".repeat(120) }),
+        ));
+        let rows = tool_card_row_texts(tool_card_of(&model), &[], 100);
+        assert_eq!(
+            rows[0].matches('\u{4ff5}').count(),
+            79,
+            "exactly 79 glyphs survive the cell clamp: {:?}",
+            rows[0]
+        );
+        assert!(
+            rows[0].ends_with("\u{2026})"),
+            "the clamped digest sits inside the Task(...) wrapper: {:?}",
+            rows[0]
         );
     }
 

@@ -286,6 +286,14 @@ satisfies: [REQ-SHADOW-004, REQ-SHADOW-009, REQ-SHADOW-033-TUI, REQ-SHADOW-036-T
     - description 单行头：头行为 description 单行摘要且不含 prompt 文本
     - 旧回放行数 fallback：头行为 prompt 行数计数的单行 fallback 且不含 prompt 文本
 
+场景: description 头按显示宽度钳制（CJK）
+  测试:
+    过滤: test_tool_card_task_head_clamps_to_display_cells
+    层级: 单元
+  假设 一次 task 调用携带超长 description（宽度超过摘要帽）
+  当 取折叠头行
+  那么 description 摘要按显示格数钳制（79 字形 + 省略号 = 159 格，钳在 Task(...) 包裹内），不再以 2 格/字渲染出 160 格文本墙
+
 ### Rule: task-card-row-agent-label — 委派行 label 仅 agent 名
 
 场景: 委派行仅 agent 名 等 2 项见证
@@ -512,6 +520,14 @@ satisfies: [REQ-SHADOW-004, REQ-SHADOW-009, REQ-SHADOW-033-TUI, REQ-SHADOW-036-T
   那么 以下各条同时成立：
     - 三态状态符：渲染为 `●`(dim) / `✓`(绿) / `✗`(红) 状态符（帧断言）
     - 单行可读摘要：bash→command 字段、read/grep/glob→path、edit/write→path、ssh→action； 未知/非法→单行 JSON fallback（纯函数断言）
+
+场景: 单行摘要按显示宽度钳制（CJK）
+  测试:
+    过滤: test_tool_result_summary_clamps_by_display_cells
+    层级: 单元
+  假设 一次工具调用的正文首行由宽字符构成，宽度超过摘要帽
+  当 取折叠摘要行
+  那么 摘要按显示格数钳制且以省略号收尾（含省略号 ≤80 格），不再以字符数口径渲染出双倍宽的文本墙
 
 ### Rule: user-block — 用户消息暗色底块
 

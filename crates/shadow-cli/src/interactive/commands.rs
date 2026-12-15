@@ -466,8 +466,10 @@ pub(crate) fn open_compact_pivot_picker(
     });
 }
 
-/// The pivot row's preview: the message's first line, truncated to 60
-/// columns (contract 199 row shape).
+/// The pivot row's preview: the message's first line, width-clamped to 60
+/// display cells (contract 199 row shape; CJK-safe — the clamp counts
+/// terminal cells via shadow-tui's width single source, never codepoints,
+/// so a CJK first line cannot render double-wide past the picker row).
 fn pivot_preview(message: &shadow_provider::ChatMessage) -> String {
     let first_line = message
         .content_text()
@@ -475,7 +477,7 @@ fn pivot_preview(message: &shadow_provider::ChatMessage) -> String {
         .next()
         .unwrap_or_default()
         .to_owned();
-    shadow_tui::render::truncate(&first_line, 60)
+    shadow_tui::render::truncate_width(&first_line, 60)
 }
 
 pub(crate) async fn run_partial_compact_command(
@@ -653,4 +655,51 @@ async fn partial_compact_round(
         notice,
         task_carry_warning,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::pivot_preview;
+
+    /// A pivot preview over the cap clamps on the DISPLAY-cell grid: 60
+    /// CJK chars are 60 codepoints but 120 cells, so the width clamp cuts
+    /// to 29 glyphs (58 cells) + the ellipsis = 59 cells — the former
+    /// char-count form returned all 60 glyphs = 120 cells and blew the
+    /// rewind picker row sideways.
+    #[test]
+    fn test_pivot_preview_truncates_by_display_cells_for_cjk() {
+        let message = shadow_provider::ChatMessage {
+            role: "user".to_owned(),
+            content: Some("\u{4ff5}".repeat(60)),
+            content_parts: None,
+            tool_call_id: None,
+            tool_calls: None,
+            reasoning_content: None,
+        };
+        let preview = pivot_preview(&message);
+        assert_eq!(
+            preview.chars().count(),
+            30,
+            "29 glyphs + the ellipsis: {preview:?}"
+        );
+        assert!(
+            preview.ends_with('\u{2026}'),
+            "the clamp is marked: {preview:?}"
+        );
+        // An exact-fit ASCII first line passes through untouched (the
+        // ellipsis is a clip marker, never a standing suffix).
+        let ascii = shadow_provider::ChatMessage {
+            role: "user".to_owned(),
+            content: Some("x".repeat(60)),
+            content_parts: None,
+            tool_call_id: None,
+            tool_calls: None,
+            reasoning_content: None,
+        };
+        assert_eq!(
+            pivot_preview(&ascii),
+            "x".repeat(60),
+            "a first line that fits the 60-cell budget renders verbatim"
+        );
+    }
 }
