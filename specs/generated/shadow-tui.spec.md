@@ -529,6 +529,16 @@ satisfies: [REQ-SHADOW-004, REQ-SHADOW-009, REQ-SHADOW-033-TUI, REQ-SHADOW-036-T
   当 取折叠摘要行
   那么 摘要按显示格数钳制且以省略号收尾（含省略号 ≤80 格），不再以字符数口径渲染出双倍宽的文本墙
 
+场景: 折叠卡声明截断（truncated 徽标）
+  测试:
+    过滤: test_tool_result_summary_marks_truncation_badge
+    层级: 单元
+  假设 一次工具调用的正文尾部携带 64 KiB 截断标记（33+ 行档只渲染 summary 行——
+    标记所在尾行永远不会被渲染）
+  当 取折叠摘要行
+  那么 摘要显式追加 "(truncated)" 徽标（与 `!` bash-exec 行同款），操作者看到的是
+    「输出被截断」而非「输出莫名变短」；干净正文不渲染徽标
+
 ### Rule: user-block — 用户消息暗色底块
 
 场景: 通栏底部与前缀 等 2 项见证
@@ -560,6 +570,16 @@ satisfies: [REQ-SHADOW-004, REQ-SHADOW-009, REQ-SHADOW-033-TUI, REQ-SHADOW-036-T
     - 极窄只剩必显：footer 仅剩 model·ctx% 且输入区前缀压缩、不丢内容、不 panic
     - 全宽度矩阵不 panic：全部不 panic 且每帧含 model 与 ctx%
     - 宽屏内容区全宽渲染：内容行铺满整帧宽度（首列即内容起始列，无居中 inset 留白），折行按整帧宽计， model.content_width == 帧宽（滚动界与渲染同一面积）
+
+场景: 页脚 lag 段常显丢帧计数
+  测试:
+    过滤: test_footer_renders_lag_segment_when_dropping
+    层级: 单元
+  假设 一次零丢帧的会话与一次累计丢 7 条事件的会话（coalesced lag notice 是瞬态——
+    时间线预算会像其他块一样把它逐出）
+  当 渲染页脚
+  那么 丢帧计数 >0 时页脚常显 `lag:N` 黄色段（计数不随 notice 被逐出而消失）；零丢帧
+    会话不渲染任何 lag 段（页脚零噪音）
 
 ### Rule: resize-keep — SIGWINCH 重排不丢内容
 

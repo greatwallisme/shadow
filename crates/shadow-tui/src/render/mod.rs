@@ -943,14 +943,19 @@ impl ToolResultView {
                 // the findings prefix and any content-borne marker line stay
                 // (see `display_result_body`).
                 let body = shadow_protocol::display_result_body(&text);
-                // Edit/write summaries carry the line-delta counts (2026-09-01
-                // user-selected CC parity): the collapsed result row renders
-                // "Added N lines, removed M lines" instead of the raw
-                // "edited path (+N -M)" text the model sees.
-                let summary = edit_write_count_summary(&body).unwrap_or_else(|| {
+                // The collapsed face must SAY the cut: the 64 KiB truncation
+                // marker rides the body's LAST line, which the 33+ volume
+                // tier never renders — without the badge the operator sees
+                // "output mysteriously short". Same badge shape the `!`
+                // bash-exec row already uses (" (truncated)").
+                let truncated = body.contains(shadow_protocol::TRUNCATION_MARKER);
+                let mut summary = edit_write_count_summary(&body).unwrap_or_else(|| {
                     let first = body.lines().next().unwrap_or_default();
                     truncate_width(first, MAX_SUMMARY_CELLS)
                 });
+                if truncated {
+                    summary.push_str(" (truncated)");
+                }
                 let diff = parse_unified_diff(&body);
                 Self {
                     ok,
@@ -2763,6 +2768,12 @@ pub struct Model {
     /// event-projected display state, the status bar renders a yellow
     /// `dreaming...` while it holds.
     pub dreaming: bool,
+    /// The cumulative dropped-event count of the live event bus (community
+    /// bug #8): the coalesced "live view lagged" notice is transient — the
+    /// timeline budget evicts it like any other block — so the footer keeps
+    /// the count visible (`lag:N`, rendered only while N > 0). The CLI's
+    /// turn feed reports the cumulative figure on every `Lagged` resync.
+    pub live_view_lag_total: u64,
     /// The runtime permission mode the status bar mirrors (contract 182):
     /// `ask` / `allow` / `never`, injected by the CLI loop from its own
     /// runtime state — the render layer never decides, it only displays.
@@ -3854,6 +3865,7 @@ impl Model {
             question: None,
             turn_count: 0,
             dreaming: false,
+            live_view_lag_total: 0,
             permission_mode: PermissionMode::Ask,
             startup_profile: shadow_protocol::StartupProfile::Full,
             effort: EffortLevel::Default,
@@ -6251,6 +6263,9 @@ impl Model {
     }
 
     pub fn note_live_view_lag(&mut self, total: u64) {
+        // The footer keeps the cumulative count visible even after the
+        // transient notice row is evicted by the timeline budget.
+        self.live_view_lag_total = total;
         // Resolve the row by its stable prefix, not a stored index: the
         // timeline evicts from the front, so any index memo would point at a
         // different block after the next push.
@@ -9131,6 +9146,17 @@ impl Renderer {
         if model.dreaming {
             segments.push(("dreaming...".to_owned(), Some(Color::Yellow)));
         }
+        // The live-view lag segment (community bug #8): the coalesced
+        // "live view lagged" notice is transient — the timeline budget
+        // evicts it like any other block — so the footer keeps the
+        // cumulative dropped-event count on screen. Renders only while
+        // events have actually been dropped.
+        if model.live_view_lag_total > 0 {
+            segments.push((
+                format!("lag:{}", model.live_view_lag_total),
+                Some(Color::Yellow),
+            ));
+        }
         segments.extend(self.stats_segments(model));
 
         // Greedy atomic packing: a segment moves to the next row together
@@ -9351,6 +9377,48 @@ mod tier_underflow_regression {
             view.summary.contains("second"),
             "only the first line is summarized: {:?}",
             view.summary
+        );
+    }
+
+    #[test]
+    fn test_tool_result_summary_marks_truncation_badge() {
+        // Community bug #8: the 64 KiB truncation marker rides the body's
+        // LAST line, which the 33+ volume tier never renders — the summary
+        // must SAY the cut with the same "(truncated)" badge the `!`
+        // bash-exec row already uses. A clean body carries no badge.
+        let mut body = String::from("line one");
+        for i in 0..40 {
+            body.push_str(&format!("\nfiller {i}"));
+        }
+        body.push('\n');
+        body.push_str(shadow_protocol::TRUNCATION_MARKER);
+        let view = ToolResultView::from_reference(
+            true,
+            shadow_protocol::ToolResultRef::Inline(body),
+            None,
+            None,
+        );
+        assert!(
+            view.summary.contains("line one"),
+            "the summary is still the first line: {:?}",
+            view.summary
+        );
+        assert!(
+            view.summary.contains(" (truncated)"),
+            "the badge names the cut: {:?}",
+            view.summary
+        );
+        // A clean body carries no badge.
+        let clean = ToolResultView::from_reference(
+            true,
+            shadow_protocol::ToolResultRef::Inline("line one\nline two".to_owned()),
+            None,
+            None,
+        );
+        assert!(
+            !clean.summary.contains(" (truncated)"),
+            "a clean body renders no badge: {:?}",
+            clean.summary
         );
     }
 
@@ -17670,6 +17738,28 @@ mod tests {
             footer.matches("ask").count(),
             1,
             "permission mode appears exactly once in the footer"
+        );
+    }
+
+    #[test]
+    fn test_footer_renders_lag_segment_when_dropping() {
+        // Community bug #8: the coalesced "live view lagged" notice is
+        // transient — the timeline budget evicts it like any other block —
+        // so the footer keeps the cumulative dropped-event count on screen
+        // while it is non-zero, and a session with zero drops renders no
+        // lag segment at all.
+        let mut model = Model::new();
+        model.apply(turn_started());
+        let clean_footer = footer_joined(&mut model, 120);
+        assert!(
+            !clean_footer.contains("lag:"),
+            "a session with zero drops renders no lag segment: {clean_footer:?}"
+        );
+        model.note_live_view_lag(7);
+        let footer = footer_joined(&mut model, 120);
+        assert!(
+            footer.contains("lag:7"),
+            "the dropped-event count stays on screen: {footer:?}"
         );
     }
 
