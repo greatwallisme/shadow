@@ -1114,6 +1114,19 @@ satisfies: [REQ-SHADOW-002-CLI, REQ-SHADOW-003, REQ-SHADOW-005, REQ-SHADOW-030, 
   当 处理
   那么 停机等 in-flight 的轮末 dream 收完；回合尾部收割重唤醒完成（serve 面原先完全没有排空）
 
+场景: serve.log 卫生边界（spawn 轮转 + 子进程就地截断）
+  测试:
+    过滤: test_serve_log_rotates_when_spawn_meets_oversized_log
+    过滤: test_serve_log_cap_truncates_in_place
+  层级: 单元
+  假设 一个达到 8 MiB 卫生帽的 serve.log、一个未达帽的 serve.log（events.jsonl 同一
+    帽值——全树日志一个口径）
+  当 spawn 前、子进程周期检查各自触发
+  那么 spawn 时达帽轮转为 serve.log.1（保留上一轮尾巴、活文件让位、remove-先于-rename 的
+    正确次序）、未达帽原样不动；detached 子进程的 cap watch 对达帽日志就地截断（同一
+    inode，继承的 stdout/stderr 句柄全部保持有效，无需任何重定向手术）、未达帽不动；
+    轮转失败只警告、不失败一次启动
+
 场景: 真二进制的首页可用
   测试:
     过滤: test_real_serve_binary_serves_a_usable_webui
