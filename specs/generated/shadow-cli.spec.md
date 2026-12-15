@@ -1573,6 +1573,18 @@ satisfies: [REQ-SHADOW-002-CLI, REQ-SHADOW-003, REQ-SHADOW-005, REQ-SHADOW-030, 
   当 求全局技能目录
   那么 无基址时为 None；unix 与 windows 各自形状正确
 
+场景: 宿主路由命令可发现（resume/rename 登记 + help 合并清单）
+  测试:
+    过滤: test_completion_lists_resume_and_rename
+    过滤: test_help_lists_host_routed_commands
+  层级: 单元
+  假设 宿主硬路由命令 /resume 与 /rename 已登记进宿主斜杠表（此前两表均无登记，
+    硬输入可达但补全菜单永不提示）
+  当 求补全宇宙与 /help 帮助行
+  那么 补全菜单列出 resume/rename（带描述，与既有宿主命令同一装配源）；/help 合并清单
+    列出全部可执行命令（dispatcher 内建 + 宿主可见项，Minimal 档同口径过滤），隐藏别名
+    （quit/reset/new）仍不出现
+
 <!-- 来源: shadow-047 / 041 状态面 -->
 
 ### Rule: cli-status-panels — 状态面板

@@ -64,11 +64,12 @@ pub(crate) use turn_feed::{
 // rule as the other clusters: a file boundary, not an API boundary).
 pub(crate) use submit::{
     BangResult, BranchPoller, BranchShare, ExperimentalAction, SubmitRoute, bang_busy_rejection,
-    bang_rejection_event, bash_exec_event, cli_effort_to_display, completion_slash_entries,
-    cycle_runtime_mode, discover_skills, dispatcher_for_profile, display_mode, event_exit_code,
-    event_output, event_timed_out, experimental_output, host_args_notice, is_bang_cancel_key,
-    mcp_panel_from, mcp_pending_count, render_filtered_dispatch, route_submit, run_bang_command,
-    skill_line_override, skill_slash_activation_event, start_bang_guard, transient_error_event,
+    bang_rejection_event, bash_exec_event, cli_effort_to_display, combined_help_line,
+    completion_slash_entries, cycle_runtime_mode, discover_skills, dispatcher_for_profile,
+    display_mode, event_exit_code, event_output, event_timed_out, experimental_output,
+    host_args_notice, is_bang_cancel_key, mcp_panel_from, mcp_pending_count,
+    render_filtered_dispatch, route_submit, run_bang_command, skill_line_override,
+    skill_slash_activation_event, start_bang_guard, transient_error_event,
 };
 
 // The approval/question gate cluster is re-exported at the parent path.
@@ -2822,6 +2823,16 @@ const HOST_SLASH_TABLE: &[HostSlashEntry] = &[
         name: "vault",
         visible: true,
         description: "List vault entries (scope, name, length) and unlock",
+    },
+    HostSlashEntry {
+        name: "resume",
+        visible: true,
+        description: "Resume a previous session",
+    },
+    HostSlashEntry {
+        name: "rename",
+        visible: true,
+        description: "Rename the current session",
     },
 ];
 
@@ -14415,6 +14426,49 @@ mod tests {
             !description.contains("/mcp:"),
             "the retired parameter form left the help face: {description:?}"
         );
+    }
+
+    #[test]
+    fn test_completion_lists_resume_and_rename() {
+        // The host-routed /resume and /rename commands were reachable by a
+        // hard-typed line (route_submit hard-routes them) but absent from
+        // BOTH registry tables — the completion menu never offered them.
+        // Registering them in HOST_SLASH_TABLE puts them in the same
+        // single-source universe every visible host command rides.
+        let entries = completion_slash_entries(&[], shadow_protocol::StartupProfile::Full);
+        for name in ["resume", "rename"] {
+            let (_, description) = entries
+                .iter()
+                .find(|(entry, _)| entry == name)
+                .unwrap_or_else(|| panic!("/{name} missing from the completion universe"));
+            assert!(
+                !description.is_empty(),
+                "/{name} carries a description: {description:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_help_lists_host_routed_commands() {
+        // The /help face composes through the SAME single source as the
+        // completion menu, so the host-routed names appear next to the
+        // dispatcher built-ins and the two faces cannot drift apart.
+        let line = combined_help_line(&[], shadow_protocol::StartupProfile::Full);
+        assert!(line.starts_with("commands: "), "the help shape holds: {line:?}");
+        let names: Vec<&str> = line["commands: ".len()..].split(", ").collect();
+        for name in ["resume", "rename", "exit", "clear", "mcp", "vault"] {
+            assert!(
+                names.contains(&name),
+                "/{name} missing from the help face: {line:?}"
+            );
+        }
+        // The hidden aliases stay hidden (routable, not listed).
+        for alias in ["quit", "reset", "new"] {
+            assert!(
+                !names.contains(&alias),
+                "/{alias} is a hidden alias and stays out of help: {line:?}"
+            );
+        }
     }
 
     // ---- Contract 192: the /resume surface ------------------------------
