@@ -26,14 +26,15 @@ use super::{
     AgentLoop, BangResult, COMPACT_SPINNER_TICK_MS, DreamBackground, ExperimentalAction,
     ResumeMatch, RouteOutcome, RouterState, SubmitRoute, UiAction, bang_busy_rejection,
     bang_rejection_event, bash_exec_event, busy_refusal_for, cli_effort_to_display,
-    dispatch_subagent_view_key_with, dispatch_task_panel_key, event_exit_code, event_output,
-    event_timed_out, experimental_output, host_args_notice, hydrate_subagent_view_logs,
-    hydrate_task_card_streams, is_bang_cancel_key, key_router, mcp_panel_from, mcp_pending_count,
-    mcp_prompt_expansion, open_compact_pivot_picker, open_resume_picker, open_rewind_picker,
-    persist_exit_batch, rearm_additional_watchers, reconcile_task_display, rename_session,
-    render_filtered_dispatch, resolve_resume_arg, resume_into_session, resume_no_match_message,
-    run_bang_command, run_clear_command, run_compact_command, run_remember_command,
-    skill_line_override, skill_slash_activation_event, start_bang_guard, transient_error_event,
+    combined_help_line, dispatch_subagent_view_key_with, dispatch_task_panel_key, event_exit_code,
+    event_output, event_timed_out, experimental_output, host_args_notice,
+    hydrate_subagent_view_logs, hydrate_task_card_streams, is_bang_cancel_key, key_router,
+    mcp_panel_from, mcp_pending_count, mcp_prompt_expansion, open_compact_pivot_picker,
+    open_resume_picker, open_rewind_picker, persist_exit_batch, rearm_additional_watchers,
+    reconcile_task_display, rename_session, render_filtered_dispatch, resolve_resume_arg,
+    resume_into_session, resume_no_match_message, run_bang_command, run_clear_command,
+    run_compact_command, run_remember_command, skill_line_override, skill_slash_activation_event,
+    start_bang_guard, transient_error_event,
 };
 
 /// The route handlers' view of the interactive loop: one field per
@@ -318,6 +319,9 @@ pub(super) fn compact_spin_key(
     model: &mut Model,
     queue_drains: bool,
 ) -> CompactSpinKey {
+    // The ↑/↓ visual-row decision needs the same wrap width the last
+    // draw used (community bug #3) — sync the router's view first.
+    router.input_width = model.input_width;
     let action = key_router(event, router, true, prompt.text(), prompt.cursor());
     match action {
         UiAction::Interrupt => return CompactSpinKey::Cancel,
@@ -342,10 +346,21 @@ pub(super) fn compact_spin_key(
             prompt.right();
         }
         UiAction::CaretUp => {
-            prompt.caret_up();
+            // Visual rows (community bug #3): the layout the render draws.
+            let rows = shadow_tui::render::input_visual_rows(
+                prompt.text(),
+                model.input_width,
+                model.ide_pill.as_deref(),
+            );
+            prompt.caret_up(&rows);
         }
         UiAction::CaretDown => {
-            prompt.caret_down();
+            let rows = shadow_tui::render::input_visual_rows(
+                prompt.text(),
+                model.input_width,
+                model.ide_pill.as_deref(),
+            );
+            prompt.caret_down(&rows);
         }
         UiAction::CaretHome => prompt.line_home(),
         UiAction::CaretEnd => prompt.line_end(),
@@ -962,6 +977,27 @@ async fn on_command(ctx: RouteCtx<'_>, line: String) -> RouteOutcome {
             model.pending_expanded_submission = true;
         }
         return outcome;
+    }
+    // The operator-facing help face lists EVERY executable slash command —
+    // dispatcher built-ins AND host-routed commands alike: the bare
+    // dispatcher list omitted every host-routed name (`exit` / `clear` /
+    // `mcp` / `vault` / `resume` / `rename`), so a hard-typed `/help`
+    // described a smaller command surface than the menu offered. The same
+    // single source the completion menu uses composes the universe, so
+    // help and the menu cannot drift apart.
+    if line
+        .split_whitespace()
+        .next()
+        .is_some_and(|token| token == "/help")
+    {
+        model.info_notice(combined_help_line(
+            &dispatcher
+                .entries()
+                .map(|(name, description)| (name.to_owned(), description.to_owned()))
+                .collect::<Vec<_>>(),
+            command_profile,
+        ));
+        return RouteOutcome::Handled;
     }
     match dispatcher.dispatch_line(&line).await {
         shadow_commands::CommandResult::Output(text) => {
@@ -1941,6 +1977,9 @@ fn bang_handle_key(raw: &Event, ctx: BangKeyCtx<'_>) -> BangKeyOutcome {
     {
         let _ = tx.send(());
     }
+    // The ↑/↓ visual-row decision needs the same wrap width the last
+    // draw used (community bug #3) — sync the router's view first.
+    router.input_width = model.input_width;
     let action = key_router(raw, router, true, prompt.text(), prompt.cursor());
     match action {
         UiAction::Interrupt => {
@@ -1978,10 +2017,21 @@ fn bang_handle_key(raw: &Event, ctx: BangKeyCtx<'_>) -> BangKeyOutcome {
         UiAction::CaretLeft => prompt.left(),
         UiAction::CaretRight => prompt.right(),
         UiAction::CaretUp => {
-            prompt.caret_up();
+            // Visual rows (community bug #3): the layout the render draws.
+            let rows = shadow_tui::render::input_visual_rows(
+                prompt.text(),
+                model.input_width,
+                model.ide_pill.as_deref(),
+            );
+            prompt.caret_up(&rows);
         }
         UiAction::CaretDown => {
-            prompt.caret_down();
+            let rows = shadow_tui::render::input_visual_rows(
+                prompt.text(),
+                model.input_width,
+                model.ide_pill.as_deref(),
+            );
+            prompt.caret_down(&rows);
         }
         UiAction::Newline { eat_backslash } => {
             prompt.newline(eat_backslash);

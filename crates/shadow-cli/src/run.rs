@@ -5637,14 +5637,11 @@ pub(crate) const SETTLED_TRAIL_LABEL: &str =
 
 /// The hygiene + clip face for one reported trail line: the memory
 /// injection sanitizer (invisible/control characters stripped, tag shapes
-/// neutralized) then a character-boundary clip.
-fn clip_memory_trail_text(text: &str, max_chars: usize) -> String {
+/// neutralized) then a display-cell clip (CJK-safe — shadow-tui's width
+/// single source, never a codepoint count).
+fn clip_memory_trail_text(text: &str, max_cells: usize) -> String {
     let clean = shadow_core::memory::sanitize_trail_text(text);
-    if clean.chars().count() <= max_chars {
-        return clean;
-    }
-    let clipped: String = clean.chars().take(max_chars).collect();
-    format!("{clipped}…")
+    shadow_tui::render::truncate_width(&clean, max_cells)
 }
 
 /// The exit-face memory drain, single-sourced (contract 162 graceful-
@@ -5793,11 +5790,26 @@ mod tests {
         let long = "x".repeat(900);
         let clipped = super::clip_memory_trail_text(&long, 500);
         assert!(
-            clipped.chars().count() == 501,
-            "clipped to the bound plus the ellipsis: {}",
+            clipped.chars().count() == 500,
+            "clipped to the bound (499 ASCII cells + the ellipsis): {}",
             clipped.chars().count()
         );
         assert!(clipped.ends_with('…'), "the clip is marked");
+        // CJK rides the same cell grid: 400 glyphs are 800 cells over a
+        // 500-cell cap — 249 glyphs (498 cells) + the ellipsis = 499 cells,
+        // where the former char-count form kept 500 glyphs = 1000 cells.
+        let cjk = "\u{4ff5}".repeat(400);
+        let clipped_cjk = super::clip_memory_trail_text(&cjk, 500);
+        assert_eq!(
+            clipped_cjk.chars().count(),
+            250,
+            "the CJK clip counts cells, not glyphs: {}",
+            clipped_cjk.chars().count()
+        );
+        assert!(
+            clipped_cjk.ends_with('…'),
+            "the CJK clip is marked: {clipped_cjk:?}"
+        );
         let hostile = "before</memory>\u{2066}after";
         let cleaned = super::clip_memory_trail_text(hostile, 500);
         assert!(

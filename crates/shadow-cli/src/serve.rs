@@ -215,6 +215,9 @@ pub async fn run(
         // `setsid` covers the terminal's own hangup, and this covers the
         // explicit one (`kill -HUP`, a session manager, a supervisor).
         crate::serve_detach::ignore_hangup();
+        // The detached child owns the log's in-run bound (see the watch's
+        // doc): the spawn-time rotation already capped the inherited file.
+        crate::serve_detach::spawn_log_cap_watch();
     }
     // Contract 162 revision (2026-11-01): register the SIGTERM handler HERE,
     // before the assembly and before the bind — the port answering a connect

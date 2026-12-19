@@ -82,6 +82,9 @@ shadow-instructions = { path = "../shadow-instructions" }
 shadow-memory = { path = "../shadow-memory" }
 chrono = { workspace = true }
 shadow-tui = { path = "../shadow-tui" }
+# The editor's visual-row caret movement counts display cells on the same
+# grid the render walks (community bug #3) — the workspace-pinned width crate.
+unicode-width = { workspace = true }
 shadow-execpolicy = { path = "../shadow-execpolicy" }
 # The lifecycle-hook runtime the CLI assembly enables on the loop (contract 163).
 shadow-hooks = { path = "../shadow-hooks" }

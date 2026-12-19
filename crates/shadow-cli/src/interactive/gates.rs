@@ -278,8 +278,14 @@ pub(crate) fn approval_view_key(event: &Event, dialog_open: bool) -> Option<Appr
 /// view's single-source `apply_key` handler.
 /// Pure and directly testable; `dialog_open` gates everything. Only
 /// Press-kind keys count (auto-repeat must not double-activate).
+/// `other_focused` retargets ←/→ (community bug #3): ON the Other row
+/// they move the text caret; OFF it they flip question pages as before.
 #[must_use]
-pub(crate) fn question_view_key(event: &Event, dialog_open: bool) -> Option<QuestionKey> {
+pub(crate) fn question_view_key(
+    event: &Event,
+    dialog_open: bool,
+    other_focused: bool,
+) -> Option<QuestionKey> {
     if !dialog_open {
         return None;
     }
@@ -295,10 +301,14 @@ pub(crate) fn question_view_key(event: &Event, dialog_open: bool) -> Option<Ques
         (KeyCode::Enter, KeyModifiers::NONE) => Some(QuestionKey::Enter),
         (KeyCode::Char(' '), KeyModifiers::NONE) => Some(QuestionKey::Space),
         (KeyCode::Esc, KeyModifiers::NONE) => Some(QuestionKey::Escape),
-        (KeyCode::Tab | KeyCode::Right, KeyModifiers::NONE) => Some(QuestionKey::NextPage),
-        (KeyCode::Tab, KeyModifiers::SHIFT)
-        | (KeyCode::BackTab, _)
-        | (KeyCode::Left, KeyModifiers::NONE) => Some(QuestionKey::PrevPage),
+        // Tab / Shift+Tab / BackTab ALWAYS flip pages — the Other row
+        // never captures them (community bug #3 scope: only ←/→ retarget).
+        (KeyCode::Tab, KeyModifiers::SHIFT) | (KeyCode::BackTab, _) => Some(QuestionKey::PrevPage),
+        (KeyCode::Tab, KeyModifiers::NONE) => Some(QuestionKey::NextPage),
+        (KeyCode::Right, KeyModifiers::NONE) if !other_focused => Some(QuestionKey::NextPage),
+        (KeyCode::Right, KeyModifiers::NONE) => Some(QuestionKey::CaretRight),
+        (KeyCode::Left, KeyModifiers::NONE) if !other_focused => Some(QuestionKey::PrevPage),
+        (KeyCode::Left, KeyModifiers::NONE) => Some(QuestionKey::CaretLeft),
         (KeyCode::Backspace, KeyModifiers::NONE) => Some(QuestionKey::Backspace),
         (KeyCode::Char(c @ '1'..='9'), KeyModifiers::NONE) => {
             Some(QuestionKey::Digit(c as usize - '0' as usize))
@@ -377,7 +387,13 @@ pub(crate) fn route_question_key(
         }
         return true;
     }
-    if let Some(key) = question_view_key(event, true) {
+    // The ←/→ split reads the live cursor row (community bug #3): on the
+    // Other row the arrows move the TEXT caret, off it they flip pages.
+    let other_focused = model
+        .question
+        .as_ref()
+        .is_some_and(shadow_tui::render::QuestionView::other_row_focused);
+    if let Some(key) = question_view_key(event, true, other_focused) {
         apply_question_key(question_gate, model, key);
         return true;
     }
