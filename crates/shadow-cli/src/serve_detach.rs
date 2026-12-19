@@ -53,6 +53,18 @@ const LOG_PATH: &str = ".shadow/serve.log";
 /// concurrent `--detach` launches append to the same file.
 const READY_ENV: &str = "SHADOW_SERVE_READY_FILE";
 
+/// The serve.log hygiene cap: the spawn-time rotation and the detached
+/// child's in-run cap watch both trigger at this size — the same 8 MiB
+/// figure the events.jsonl generations use, so every log in the tree
+/// shares one hygiene story. Between checks the log may overshoot by one
+/// check interval's worth of output.
+const SERVE_LOG_MAX_BYTES: u64 = 8 * 1024 * 1024;
+
+/// The cap watch's cadence: the first check also waits this long, so a
+/// startup that stays under [`READY_TIMEOUT`] cannot race the parent's
+/// startup read of the log.
+const SERVE_LOG_CHECK_INTERVAL: Duration = Duration::from_mins(5);
+
 /// True when this process IS the detached child.
 pub(crate) fn is_detached_child() -> bool {
     std::env::var_os(DETACHED_ENV).is_some()
@@ -81,6 +93,69 @@ fn read_ready(path: &Path) -> Option<String> {
     let text = std::fs::read_to_string(path).ok()?;
     let url = text.trim();
     (!url.is_empty()).then(|| url.to_owned())
+}
+
+/// Rotates an oversized `serve.log` to `serve.log.1` (the spawn-time,
+/// cross-run bound): at most one previous generation survives, so the
+/// PREVIOUS run's tail stays on disk while the fresh child starts on a
+/// fresh-or-capped file. `Ok(false)` = under the cap, nothing to do.
+fn rotate_serve_log(log_path: &Path) -> std::io::Result<bool> {
+    let oversized = std::fs::metadata(log_path).is_ok_and(|meta| meta.len() >= SERVE_LOG_MAX_BYTES);
+    if !oversized {
+        return Ok(false);
+    }
+    let generation = log_path.with_file_name(format!(
+        "{}.1",
+        log_path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("serve.log")
+    ));
+    // Remove-then-rename is the correctness order: a Windows rename cannot
+    // replace an existing target, and dropping the stale generation first
+    // keeps the rotation idempotent across rapid restarts.
+    let _ = std::fs::remove_file(&generation);
+    std::fs::rename(log_path, &generation)?;
+    Ok(true)
+}
+
+/// The detached child's in-run bound: truncates the log IN PLACE once it
+/// reached the cap — same-inode truncation (`File::set_len(0)` on an
+/// append handle) keeps every inherited stdout/stderr handle valid with
+/// no redirect at all, unlike a rename-based rotation that would need
+/// dup2/SetStdHandle stdout surgery to keep the child writing the live
+/// file. In-run history past the cap is the price of portability; the
+/// spawn-time rotation preserves the PREVIOUS run's tail as `.1`.
+/// Returns whether a truncation happened.
+fn truncate_serve_log_if_oversized(log_path: &Path) -> bool {
+    let oversized = std::fs::metadata(log_path).is_ok_and(|meta| meta.len() >= SERVE_LOG_MAX_BYTES);
+    if !oversized {
+        return false;
+    }
+    let Ok(file) = std::fs::OpenOptions::new().append(true).open(log_path) else {
+        return false;
+    };
+    file.set_len(0).is_ok()
+}
+
+/// The detached child's cap watch: a plain thread (this runs before any
+/// runtime exists) that re-checks the cap on [`SERVE_LOG_CHECK_INTERVAL`]
+/// and truncates the log in place when it is over. A hygiene thread that
+/// fails to spawn must not fail a running server, so the spawn result is
+/// dropped by design.
+pub(crate) fn spawn_log_cap_watch() {
+    let spawned = std::thread::Builder::new()
+        .name("serve-log-cap".to_owned())
+        .spawn(|| {
+            loop {
+                std::thread::sleep(SERVE_LOG_CHECK_INTERVAL);
+                let Ok(project) = std::env::current_dir() else {
+                    continue;
+                };
+                truncate_serve_log_if_oversized(&log_path_for(&project));
+            }
+        });
+    let _ = spawned;
 }
 
 /// Makes a detached child immune to SIGHUP.
@@ -143,6 +218,17 @@ pub(crate) fn spawn_detached() -> ExitCode {
             return ExitCode::from(2);
         }
         _ => {}
+    }
+    // Cross-run bound + history: rotate an oversized log BEFORE the spawn.
+    // The remove-then-rename order is the correctness condition (Windows
+    // rename cannot replace an existing target), and opening only after the
+    // rename keeps the fresh append handle off the moved inode. Warning
+    // only: a rotation failure must not fail a launch.
+    if let Err(error) = rotate_serve_log(&log_path) {
+        err_out(format!(
+            "shadow: warning: cannot rotate {}: {error}",
+            log_path.display()
+        ));
     }
     let log = match OpenOptions::new().create(true).append(true).open(&log_path) {
         Ok(file) => file,
@@ -369,7 +455,38 @@ pub(crate) fn log_path_for(project: &Path) -> PathBuf {
 
 #[cfg(test)]
 mod tests {
-    use super::{log_path_for, take_line};
+    use super::{
+        SERVE_LOG_MAX_BYTES, log_path_for, rotate_serve_log, take_line,
+        truncate_serve_log_if_oversized,
+    };
+
+    /// A guarded temp project dir (the interactive tests' TempDirGuard
+    /// shape): lives until the guard drops.
+    struct ProjectGuard {
+        path: std::path::PathBuf,
+    }
+
+    impl ProjectGuard {
+        fn new(tag: &str) -> Self {
+            let path = std::env::temp_dir().join(format!(
+                "shadow-serve-log-{tag}-{}-{}",
+                std::process::id(),
+                chrono::Utc::now().timestamp_subsec_nanos()
+            ));
+            std::fs::create_dir_all(path.join(".shadow")).expect("dir creates");
+            Self { path }
+        }
+
+        fn log_path(&self) -> std::path::PathBuf {
+            log_path_for(&self.path)
+        }
+    }
+
+    impl Drop for ProjectGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.path);
+        }
+    }
 
     #[test]
     fn test_take_line_handles_crlf_and_partial_tails() {
@@ -389,6 +506,71 @@ mod tests {
         assert_eq!(
             log_path_for(std::path::Path::new("/tmp/project")),
             std::path::PathBuf::from("/tmp/project/.shadow/serve.log")
+        );
+    }
+
+    #[test]
+    fn test_serve_log_rotates_when_spawn_meets_oversized_log() {
+        // The spawn-time rotation is the cross-run bound: an at-cap log
+        // renames to `.1` (history kept), the fresh child then starts on a
+        // fresh file; an under-cap log is left alone.
+        let guard = ProjectGuard::new("rotate");
+        let log_path = guard.log_path();
+        let payload = vec![b'x'; SERVE_LOG_MAX_BYTES as usize];
+        std::fs::write(&log_path, &payload).expect("oversized log writes");
+        assert!(
+            rotate_serve_log(&log_path).expect("rotation succeeds"),
+            "an at-cap log rotates"
+        );
+        assert!(!log_path.exists(), "the live file moved away: {log_path:?}");
+        let generation = log_path.with_file_name("serve.log.1");
+        assert_eq!(
+            std::fs::read(&generation).expect("the generation survives"),
+            payload,
+            "the previous run's tail is the `.1` generation"
+        );
+        // A fresh (under-cap) log is a no-op.
+        std::fs::write(&log_path, b"fresh").expect("fresh log writes");
+        assert!(
+            !rotate_serve_log(&log_path).expect("rotation succeeds"),
+            "an under-cap log does not rotate"
+        );
+        assert_eq!(
+            std::fs::read(&log_path).expect("the live file stays"),
+            b"fresh",
+            "the live file is untouched under the cap"
+        );
+    }
+
+    #[test]
+    fn test_serve_log_cap_truncates_in_place() {
+        // The detached child's in-run bound: an at-cap log truncates to
+        // zero IN PLACE (same inode — the inherited stdout/stderr handles
+        // stay valid); an under-cap log is untouched.
+        let guard = ProjectGuard::new("truncate");
+        let log_path = guard.log_path();
+        std::fs::write(&log_path, vec![b'x'; SERVE_LOG_MAX_BYTES as usize])
+            .expect("oversized log writes");
+        assert!(
+            truncate_serve_log_if_oversized(&log_path),
+            "an at-cap log truncates"
+        );
+        assert_eq!(
+            std::fs::metadata(&log_path)
+                .expect("the file survives")
+                .len(),
+            0,
+            "the in-place truncation empties the file"
+        );
+        std::fs::write(&log_path, b"fresh").expect("fresh log writes");
+        assert!(
+            !truncate_serve_log_if_oversized(&log_path),
+            "an under-cap log does not truncate"
+        );
+        assert_eq!(
+            std::fs::read(&log_path).expect("the live file stays"),
+            b"fresh",
+            "the live file is untouched under the cap"
         );
     }
 }

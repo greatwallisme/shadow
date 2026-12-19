@@ -41,6 +41,14 @@ pub enum QuestionKey {
     NextPage,
     /// Shift+Tab / Left — previous question page.
     PrevPage,
+    /// Left on the Other row — the text caret one char left (community
+    /// bug #3: the Other input used to be append-only, so a mid-string
+    /// typo meant retyping the whole answer). Off the Other row, Left
+    /// stays PrevPage.
+    CaretLeft,
+    /// Right on the Other row — the text caret one char right. Off the
+    /// Other row, Right stays NextPage.
+    CaretRight,
     /// A character for the Other input.
     Char(char),
     /// Backspace in the Other input.
@@ -99,6 +107,10 @@ pub struct QuestionPageState {
     pub other_selected: bool,
     /// The Other free-text input content.
     pub other_text: String,
+    /// The Other input's text caret (byte offset onto a char boundary,
+    /// community bug #3): the edit verbs maintain the boundary invariant,
+    /// so insertions land AT the caret instead of always at the tail.
+    pub other_caret: usize,
 }
 
 /// The full-screen question dialog state (contract 189): pages per question
@@ -288,22 +300,87 @@ impl QuestionView {
             )
     }
 
-    /// Appends a typed character to the Other input when the cursor sits on
-    /// the Other row (any select mode — single-select typing implicitly
+    /// Whether the dialog's keyboard cursor sits on the Other row — the
+    /// gates' ←/→ split reads this (community bug #3): on the row the
+    /// arrows move the TEXT caret, off it they flip question pages.
+    #[must_use]
+    pub fn other_row_focused(&self) -> bool {
+        self.cursor_on_other()
+    }
+
+    /// The Other input's caret, clamped onto the current text (a stale
+    /// offset after any external mutation degrades to the tail instead of
+    /// a mid-codepoint panic).
+    fn clamped_other_caret(page: &QuestionPageState) -> usize {
+        let mut caret = page.other_caret.min(page.other_text.len());
+        while caret > 0 && !page.other_text.is_char_boundary(caret) {
+            caret -= 1;
+        }
+        caret
+    }
+
+    /// Inserts a typed character AT the Other caret when the cursor sits
+    /// on the Other row (any select mode — single-select typing implicitly
     /// targets the Other box too, CC's inline input).
     pub fn type_char(&mut self, ch: char) {
         if !self.cursor_on_other() {
             return;
         }
-        self.pages[self.page].other_text.push(ch);
+        let page = &mut self.pages[self.page];
+        let caret = Self::clamped_other_caret(page);
+        page.other_text
+            .insert_str(caret, ch.encode_utf8(&mut [0; 4]));
+        page.other_caret = caret + ch.len_utf8();
     }
 
-    /// Backspaces the Other input under the same targeting rule.
+    /// Backspaces the character BEFORE the Other caret under the same
+    /// targeting rule (a no-op at the text start).
     pub fn backspace(&mut self) {
         if !self.cursor_on_other() {
             return;
         }
-        self.pages[self.page].other_text.pop();
+        let page = &mut self.pages[self.page];
+        let caret = Self::clamped_other_caret(page);
+        let Some(prev) = page.other_text[..caret]
+            .char_indices()
+            .next_back()
+            .map(|(index, _)| index)
+        else {
+            return;
+        };
+        page.other_text.replace_range(prev..caret, "");
+        page.other_caret = prev;
+    }
+
+    /// Moves the Other text caret one char left (community bug #3); a
+    /// no-op at the text start or off the Other row.
+    pub fn caret_left(&mut self) {
+        if !self.cursor_on_other() {
+            return;
+        }
+        let page = &mut self.pages[self.page];
+        let caret = Self::clamped_other_caret(page);
+        if let Some(prev) = page.other_text[..caret]
+            .char_indices()
+            .next_back()
+            .map(|(index, _)| index)
+        {
+            page.other_caret = prev;
+        }
+    }
+
+    /// Moves the Other text caret one char right (community bug #3); a
+    /// no-op at the text end or off the Other row.
+    pub fn caret_right(&mut self) {
+        if !self.cursor_on_other() {
+            return;
+        }
+        let page = &mut self.pages[self.page];
+        let caret = Self::clamped_other_caret(page);
+        let after = &page.other_text[caret..];
+        if let Some(ch) = after.chars().next() {
+            page.other_caret = caret + ch.len_utf8();
+        }
     }
 
     /// Appends a pasted / IME-committed text chunk to the Other input under
@@ -322,7 +399,10 @@ impl QuestionView {
             .chars()
             .map(|ch| if ch == '\n' || ch == '\r' { ' ' } else { ch })
             .collect();
-        self.pages[self.page].other_text.push_str(&folded);
+        let page = &mut self.pages[self.page];
+        let caret = Self::clamped_other_caret(page);
+        page.other_text.insert_str(caret, &folded);
+        page.other_caret = caret + folded.len();
     }
 
     /// Digit-key direct select (shadow's additive key): 1..=options picks
@@ -395,6 +475,14 @@ impl QuestionView {
             }
             QuestionKey::PrevPage => {
                 self.prev_page();
+                QuestionAction::None
+            }
+            QuestionKey::CaretLeft => {
+                self.caret_left();
+                QuestionAction::None
+            }
+            QuestionKey::CaretRight => {
+                self.caret_right();
                 QuestionAction::None
             }
             QuestionKey::Char(c) => {
@@ -937,6 +1025,56 @@ mod tests {
         assert!(
             elsewhere.pages[0].other_text.is_empty(),
             "paste off the Other row types nothing"
+        );
+    }
+
+    #[test]
+    fn test_other_input_caret_moves_and_edits_mid_string() {
+        // Community bug #3: the Other input gains a REAL text caret —
+        // typing inserts AT the caret, backspace deletes BEFORE it, and
+        // the caret clamps at both ends. The former append-only buffer
+        // could only type at the tail, so a mid-string typo meant
+        // retyping the whole answer.
+        let mut view = QuestionView::new(single_payload());
+        view.pages[0].cursor = view.payload.questions[0].options.len();
+        for ch in "abcd".chars() {
+            view.type_char(ch);
+        }
+        assert_eq!(view.pages[0].other_text, "abcd");
+        // Two ← land the caret between 'b' and 'c'; typing inserts there.
+        view.caret_left();
+        view.caret_left();
+        view.type_char('X');
+        assert_eq!(
+            view.pages[0].other_text, "abXcd",
+            "insertion lands AT the caret, not the tail"
+        );
+        assert_eq!(
+            view.pages[0].other_caret,
+            "abX".len(),
+            "the caret rides past the inserted char"
+        );
+        // Backspace deletes BEFORE the caret (the 'X').
+        view.backspace();
+        assert_eq!(view.pages[0].other_text, "abcd");
+        assert_eq!(view.pages[0].other_caret, "ab".len());
+        // Both ends clamp without panic.
+        for _ in 0..10 {
+            view.caret_left();
+        }
+        assert_eq!(view.pages[0].other_caret, 0, "the start clamps");
+        view.backspace();
+        assert_eq!(
+            view.pages[0].other_text, "abcd",
+            "backspace at the start is a no-op"
+        );
+        for _ in 0..10 {
+            view.caret_right();
+        }
+        assert_eq!(
+            view.pages[0].other_caret,
+            view.pages[0].other_text.len(),
+            "the end clamps"
         );
     }
 

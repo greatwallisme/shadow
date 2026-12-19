@@ -102,10 +102,24 @@ pub enum UiAction {
 /// The Ctrl-C double-press exit state (contract 131): the first press while
 /// idle arms the confirmation, a second press exits, and the loop's timeout
 /// disarms it after a few seconds without a key.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RouterState {
     /// Whether the exit confirmation is armed.
     pub exit_pending: bool,
+    /// The input band's width in terminal cells, synced from the model
+    /// before every dispatch (community bug #3): the ↑/↓ visual-row
+    /// decision must see the same wrap width the last draw rendered with.
+    /// 80 is the pre-draw default (tests and the very first keystroke).
+    pub input_width: u16,
+}
+
+impl Default for RouterState {
+    fn default() -> Self {
+        Self {
+            exit_pending: false,
+            input_width: 80,
+        }
+    }
 }
 
 #[expect(
@@ -181,17 +195,26 @@ pub(crate) fn key_router(
             }
             _ => UiAction::None,
         },
-        // ↑/↓ move the caret between hard lines; at the first/last line
-        // they fall through to prompt-history navigation (contract 195).
+        // ↑/↓ move the caret between VISUAL rows (display-width rows — a
+        // soft-wrapped long line is many rows, community bug #3: the
+        // former hard-line check read a wrapped paragraph as one row and
+        // hijacked mid-edit Up/Down into prompt history, REPLACING the
+        // buffer). Only from the first/last visual row do they fall
+        // through to history (contract 195). The layout comes from the
+        // renderer-exported single source with the same width the last
+        // draw used, so the decision and the screen cannot disagree.
         Event::Key(key) if key.code == KeyCode::Up => {
-            if prompt[..caret].contains('\n') {
+            let rows = shadow_tui::render::input_visual_rows(prompt, state.input_width, None);
+            if shadow_tui::render::input_caret_row(&rows, caret) > 0 {
                 UiAction::CaretUp
             } else {
                 UiAction::HistoryPrevious
             }
         }
         Event::Key(key) if key.code == KeyCode::Down => {
-            if prompt[caret..].contains('\n') {
+            let rows = shadow_tui::render::input_visual_rows(prompt, state.input_width, None);
+            let index = shadow_tui::render::input_caret_row(&rows, caret);
+            if index + 1 < rows.len() {
                 UiAction::CaretDown
             } else {
                 UiAction::HistoryNext
