@@ -286,6 +286,14 @@ satisfies: [REQ-SHADOW-004, REQ-SHADOW-009, REQ-SHADOW-033-TUI, REQ-SHADOW-036-T
     - description 单行头：头行为 description 单行摘要且不含 prompt 文本
     - 旧回放行数 fallback：头行为 prompt 行数计数的单行 fallback 且不含 prompt 文本
 
+场景: description 头按显示宽度钳制（CJK）
+  测试:
+    过滤: test_tool_card_task_head_clamps_to_display_cells
+    层级: 单元
+  假设 一次 task 调用携带超长 description（宽度超过摘要帽）
+  当 取折叠头行
+  那么 description 摘要按显示格数钳制（79 字形 + 省略号 = 159 格，钳在 Task(...) 包裹内），不再以 2 格/字渲染出 160 格文本墙
+
 ### Rule: task-card-row-agent-label — 委派行 label 仅 agent 名
 
 场景: 委派行仅 agent 名 等 2 项见证
@@ -513,6 +521,24 @@ satisfies: [REQ-SHADOW-004, REQ-SHADOW-009, REQ-SHADOW-033-TUI, REQ-SHADOW-036-T
     - 三态状态符：渲染为 `●`(dim) / `✓`(绿) / `✗`(红) 状态符（帧断言）
     - 单行可读摘要：bash→command 字段、read/grep/glob→path、edit/write→path、ssh→action； 未知/非法→单行 JSON fallback（纯函数断言）
 
+场景: 单行摘要按显示宽度钳制（CJK）
+  测试:
+    过滤: test_tool_result_summary_clamps_by_display_cells
+    层级: 单元
+  假设 一次工具调用的正文首行由宽字符构成，宽度超过摘要帽
+  当 取折叠摘要行
+  那么 摘要按显示格数钳制且以省略号收尾（含省略号 ≤80 格），不再以字符数口径渲染出双倍宽的文本墙
+
+场景: 折叠卡声明截断（truncated 徽标）
+  测试:
+    过滤: test_tool_result_summary_marks_truncation_badge
+    层级: 单元
+  假设 一次工具调用的正文尾部携带 64 KiB 截断标记（33+ 行档只渲染 summary 行——
+    标记所在尾行永远不会被渲染）
+  当 取折叠摘要行
+  那么 摘要显式追加 "(truncated)" 徽标（与 `!` bash-exec 行同款），操作者看到的是
+    「输出被截断」而非「输出莫名变短」；干净正文不渲染徽标
+
 ### Rule: user-block — 用户消息暗色底块
 
 场景: 通栏底部与前缀 等 2 项见证
@@ -544,6 +570,16 @@ satisfies: [REQ-SHADOW-004, REQ-SHADOW-009, REQ-SHADOW-033-TUI, REQ-SHADOW-036-T
     - 极窄只剩必显：footer 仅剩 model·ctx% 且输入区前缀压缩、不丢内容、不 panic
     - 全宽度矩阵不 panic：全部不 panic 且每帧含 model 与 ctx%
     - 宽屏内容区全宽渲染：内容行铺满整帧宽度（首列即内容起始列，无居中 inset 留白），折行按整帧宽计， model.content_width == 帧宽（滚动界与渲染同一面积）
+
+场景: 页脚 lag 段常显丢帧计数
+  测试:
+    过滤: test_footer_renders_lag_segment_when_dropping
+    层级: 单元
+  假设 一次零丢帧的会话与一次累计丢 7 条事件的会话（coalesced lag notice 是瞬态——
+    时间线预算会像其他块一样把它逐出）
+  当 渲染页脚
+  那么 丢帧计数 >0 时页脚常显 `lag:N` 黄色段（计数不随 notice 被逐出而消失）；零丢帧
+    会话不渲染任何 lag 段（页脚零噪音）
 
 ### Rule: resize-keep — SIGWINCH 重排不丢内容
 
@@ -1573,6 +1609,14 @@ satisfies: [REQ-SHADOW-004, REQ-SHADOW-009, REQ-SHADOW-033-TUI, REQ-SHADOW-036-T
     - Esc 与帮助行：Esc 报 Decline（视图只报，park 的解析是 core 的业务）；帮助行按布局变化（预览布局只对带 预览的单选启用）；页脚项（数字或 Enter）结束 Clarify 并带上已答列表
     - 视图与导航栏布局：导航栏显示每问的 header chip（已答带勾）与 Submit 页签；带预览的单选渲染并排预览面板； 对话框打开时编辑器被挂起（半截输入不渲染），关闭后恢复
 
+场景: Other 输入获得真实光标
+  测试:
+    过滤: test_other_input_caret_moves_and_edits_mid_string
+  层级: 单元
+  假设 Other 行被选中并已输入文本（append-only 时代改中间一个字要整段重打）
+  当 在 Other 行输入、退格与移动光标
+  那么 Other 输入获得真实文本光标：插入落在光标处、退格删光标前字符、两端钳制不 panic
+
 ### Rule: tui-approval — 审批对话框
 
 场景: 从 park 信号渲染 等 5 项见证
@@ -1659,6 +1703,15 @@ satisfies: [REQ-SHADOW-004, REQ-SHADOW-009, REQ-SHADOW-033-TUI, REQ-SHADOW-036-T
   假设 裸回车粘贴：输入缓冲为 `a\rb│`、caret 在文末（裸 `\r` 归一成换行但字节数不变）；陈旧偏移：caret 落在多字节字符 `│` 的中间字节上；绘制路径：`a\r意` 的模型用 `TestBackend` 走完整 `draw`
   当 计算光标投影
   那么 裸回车粘贴：caret 落在规范化后的文末，不 panic（旧实现把所有 `\r` 都从偏移里减掉，错位后切在 `│` 中间）；陈旧偏移：caret 向下钳到最近的字符边界后照常投影，不 panic；绘制路径：完整 `draw` 不 panic，`意` 出现在帧里——渲染异常只允许降级，不允许崩溃
+
+场景: 视觉行布局与渲染同源（编辑器消费）
+  测试:
+    过滤: test_input_visual_rows_matches_the_render_walk
+  层级: 单元
+  假设 一条软换行的长提示（80 格行宽下 200 格首行 + CJK 尾行）与一个空提示
+  当 求视觉行分解（input_visual_rows，编辑器 ↑/↓ 的布局源）
+  那么 行界与渲染行走法一致：200 格折成 3 行、硬换行跳过换行字节、CJK 尾行一行、空缓冲
+    为单个空行——编辑器的 ↑/↓ 与屏幕所画的行永不分离
 
 ### Rule: tui-footer — 页脚
 

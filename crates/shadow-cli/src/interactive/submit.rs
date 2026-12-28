@@ -156,6 +156,25 @@ pub fn completion_slash_entries(
     entries
 }
 
+/// The operator-facing `/help` line: EVERY executable slash command — the
+/// dispatcher built-ins AND the host-routed commands alike — through the
+/// SAME single source the completion menu uses
+/// ([`completion_slash_entries`]): dispatcher entries ∪ visible host
+/// entries, Minimal-profile filtered, so the help face and the menu can
+/// never disagree about what exists. The former dispatcher-only list
+/// omitted every host-routed name (`exit` / `clear` / `mcp` / `vault` /
+/// `resume` / `rename`), describing a smaller command surface than the
+/// menu actually offered.
+#[must_use]
+pub fn combined_help_line(
+    dispatcher_entries: &[(String, String)],
+    startup_profile: shadow_protocol::StartupProfile,
+) -> String {
+    let entries = completion_slash_entries(dispatcher_entries, startup_profile);
+    let names: Vec<String> = entries.into_iter().map(|(name, _)| name).collect();
+    format!("commands: {}", names.join(", "))
+}
+
 /// The Command arm's skill decision (contract 142 revision): `Some` when
 /// the line's command token names a user-invocable skill the dispatcher
 /// does not claim — the returned text is the expanded skill submission;

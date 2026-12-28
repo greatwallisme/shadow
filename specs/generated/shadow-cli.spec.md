@@ -1114,6 +1114,19 @@ satisfies: [REQ-SHADOW-002-CLI, REQ-SHADOW-003, REQ-SHADOW-005, REQ-SHADOW-030, 
   当 处理
   那么 停机等 in-flight 的轮末 dream 收完；回合尾部收割重唤醒完成（serve 面原先完全没有排空）
 
+场景: serve.log 卫生边界（spawn 轮转 + 子进程就地截断）
+  测试:
+    过滤: test_serve_log_rotates_when_spawn_meets_oversized_log
+    过滤: test_serve_log_cap_truncates_in_place
+  层级: 单元
+  假设 一个达到 8 MiB 卫生帽的 serve.log、一个未达帽的 serve.log（events.jsonl 同一
+    帽值——全树日志一个口径）
+  当 spawn 前、子进程周期检查各自触发
+  那么 spawn 时达帽轮转为 serve.log.1（保留上一轮尾巴、活文件让位、remove-先于-rename 的
+    正确次序）、未达帽原样不动；detached 子进程的 cap watch 对达帽日志就地截断（同一
+    inode，继承的 stdout/stderr 句柄全部保持有效，无需任何重定向手术）、未达帽不动；
+    轮转失败只警告、不失败一次启动
+
 场景: 真二进制的首页可用
   测试:
     过滤: test_real_serve_binary_serves_a_usable_webui
@@ -1343,10 +1356,21 @@ satisfies: [REQ-SHADOW-002-CLI, REQ-SHADOW-003, REQ-SHADOW-005, REQ-SHADOW-030, 
     过滤: test_line_edit_caret_up_down_between_lines
     过滤: test_caret_up_clamps_to_char_boundary
     过滤: test_caret_up_down_multibyte_lines
+    过滤: test_caret_moves_between_visual_rows_of_a_soft_wrap
   层级: 单元
   假设 多行输入、反斜杠续行、多字节行
   当 编辑
-  那么 只有被要求时才吃掉反斜杠插入换行；上下移动在行间工作、在多字节行上被钳到字符边界
+  那么 只有被要求时才吃掉反斜杠插入换行；上下移动在**视觉行**间工作（显示列保持、多字节
+    钳到字符边界——软换行段不再整段读作一行）
+
+场景: 软换行段的上下键不再误触历史
+  测试:
+    过滤: test_key_router_soft_wrap_up_moves_caret_not_history
+  层级: 单元
+  假设 一条超过换行宽度的单硬行段落（80 格行宽下 200 格 = 3 个视觉行）
+  当 段中按 ↑/↓
+  那么 段中上下移动光标（CaretUp/CaretDown），不落入历史召回（旧行为把整段读作一行，
+    按历史会**整缓冲替换**正在编辑的输入）；首/末视觉行保持历史回落（contract 195）
 
 场景: 历史导航
   测试:
@@ -1572,6 +1596,18 @@ satisfies: [REQ-SHADOW-002-CLI, REQ-SHADOW-003, REQ-SHADOW-005, REQ-SHADOW-030, 
   假设 三种家目录状态
   当 求全局技能目录
   那么 无基址时为 None；unix 与 windows 各自形状正确
+
+场景: 宿主路由命令可发现（resume/rename 登记 + help 合并清单）
+  测试:
+    过滤: test_completion_lists_resume_and_rename
+    过滤: test_help_lists_host_routed_commands
+  层级: 单元
+  假设 宿主硬路由命令 /resume 与 /rename 已登记进宿主斜杠表（此前两表均无登记，
+    硬输入可达但补全菜单永不提示）
+  当 求补全宇宙与 /help 帮助行
+  那么 补全菜单列出 resume/rename（带描述，与既有宿主命令同一装配源）；/help 合并清单
+    列出全部可执行命令（dispatcher 内建 + 宿主可见项，Minimal 档同口径过滤），隐藏别名
+    （quit/reset/new）仍不出现
 
 <!-- 来源: shadow-047 / 041 状态面 -->
 
@@ -2044,7 +2080,7 @@ satisfies: [REQ-SHADOW-002-CLI, REQ-SHADOW-003, REQ-SHADOW-005, REQ-SHADOW-030, 
   假设 一次 debug 面、一次滞后、一次静默期、一次搁浅的委派、一条记忆轨迹
   当 运行
   那么 reload 摘要可读；排空能扛住滞后；watcher 熬过静默期；搁浅的委派给警告；记忆轨迹区分拒绝
-    与结算（两种结果不能同一个标签）；轨迹文本被截断并中性化
+    与结算（两种结果不能同一个标签）；轨迹文本按显示格数截断并中性化（CJK 与 ASCII 同格数口径）
 
 <!-- 来源: shadow-161/203 MCP 与 LSP 装配 -->
 
@@ -2265,10 +2301,13 @@ satisfies: [REQ-SHADOW-002-CLI, REQ-SHADOW-003, REQ-SHADOW-005, REQ-SHADOW-030, 
     过滤: test_interactive_wires_question_gate
     过滤: test_route_question_paste_captured_by_other_row
     过滤: test_question_view_key_classification
+    过滤: test_question_view_key_left_right_split_by_other_focus
   层级: 单元
-  假设 一次提问
+  假设 一次提问；Other 行被聚焦与未聚焦两种光标位
   当 处理
-  那么 载荷形状正确；提问门接线；粘贴被 Other 行捕获；键分类正确
+  那么 载荷形状正确；提问门接线；粘贴被 Other 行捕获；键分类正确；←/→ 在 Other 行上
+    移动文本光标（CaretLeft/CaretRight）、行外仍翻页（PrevPage/NextPage），
+    Tab/Shift+Tab/BackTab 永远翻页
 
 <!-- 来源: shadow-193/194 回滚 -->
 
@@ -2295,6 +2334,14 @@ satisfies: [REQ-SHADOW-002-CLI, REQ-SHADOW-003, REQ-SHADOW-005, REQ-SHADOW-030, 
   那么 检查点在回合开始时快照；选择器列出检查点、空态可开、引擎关闭时给提示；回合中拒绝回滚；
     配置关闭时整个面停用且代码臂拒绝；只回文件、只回对话（fork）、两者都回都可；回滚前先给当前
     状态打检查点（否则回滚本身不可撤销）；模式往返
+
+场景: 回滚选择器预览按显示宽度钳制（CJK）
+  测试:
+    过滤: test_pivot_preview_truncates_by_display_cells_for_cjk
+    层级: 单元
+  假设 一条首行为 60 个宽字符的用户消息（60 码点 = 120 显示格）
+  当 取回滚选择器的预览行
+  那么 预览按显示格数钳制（29 字形 + 省略号 = 59 格 ≤ 60 格帽），行不再横向撑爆选择器；恰好适配的 ASCII 首行原样通过（省略号只是裁剪标记）
 
 <!-- 来源: shadow-102/115/199/228 压缩面 -->
 

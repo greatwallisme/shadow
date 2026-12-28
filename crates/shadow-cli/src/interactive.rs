@@ -64,11 +64,12 @@ pub(crate) use turn_feed::{
 // rule as the other clusters: a file boundary, not an API boundary).
 pub(crate) use submit::{
     BangResult, BranchPoller, BranchShare, ExperimentalAction, SubmitRoute, bang_busy_rejection,
-    bang_rejection_event, bash_exec_event, cli_effort_to_display, completion_slash_entries,
-    cycle_runtime_mode, discover_skills, dispatcher_for_profile, display_mode, event_exit_code,
-    event_output, event_timed_out, experimental_output, host_args_notice, is_bang_cancel_key,
-    mcp_panel_from, mcp_pending_count, render_filtered_dispatch, route_submit, run_bang_command,
-    skill_line_override, skill_slash_activation_event, start_bang_guard, transient_error_event,
+    bang_rejection_event, bash_exec_event, cli_effort_to_display, combined_help_line,
+    completion_slash_entries, cycle_runtime_mode, discover_skills, dispatcher_for_profile,
+    display_mode, event_exit_code, event_output, event_timed_out, experimental_output,
+    host_args_notice, is_bang_cancel_key, mcp_panel_from, mcp_pending_count,
+    render_filtered_dispatch, route_submit, run_bang_command, skill_line_override,
+    skill_slash_activation_event, start_bang_guard, transient_error_event,
 };
 
 // The approval/question gate cluster is re-exported at the parent path.
@@ -2823,6 +2824,16 @@ const HOST_SLASH_TABLE: &[HostSlashEntry] = &[
         visible: true,
         description: "List vault entries (scope, name, length) and unlock",
     },
+    HostSlashEntry {
+        name: "resume",
+        visible: true,
+        description: "Resume a previous session",
+    },
+    HostSlashEntry {
+        name: "rename",
+        visible: true,
+        description: "Rename the current session",
+    },
 ];
 
 /// The builtin names a profile filters out of the command surface
@@ -2982,8 +2993,8 @@ mod tests {
     }
 
     use super::{
-        StartupFace, completion_slash_entries, host_args_notice, mcp_pending_count,
-        reconcile_unclean_notice, toolset_changed_notices,
+        StartupFace, combined_help_line, completion_slash_entries, host_args_notice,
+        mcp_pending_count, reconcile_unclean_notice, toolset_changed_notices,
     };
 
     /// The synchronous `/dream` driver (contract 160; 180 revision): the
@@ -3167,50 +3178,144 @@ mod tests {
             })
         };
         assert_eq!(
-            question_view_key(&press(KeyCode::Up, KeyModifiers::NONE), true),
+            question_view_key(&press(KeyCode::Up, KeyModifiers::NONE), true, false),
             Some(QuestionKey::Navigate(false))
         );
         assert_eq!(
-            question_view_key(&press(KeyCode::Enter, KeyModifiers::NONE), true),
+            question_view_key(&press(KeyCode::Enter, KeyModifiers::NONE), true, false),
             Some(QuestionKey::Enter)
         );
         assert_eq!(
-            question_view_key(&press(KeyCode::Char(' '), KeyModifiers::NONE), true),
+            question_view_key(&press(KeyCode::Char(' '), KeyModifiers::NONE), true, false),
             Some(QuestionKey::Space)
         );
         assert_eq!(
-            question_view_key(&press(KeyCode::Esc, KeyModifiers::NONE), true),
+            question_view_key(&press(KeyCode::Esc, KeyModifiers::NONE), true, false),
             Some(QuestionKey::Escape)
         );
         assert_eq!(
-            question_view_key(&press(KeyCode::Tab, KeyModifiers::NONE), true),
+            question_view_key(&press(KeyCode::Tab, KeyModifiers::NONE), true, false),
             Some(QuestionKey::NextPage)
         );
         assert_eq!(
-            question_view_key(&press(KeyCode::BackTab, KeyModifiers::empty()), true),
+            question_view_key(&press(KeyCode::BackTab, KeyModifiers::empty()), true, false),
             Some(QuestionKey::PrevPage)
         );
         assert_eq!(
-            question_view_key(&press(KeyCode::Char('3'), KeyModifiers::NONE), true),
+            question_view_key(&press(KeyCode::Char('3'), KeyModifiers::NONE), true, false),
             Some(QuestionKey::Digit(3))
         );
         assert_eq!(
-            question_view_key(&press(KeyCode::Char('x'), KeyModifiers::NONE), true),
+            question_view_key(&press(KeyCode::Char('x'), KeyModifiers::NONE), true, false),
             Some(QuestionKey::Char('x'))
         );
         assert_eq!(
-            question_view_key(&press(KeyCode::Char('c'), KeyModifiers::CONTROL), true),
+            question_view_key(
+                &press(KeyCode::Char('c'), KeyModifiers::CONTROL),
+                true,
+                false
+            ),
             Some(QuestionKey::CancelRequest)
         );
         assert_eq!(
-            question_view_key(&press(KeyCode::Char('q'), KeyModifiers::CONTROL), true),
+            question_view_key(
+                &press(KeyCode::Char('q'), KeyModifiers::CONTROL),
+                true,
+                false
+            ),
             None,
             "unlisted modified keys are swallowed, never leaked"
         );
         assert_eq!(
-            question_view_key(&press(KeyCode::Char('y'), KeyModifiers::NONE), false),
+            question_view_key(&press(KeyCode::Char('y'), KeyModifiers::NONE), false, false),
             None,
             "with the dialog closed every key takes its ordinary route"
+        );
+    }
+
+    #[test]
+    fn test_question_view_key_left_right_split_by_other_focus() {
+        // Community bug #3: ON the Other row ←/→ move the TEXT caret (the
+        // former binding flipped pages and the append-only input had no
+        // caret at all); OFF it they flip pages as before. Tab and
+        // Shift+Tab/BackTab ALWAYS flip pages — the Other row never
+        // captures them.
+        let press = |code: KeyCode, mods: KeyModifiers| {
+            Event::Key(crossterm::event::KeyEvent {
+                code,
+                modifiers: mods,
+                kind: crossterm::event::KeyEventKind::Press,
+                state: crossterm::event::KeyEventState::NONE,
+            })
+        };
+        // Off the Other row: the historical page-flip semantics.
+        assert_eq!(
+            question_view_key(&press(KeyCode::Left, KeyModifiers::NONE), true, false),
+            Some(QuestionKey::PrevPage)
+        );
+        assert_eq!(
+            question_view_key(&press(KeyCode::Right, KeyModifiers::NONE), true, false),
+            Some(QuestionKey::NextPage)
+        );
+        // On the Other row: text-caret movement.
+        assert_eq!(
+            question_view_key(&press(KeyCode::Left, KeyModifiers::NONE), true, true),
+            Some(QuestionKey::CaretLeft)
+        );
+        assert_eq!(
+            question_view_key(&press(KeyCode::Right, KeyModifiers::NONE), true, true),
+            Some(QuestionKey::CaretRight)
+        );
+        // Tab / Shift+Tab flip pages regardless of the cursor row.
+        assert_eq!(
+            question_view_key(&press(KeyCode::Tab, KeyModifiers::NONE), true, true),
+            Some(QuestionKey::NextPage)
+        );
+        assert_eq!(
+            question_view_key(&press(KeyCode::BackTab, KeyModifiers::empty()), true, true),
+            Some(QuestionKey::PrevPage)
+        );
+    }
+
+    #[test]
+    fn test_key_router_soft_wrap_up_moves_caret_not_history() {
+        // Community bug #3: ONE hard line wider than the wrap width renders
+        // as many VISUAL rows — mid-paragraph Up/Down must walk those rows
+        // instead of hijacking into prompt history and REPLACING the
+        // buffer (the old hard-line check read the whole paragraph as one
+        // row). The first/last visual row keeps the history fallback
+        // (contract 195).
+        let mut state = RouterState::default();
+        let paragraph = "a".repeat(200); // 80-cell rows: 3 visual rows
+        // Mid-paragraph (visual row 1): Up moves the caret, not history.
+        assert_eq!(
+            key_router(&press(KeyCode::Up), &mut state, false, &paragraph, 100),
+            UiAction::CaretUp
+        );
+        // First visual row: the history fallback holds.
+        assert_eq!(
+            key_router(&press(KeyCode::Up), &mut state, false, &paragraph, 10),
+            UiAction::HistoryPrevious
+        );
+        // Mid-paragraph Down moves; last visual row Down falls to history.
+        assert_eq!(
+            key_router(&press(KeyCode::Down), &mut state, false, &paragraph, 100),
+            UiAction::CaretDown
+        );
+        assert_eq!(
+            key_router(&press(KeyCode::Down), &mut state, false, &paragraph, 190),
+            UiAction::HistoryNext
+        );
+        // Hard-break boundary: a caret parked before the newline (End on
+        // the first line) belongs to the row ABOVE — Up falls to history,
+        // Down moves to the next line, never the reverse.
+        assert_eq!(
+            key_router(&press(KeyCode::Up), &mut state, false, "top\nbottom", 3),
+            UiAction::HistoryPrevious
+        );
+        assert_eq!(
+            key_router(&press(KeyCode::Down), &mut state, false, "top\nbottom", 3),
+            UiAction::CaretDown
         );
     }
 
@@ -3477,7 +3582,10 @@ mod tests {
             "with no modal, the menu owns its navigation keys"
         );
         // An armed exit confirmation retires the menu's claim (contract 131).
-        let armed = RouterState { exit_pending: true };
+        let armed = RouterState {
+            exit_pending: true,
+            input_width: 80,
+        };
         assert_eq!(
             key_owner(&model, armed, true, false, &press(KeyCode::Up)),
             KeyOwner::Editor,
@@ -4052,7 +4160,10 @@ mod tests {
         assert_eq!(action, UiAction::None);
         assert!(!state.exit_pending, "Esc must not arm the exit");
         // A pre-armed confirmation is not armed FURTHER by an idle Esc.
-        let mut armed = RouterState { exit_pending: true };
+        let mut armed = RouterState {
+            exit_pending: true,
+            input_width: 80,
+        };
         let action = key_router(&press(KeyCode::Esc), &mut armed, false, "", 0);
         assert_eq!(action, UiAction::None);
         assert!(!armed.exit_pending, "the fallback disarms, never exits");
@@ -14417,6 +14528,52 @@ mod tests {
         );
     }
 
+    #[test]
+    fn test_completion_lists_resume_and_rename() {
+        // The host-routed /resume and /rename commands were reachable by a
+        // hard-typed line (route_submit hard-routes them) but absent from
+        // BOTH registry tables — the completion menu never offered them.
+        // Registering them in HOST_SLASH_TABLE puts them in the same
+        // single-source universe every visible host command rides.
+        let entries = completion_slash_entries(&[], shadow_protocol::StartupProfile::Full);
+        for name in ["resume", "rename"] {
+            let (_, description) = entries
+                .iter()
+                .find(|(entry, _)| entry == name)
+                .unwrap_or_else(|| panic!("/{name} missing from the completion universe"));
+            assert!(
+                !description.is_empty(),
+                "/{name} carries a description: {description:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_help_lists_host_routed_commands() {
+        // The /help face composes through the SAME single source as the
+        // completion menu, so the host-routed names appear next to the
+        // dispatcher built-ins and the two faces cannot drift apart.
+        let line = combined_help_line(&[], shadow_protocol::StartupProfile::Full);
+        assert!(
+            line.starts_with("commands: "),
+            "the help shape holds: {line:?}"
+        );
+        let names: Vec<&str> = line["commands: ".len()..].split(", ").collect();
+        for name in ["resume", "rename", "exit", "clear", "mcp", "vault"] {
+            assert!(
+                names.contains(&name),
+                "/{name} missing from the help face: {line:?}"
+            );
+        }
+        // The hidden aliases stay hidden (routable, not listed).
+        for alias in ["quit", "reset", "new"] {
+            assert!(
+                !names.contains(&alias),
+                "/{alias} is a hidden alias and stays out of help: {line:?}"
+            );
+        }
+    }
+
     // ---- Contract 192: the /resume surface ------------------------------
 
     /// A ScriptedProvider-backed loop over a temp project store, the shape
@@ -14780,6 +14937,7 @@ mod tests {
         let mut prompt = crate::editing::LineEdit::new();
         let mut router = RouterState {
             exit_pending: false,
+            input_width: 80,
         };
         let mut exec_counter = 0u64;
         let (_event_tx, mut rx) = tokio::sync::mpsc::channel::<Event>(1);
@@ -15105,6 +15263,7 @@ mod tests {
         let mut prompt = crate::editing::LineEdit::new();
         let mut router = RouterState {
             exit_pending: false,
+            input_width: 80,
         };
         let mut exec_counter = 0u64;
         let (_event_tx, mut rx) = tokio::sync::mpsc::channel::<Event>(1);
@@ -15331,6 +15490,7 @@ mod tests {
         let mut prompt = crate::editing::LineEdit::new();
         let mut router = RouterState {
             exit_pending: false,
+            input_width: 80,
         };
         let mut exec_counter = 0u64;
         let (_event_tx, mut rx) = tokio::sync::mpsc::channel::<Event>(1);
@@ -16882,6 +17042,7 @@ mod tests {
         let mut prompt = crate::editing::LineEdit::new();
         let mut router = RouterState {
             exit_pending: false,
+            input_width: 80,
         };
         let mut exec_counter = 0u64;
         let (_event_tx, mut rx) = tokio::sync::mpsc::channel::<Event>(1);

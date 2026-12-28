@@ -171,32 +171,66 @@ impl LineEdit {
         self.insert("\n");
     }
 
-    /// Moves the caret up one hard line, preserving the byte column within
-    /// the line (clamped to the target line's width and back onto a char
-    /// boundary). Returns `false` when the caret is already on the first
-    /// line — the router's cue to fall through to history (contract 195).
-    pub fn caret_up(&mut self) -> bool {
-        let (start, _) = self.hard_line_bounds(self.cursor);
-        if start == 0 {
+    /// Moves the caret up one VISUAL row (display-width rows — a
+    /// soft-wrapped long line is many rows), preserving the DISPLAY column
+    /// clamped onto a char boundary. `rows` is the renderer's visual-row
+    /// layout ([`shadow_tui::render::input_visual_rows`]) — the same walk
+    /// the screen draws, so the caret can never move along rows the
+    /// operator cannot see (community bug #3: the former hard-line +
+    /// byte-column form stranded the caret on wrapped paragraphs). Returns
+    /// `false` when the caret is already on the first visual row — the
+    /// router's cue to fall through to history (contract 195).
+    pub fn caret_up(&mut self, rows: &[(usize, usize)]) -> bool {
+        let index = shadow_tui::render::input_caret_row(rows, self.cursor);
+        if index == 0 {
             return false;
         }
-        let column = self.cursor - start;
-        let prev_start = self.buffer[..start - 1].rfind('\n').map_or(0, |i| i + 1);
-        self.cursor = self.clamp_column(prev_start, column);
+        let (row_start, _) = rows[index];
+        let (target_start, target_end) = rows[index - 1];
+        self.cursor = self.clamp_to_visual_column(target_start, target_end, row_start);
         true
     }
 
-    /// Moves the caret down one hard line, the mirror of
-    /// [`LineEdit::caret_up`]. Returns `false` when the caret is already on
-    /// the last line.
-    pub fn caret_down(&mut self) -> bool {
-        let (start, end) = self.hard_line_bounds(self.cursor);
-        if end == self.buffer.len() {
+    /// Moves the caret down one visual row, the mirror of
+    /// [`LineEdit::caret_up`]. Returns `false` when the caret is already
+    /// on the last visual row.
+    pub fn caret_down(&mut self, rows: &[(usize, usize)]) -> bool {
+        let index = shadow_tui::render::input_caret_row(rows, self.cursor);
+        let Some(&(target_start, target_end)) = rows.get(index + 1) else {
             return false;
-        }
-        let column = self.cursor - start;
-        self.cursor = self.clamp_column(end + 1, column);
+        };
+        let (row_start, _) = rows[index];
+        self.cursor = self.clamp_to_visual_column(target_start, target_end, row_start);
         true
+    }
+
+    /// Maps the caret's display column from its own visual row onto the
+    /// target row: the offset at the same cell count, stepped back onto a
+    /// char boundary when a wide target glyph overshoots the column (the
+    /// UNKNOWN-width ceiling mirrors the render walk's conservative 1).
+    fn clamp_to_visual_column(
+        &self,
+        target_start: usize,
+        target_end: usize,
+        from_start: usize,
+    ) -> usize {
+        use unicode_width::UnicodeWidthChar as _;
+        use unicode_width::UnicodeWidthStr as _;
+        let column = self.buffer[from_start..self.cursor].width();
+        let mut cells = 0usize;
+        let mut target = target_start;
+        for (index, ch) in self.buffer[target_start..target_end].char_indices() {
+            if cells >= column {
+                break;
+            }
+            let width = ch.width().unwrap_or(1);
+            if cells + width > column {
+                break;
+            }
+            cells += width;
+            target = target_start + index + ch.len_utf8();
+        }
+        target
     }
 
     /// The byte range `(start, end)` of the hard line containing `offset`:
@@ -208,20 +242,6 @@ impl LineEdit {
             .find('\n')
             .map_or(self.buffer.len(), |i| offset + i);
         (start, end)
-    }
-
-    /// The `line_start + column` offset clamped into the line that starts
-    /// at `line_start` and back onto a char boundary (a preserved column
-    /// can land mid-codepoint in a wider target line).
-    fn clamp_column(&self, line_start: usize, column: usize) -> usize {
-        let line_end = self.buffer[line_start..]
-            .find('\n')
-            .map_or(self.buffer.len(), |i| line_start + i);
-        let mut target = line_start.saturating_add(column).min(line_end);
-        while target > line_start && !self.buffer.is_char_boundary(target) {
-            target -= 1;
-        }
-        target
     }
 
     /// The byte offset where the char before the caret starts, if any.
@@ -389,19 +409,25 @@ mod tests {
 
     #[test]
     fn test_line_edit_caret_up_down_between_lines() {
-        // Contract 195: Up/Down move between hard lines, preserving the
-        // byte column clamped to the target line. At the first/last line
-        // they report false — the router's history fall-through cue.
+        // Contract 195: Up/Down move between VISUAL rows, preserving the
+        // display column clamped onto a char boundary. On the first/last
+        // visual row they report false — the router's history fall-through
+        // cue. Two hard lines with no wrapping: visual rows == hard lines.
+        let rows = shadow_tui::render::input_visual_rows("ab\ncdef", 80, None);
         let mut edit = LineEdit::from_text("ab\ncdef");
         edit.set_cursor(5);
-        assert!(edit.caret_up());
-        assert_eq!(edit.cursor(), 2);
-        assert!(!edit.caret_up(), "already on the first line");
-        assert!(edit.caret_down());
-        // The column is preserved symmetrically: offset 5 held column 2 on
-        // line two, so line one maps to offset 2 and back to offset 5.
+        assert!(edit.caret_up(&rows));
+        assert_eq!(
+            edit.cursor(),
+            2,
+            "the column maps onto display cells (2 cells back on row zero)"
+        );
+        assert!(!edit.caret_up(&rows), "already on the first row");
+        assert!(edit.caret_down(&rows));
+        // The column round-trips symmetrically: offset 2 held two cells on
+        // row zero, so row one maps back to offset 5.
         assert_eq!(edit.cursor(), 5);
-        assert!(!edit.caret_down(), "already on the last line");
+        assert!(!edit.caret_down(&rows), "already on the last row");
     }
 
     #[test]
@@ -409,9 +435,10 @@ mod tests {
         // A preserved column can land mid-codepoint in a wider target
         // line; the clamp steps back onto the boundary.
         let mut edit = LineEdit::from_text("你\nabcd");
+        let rows = shadow_tui::render::input_visual_rows("你\nabcd", 80, None);
         // Caret on line two, column 2 (mid-「你」of line one).
         edit.set_cursor(4);
-        assert!(edit.caret_up());
+        assert!(edit.caret_up(&rows));
         assert_eq!(edit.cursor(), 0, "column clamped to line one start");
     }
 
@@ -419,10 +446,34 @@ mod tests {
     fn test_caret_up_down_multibyte_lines() {
         // CJK lines keep the caret on char boundaries through up/down.
         let mut edit = LineEdit::from_text("你好\n世界");
+        let rows = shadow_tui::render::input_visual_rows("你好\n世界", 80, None);
         edit.set_cursor("你好".len());
-        assert!(edit.caret_down());
+        assert!(edit.caret_down(&rows));
         let _ = &edit.text()[..edit.cursor()];
-        assert!(edit.caret_up());
+        assert!(edit.caret_up(&rows));
         assert_eq!(edit.cursor(), "你好".len());
+    }
+
+    #[test]
+    fn test_caret_moves_between_visual_rows_of_a_soft_wrap() {
+        // Community bug #3: one hard line wider than the terminal wraps
+        // into many visual rows — Up/Down must walk THOSE rows instead of
+        // falling through to history (the old hard-line check read the
+        // whole paragraph as one row). "aaa…" (80 cells) + "bbbb…" at a
+        // 20-cell terminal wraps into 5+ visual rows; moving up from the
+        // second row lands on the first.
+        let prompt = format!("{}\n{}", "a".repeat(40), "b".repeat(40));
+        let rows = shadow_tui::render::input_visual_rows(&prompt, 20, None);
+        assert!(
+            rows.len() >= 4,
+            "a 40-cell line wraps at 20 cells into 2+ rows per line: {rows:?}"
+        );
+        let second_row_start = rows[1].0;
+        let mut edit = LineEdit::from_text(&prompt);
+        edit.set_cursor(second_row_start);
+        assert!(edit.caret_up(&rows), "a wrapped paragraph has a row above");
+        assert_eq!(edit.cursor(), rows[0].0, "the caret lands on the row above");
+        assert!(edit.caret_down(&rows));
+        assert_eq!(edit.cursor(), second_row_start, "the column round-trips");
     }
 }

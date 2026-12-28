@@ -102,6 +102,9 @@ pub(super) async fn dispatch(ctx: KeyCtx<'_>, event: &Event) -> std::io::Result<
     // The bag keeps the model-side `cwd` for the completion refresh path; the
     // editor arms below need no path of their own beyond what the routes take
     // from `tool_context`.
+    // The ↑/↓ visual-row DECISION needs the same wrap width the last draw
+    // used (community bug #3) — sync the router's view before dispatch.
+    router.input_width = model.input_width;
     let action = super::route_editor_key(router, prompt, event);
     match action {
         UiAction::Scroll(delta) => model.scroll_by(delta),
@@ -179,11 +182,24 @@ pub(super) async fn dispatch(ctx: KeyCtx<'_>, event: &Event) -> std::io::Result<
             *completion_dirty = true;
         }
         UiAction::CaretUp => {
-            prompt.caret_up();
+            // Visual rows (community bug #3): the SAME layout the render
+            // draws — width from the last frame, pill included — so the
+            // caret moves along rows the operator actually sees.
+            let rows = shadow_tui::render::input_visual_rows(
+                prompt.text(),
+                model.input_width,
+                model.ide_pill.as_deref(),
+            );
+            prompt.caret_up(&rows);
             *completion_dirty = true;
         }
         UiAction::CaretDown => {
-            prompt.caret_down();
+            let rows = shadow_tui::render::input_visual_rows(
+                prompt.text(),
+                model.input_width,
+                model.ide_pill.as_deref(),
+            );
+            prompt.caret_down(&rows);
             *completion_dirty = true;
         }
         UiAction::KillToLineStart => {

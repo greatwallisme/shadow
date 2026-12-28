@@ -36,8 +36,9 @@ pub use subagent_view::{
 
 /// Maximum number of streamed text lines kept in memory.
 const DEFAULT_TEXT_BUFFER_LINES: usize = 5000;
-/// Maximum length of a collapsed tool result summary.
-const MAX_SUMMARY_CHARS: usize = 80;
+/// Maximum display-cell width of a collapsed tool result summary (width,
+/// not codepoints: unicode-width cells so CJK summaries stay on the grid).
+const MAX_SUMMARY_CELLS: usize = 80;
 /// How many activity lines an expanded `task` card shows per delegation
 /// (REQ-SHADOW-038-TUI): the live tail of the child's projected stream, not
 /// the prompt (the expanded prompt face is retired — the delegation's WHAT
@@ -155,6 +156,99 @@ fn normalize_prompt_and_caret(prompt: &str, caret: usize) -> (String, usize) {
     }
     let mapped = mapped.unwrap_or(normalized.len());
     (normalized, mapped)
+}
+
+/// The input's VISUAL-row decomposition: byte-offset ranges `[start, end)`
+/// of every rendered row over the ORIGINAL prompt buffer, the SAME walk
+/// [`Renderer::input_lines`] uses (first-row prefix budget, CRLF/CR
+/// normalization semantics, degenerate-width guards) — so caret movement
+/// in the editor and the rows the screen actually draws can never
+/// disagree (community bug #3: the former hard-line check let a
+/// soft-wrapped long line read as one row, and ↑/↓ hijacked into prompt
+/// history mid-edit). Offsets stay in the caller's buffer coordinates;
+/// a prompt carrying `\r` maps through the same break rules the render
+/// normalizes with.
+#[must_use]
+pub fn input_visual_rows(prompt: &str, width: u16, pill: Option<&str>) -> Vec<(usize, usize)> {
+    let max_cells = usize::from(width.max(1));
+    let pill = pill.map(|text| clipped_pill(text, width));
+    let first_row_prefix = input_prefix_cells(pill);
+    let mut bounds: Vec<(usize, usize)> = Vec::new();
+    let mut line_start = 0usize;
+    let mut first = true;
+    let mut chars = prompt.char_indices().peekable();
+    loop {
+        // Split the next logical line at `\n`, CRLF, or a lone CR —
+        // mirroring the render's normalization — while tracking the
+        // ORIGINAL byte offsets.
+        let mut line_end = prompt.len();
+        let mut next_start = prompt.len();
+        while let Some((idx, ch)) = chars.next() {
+            if ch == '\n' {
+                line_end = idx;
+                next_start = idx + 1;
+                break;
+            }
+            if ch == '\r' {
+                if chars.peek().is_some_and(|(_, next)| *next == '\n') {
+                    chars.next();
+                    next_start = idx + 2;
+                } else {
+                    next_start = idx + 1;
+                }
+                line_end = idx;
+                break;
+            }
+        }
+        let logical = &prompt[line_start..line_end];
+        let mut remaining = logical;
+        let mut row_is_first = first;
+        loop {
+            if remaining.is_empty() && !row_is_first {
+                break;
+            }
+            // A terminal narrower than the prefix still wraps at >= 1
+            // cell, exactly like the render walk.
+            let budget = if row_is_first {
+                max_cells
+                    .saturating_sub(first_row_prefix)
+                    .max(max_cells.min(1))
+            } else {
+                max_cells
+            };
+            let chunk = wrap_cells_prefix(remaining, budget);
+            let stuck = chunk.is_empty();
+            let row_start = line_start + (logical.len() - remaining.len());
+            bounds.push((row_start, row_start + chunk.len()));
+            remaining = &remaining[chunk.len()..];
+            row_is_first = false;
+            first = false;
+            if remaining.is_empty() || stuck {
+                break;
+            }
+        }
+        if line_end >= prompt.len() {
+            break;
+        }
+        line_start = next_start;
+    }
+    bounds
+}
+
+/// The visual row index holding `caret` over a layout from
+/// [`input_visual_rows`]: the single source for the editor's move verbs
+/// and the router's history fallback. A caret parked at a row's END
+/// belongs to the NEXT row on a soft wrap (the next row starts at that
+/// offset) and to THIS row at a hard-line break (the break byte sits
+/// outside every row, so `End` on that line stays on that line).
+#[must_use]
+pub fn input_caret_row(rows: &[(usize, usize)], caret: usize) -> usize {
+    rows.iter()
+        .position(|(start, end)| caret >= *start && caret <= *end)
+        .map_or(rows.len().saturating_sub(1), |index| {
+            let next_starts_here = rows.get(index + 1).is_some_and(|(next, _)| *next == caret);
+            if next_starts_here { index + 1 } else { index }
+        })
 }
 
 /// The cell width of the input row's leading prefix: the `❯ ` marker plus
@@ -942,14 +1036,19 @@ impl ToolResultView {
                 // the findings prefix and any content-borne marker line stay
                 // (see `display_result_body`).
                 let body = shadow_protocol::display_result_body(&text);
-                // Edit/write summaries carry the line-delta counts (2026-09-01
-                // user-selected CC parity): the collapsed result row renders
-                // "Added N lines, removed M lines" instead of the raw
-                // "edited path (+N -M)" text the model sees.
-                let summary = edit_write_count_summary(&body).unwrap_or_else(|| {
+                // The collapsed face must SAY the cut: the 64 KiB truncation
+                // marker rides the body's LAST line, which the 33+ volume
+                // tier never renders — without the badge the operator sees
+                // "output mysteriously short". Same badge shape the `!`
+                // bash-exec row already uses (" (truncated)").
+                let truncated = body.contains(shadow_protocol::TRUNCATION_MARKER);
+                let mut summary = edit_write_count_summary(&body).unwrap_or_else(|| {
                     let first = body.lines().next().unwrap_or_default();
-                    truncate(first, MAX_SUMMARY_CHARS)
+                    truncate_width(first, MAX_SUMMARY_CELLS)
                 });
+                if truncated {
+                    summary.push_str(" (truncated)");
+                }
                 let diff = parse_unified_diff(&body);
                 Self {
                     ok,
@@ -1054,22 +1153,6 @@ impl ToolResultView {
             _ => vec![self.summary.clone()],
         }
     }
-}
-
-/// Result rows for a collapsed card, tiered by output volume (contract 151):
-/// 1-4 lines render whole; 5-32 render head+tail 4 with an elision marker;
-/// 33+ (and Spilled) render the summary line only; a unified diff preview
-/// takes precedence over text tiering. The card keeps the full text so an
-/// expanded card renders everything.
-/// Truncates `text` to at most `max_chars` characters on codepoint boundaries.
-#[must_use]
-pub fn truncate(text: &str, max_chars: usize) -> String {
-    if text.chars().count() <= max_chars {
-        return text.to_owned();
-    }
-    let mut truncated: String = text.chars().take(max_chars).collect();
-    truncated.push('…');
-    truncated
 }
 
 /// The chain-of-thought row texts (contract 137): a `✻ ` prefix on the
@@ -2778,6 +2861,18 @@ pub struct Model {
     /// event-projected display state, the status bar renders a yellow
     /// `dreaming...` while it holds.
     pub dreaming: bool,
+    /// The input band's width in terminal cells, as the renderer's LAST
+    /// draw saw it (community bug #3): the editor's ↑/↓ visual-row
+    /// decision needs the same wrap width the screen draws with — a
+    /// stale or default width would move the caret along rows the
+    /// operator cannot see. 80 before the first frame.
+    pub input_width: u16,
+    /// The cumulative dropped-event count of the live event bus (community
+    /// bug #8): the coalesced "live view lagged" notice is transient — the
+    /// timeline budget evicts it like any other block — so the footer keeps
+    /// the count visible (`lag:N`, rendered only while N > 0). The CLI's
+    /// turn feed reports the cumulative figure on every `Lagged` resync.
+    pub live_view_lag_total: u64,
     /// The runtime permission mode the status bar mirrors (contract 182):
     /// `ask` / `allow` / `never`, injected by the CLI loop from its own
     /// runtime state — the render layer never decides, it only displays.
@@ -3135,19 +3230,13 @@ pub fn command_digest(command: &str) -> String {
 
 /// The bounded description digest for the `task` card head
 /// (REQ-SHADOW-038-TUI): [`command_digest`]'s first-line + line-count
-/// elision shape, additionally clamped to [`MAX_SUMMARY_CHARS`] — the
+/// elision shape, additionally clamped to [`MAX_SUMMARY_CELLS`] — the
 /// model-written description is prose with no length guarantee, and an
 /// unbounded head would rebuild the text wall through the very channel
 /// this face was created to replace.
 #[must_use]
 fn description_digest(text: &str) -> String {
-    let digest = command_digest(text);
-    if digest.chars().count() <= MAX_SUMMARY_CHARS {
-        return digest;
-    }
-    let mut clipped: String = digest.chars().take(MAX_SUMMARY_CHARS).collect();
-    clipped.push('\u{2026}');
-    clipped
+    truncate_width(&command_digest(text), MAX_SUMMARY_CELLS)
 }
 
 /// Cap for the expanded card's bash command row family (contract 177):
@@ -3875,6 +3964,8 @@ impl Model {
             question: None,
             turn_count: 0,
             dreaming: false,
+            input_width: 80,
+            live_view_lag_total: 0,
             permission_mode: PermissionMode::Ask,
             startup_profile: shadow_protocol::StartupProfile::Full,
             effort: EffortLevel::Default,
@@ -6272,6 +6363,9 @@ impl Model {
     }
 
     pub fn note_live_view_lag(&mut self, total: u64) {
+        // The footer keeps the cumulative count visible even after the
+        // transient notice row is evicted by the timeline budget.
+        self.live_view_lag_total = total;
         // Resolve the row by its stable prefix, not a stored index: the
         // timeline evicts from the front, so any index memo would point at a
         // different block after the next push.
@@ -6448,6 +6542,10 @@ impl Renderer {
         let input_rows = if short {
             Vec::new()
         } else {
+            // The editor's ↑/↓ visual-row movement reads this width back
+            // (community bug #3): the decision and the draw share one
+            // number, so the caret never moves along invisible rows.
+            model.input_width = area.width;
             self.input_lines(&model.prompt, area.width, model.ide_pill.as_deref())
         };
         let input_height = if short {
@@ -8116,7 +8214,32 @@ impl Renderer {
                     if state.other_text.is_empty() {
                         spans.push(self.span("Type something.", Some(self.palette.dim)));
                     } else {
-                        spans.push(self.span(state.other_text.clone(), None));
+                        // The text caret renders BETWEEN the split halves
+                        // (community bug #3): the glyph under the caret
+                        // draws REVERSED so the edit point is visible mid
+                        // -string, and a caret parked at the tail closes
+                        // the row with a dim block. The offset clamps onto
+                        // a char boundary, so a stale value can never
+                        // slice mid-glyph.
+                        let mut caret = state.other_caret.min(state.other_text.len());
+                        while caret > 0 && !state.other_text.is_char_boundary(caret) {
+                            caret -= 1;
+                        }
+                        let (before, after) = state.other_text.split_at(caret);
+                        spans.push(self.span(before, None));
+                        match after.chars().next() {
+                            Some(head) => {
+                                let head_len = head.len_utf8();
+                                spans.push(Span::styled(
+                                    &after[..head_len],
+                                    Style::new().add_modifier(Modifier::REVERSED),
+                                ));
+                                spans.push(self.span(&after[head_len..], None));
+                            }
+                            None => {
+                                spans.push(self.span("\u{2588}", Some(self.palette.dim)));
+                            }
+                        }
                     }
                     left.push(Line::from(spans));
                 }
@@ -9152,6 +9275,17 @@ impl Renderer {
         if model.dreaming {
             segments.push(("dreaming...".to_owned(), Some(Color::Yellow)));
         }
+        // The live-view lag segment (community bug #8): the coalesced
+        // "live view lagged" notice is transient — the timeline budget
+        // evicts it like any other block — so the footer keeps the
+        // cumulative dropped-event count on screen. Renders only while
+        // events have actually been dropped.
+        if model.live_view_lag_total > 0 {
+            segments.push((
+                format!("lag:{}", model.live_view_lag_total),
+                Some(Color::Yellow),
+            ));
+        }
         segments.extend(self.stats_segments(model));
 
         // Greedy atomic packing: a segment moves to the next row together
@@ -9342,6 +9476,78 @@ mod tier_underflow_regression {
             unicode_width::UnicodeWidthStr::width(texts[1])
                 - unicode_width::UnicodeWidthStr::width("beta"),
             unicode_width::UnicodeWidthStr::width("  \u{23bf} ")
+        );
+    }
+
+    #[test]
+    fn test_tool_result_summary_clamps_by_display_cells() {
+        // The collapsed-card summary face: a single-line CJK body over the
+        // cap clamps to the CELL grid (the former char-count form let 80 CJK
+        // chars render as 160 cells and wrap the collapsed row sideways).
+        let body = format!("{}\nsecond line", "\u{53e5}".repeat(100));
+        let view = ToolResultView::from_reference(
+            true,
+            shadow_protocol::ToolResultRef::Inline(body),
+            None,
+            None,
+        );
+        let cells = unicode_width::UnicodeWidthStr::width(view.summary.as_str());
+        assert!(
+            cells <= super::MAX_SUMMARY_CELLS,
+            "the summary stays within the cap, got {cells} cells: {:?}",
+            view.summary
+        );
+        assert!(
+            view.summary.ends_with('\u{2026}'),
+            "the clip is marked: {:?}",
+            view.summary
+        );
+        assert!(
+            !view.summary.contains("second"),
+            "only the first line is summarized: {:?}",
+            view.summary
+        );
+    }
+
+    #[test]
+    fn test_tool_result_summary_marks_truncation_badge() {
+        // Community bug #8: the 64 KiB truncation marker rides the body's
+        // LAST line, which the 33+ volume tier never renders — the summary
+        // must SAY the cut with the same "(truncated)" badge the `!`
+        // bash-exec row already uses. A clean body carries no badge.
+        let mut body = String::from("line one");
+        for _ in 0..40 {
+            body.push_str("\nfiller");
+        }
+        body.push('\n');
+        body.push_str(shadow_protocol::TRUNCATION_MARKER);
+        let view = ToolResultView::from_reference(
+            true,
+            shadow_protocol::ToolResultRef::Inline(body),
+            None,
+            None,
+        );
+        assert!(
+            view.summary.contains("line one"),
+            "the summary is still the first line: {:?}",
+            view.summary
+        );
+        assert!(
+            view.summary.contains(" (truncated)"),
+            "the badge names the cut: {:?}",
+            view.summary
+        );
+        // A clean body carries no badge.
+        let clean = ToolResultView::from_reference(
+            true,
+            shadow_protocol::ToolResultRef::Inline("line one\nline two".to_owned()),
+            None,
+            None,
+        );
+        assert!(
+            !clean.summary.contains(" (truncated)"),
+            "a clean body renders no badge: {:?}",
+            clean.summary
         );
     }
 
@@ -9628,6 +9834,28 @@ fn truncate_to_width(text: &str, max_cells: usize) -> String {
         cells += width;
         out.push(ch);
     }
+    out
+}
+
+/// Display-width clamp with an ellipsis: keeps at most `max_cells`
+/// terminal cells INCLUDING the appended `…` when clipping fired. The
+/// accounting is unicode-width cells, never codepoints or bytes, so CJK
+/// summaries cut on their own character grid instead of rendering a
+/// double-wide row past the panel edge (the crate contract forbids
+/// char/byte width accounting). The single source for every summary face
+/// — tool card, task head, rewind picker, memory trail; cell-count
+/// callers that want a silent cut use [`truncate_to_width`] instead.
+#[must_use]
+pub fn truncate_width(text: &str, max_cells: usize) -> String {
+    use unicode_width::UnicodeWidthStr as _;
+    if max_cells == 0 {
+        return String::new();
+    }
+    if text.width() <= max_cells {
+        return text.to_owned();
+    }
+    let mut out = truncate_to_width(text, max_cells - 1);
+    out.push('\u{2026}');
     out
 }
 
@@ -16443,6 +16671,104 @@ mod tests {
     }
 
     #[test]
+    fn test_truncate_width_clamps_by_display_cells() {
+        // The single-source summary clamp: cells, never codepoints. 60 CJK
+        // glyphs are 60 chars but 120 cells — over an 80-cell cap the cut
+        // lands on the glyph grid and the total stays <= 80 cells including
+        // the ellipsis.
+        use unicode_width::UnicodeWidthStr as _;
+        let cjk = "\u{4ff5}".repeat(60);
+        let clamped = super::truncate_width(&cjk, super::MAX_SUMMARY_CELLS);
+        assert_eq!(
+            clamped.chars().count(),
+            40,
+            "39 glyphs + the ellipsis: {clamped:?}"
+        );
+        assert!(
+            clamped.width() <= super::MAX_SUMMARY_CELLS,
+            "the clamp honors the cell cap: {clamped:?}"
+        );
+        assert!(
+            clamped.ends_with('\u{2026}'),
+            "the clip is marked: {clamped:?}"
+        );
+        // An exact-fit string passes through untouched (no ellipsis tax on
+        // a string that already fits the grid).
+        let fits = "\u{4ff5}".repeat(40);
+        assert_eq!(
+            super::truncate_width(&fits, super::MAX_SUMMARY_CELLS),
+            fits,
+            "80 cells fit an 80-cell cap verbatim"
+        );
+        // ASCII behaves on the same grid: 90 cells over an 80-cell cap =
+        // 79 kept + the ellipsis.
+        let ascii = "x".repeat(90);
+        assert_eq!(
+            super::truncate_width(&ascii, 80),
+            format!("{}{}", "x".repeat(79), '\u{2026}'),
+            "the ASCII cut mirrors the CJK cut cell for cell"
+        );
+        // A zero cap degenerates honestly to empty.
+        assert_eq!(
+            super::truncate_width(&ascii, 0),
+            "",
+            "zero cells, zero output"
+        );
+    }
+
+    #[test]
+    fn test_input_visual_rows_matches_the_render_walk() {
+        // Community bug #3: the editor's layout helper mirrors the render
+        // walk — the first-row prefix budget, the wrap grid, and the
+        // hard-line breaks all land on the same offsets, so caret
+        // movement and the drawn rows can never disagree.
+        let prompt = format!("{}\n{}", "a".repeat(200), "短い");
+        // The `❯ ` prefix takes 2 cells out of the FIRST row's budget, so
+        // the 200-cell first line wraps 78 + 80 + 42; the CJK tail (4
+        // cells) is one row after the break byte.
+        let rows = super::input_visual_rows(&prompt, 80, None);
+        assert_eq!(
+            rows.len(),
+            4,
+            "200 cells wrap into 3 rows + the CJK line: {rows:?}"
+        );
+        assert_eq!(rows[0], (0, 78), "the prefix eats 2 of the first budget");
+        assert_eq!(rows[1], (78, 158));
+        assert_eq!(rows[2], (158, 200), "the row ends at the hard break");
+        assert_eq!(
+            rows[3],
+            (201, prompt.len()),
+            "the break skips the newline byte; the CJK tail is one row"
+        );
+        // An empty prompt still yields the single empty first row.
+        assert_eq!(
+            super::input_visual_rows("", 80, None),
+            vec![(0, 0)],
+            "the empty buffer is one empty row"
+        );
+        // The caret-row single source: a caret at a SOFT-wrap boundary
+        // belongs to the next row, at a HARD-line break it stays on the
+        // row above (the break byte sits outside every row — `End` on
+        // that line must not jump to the next line's row).
+        assert_eq!(super::input_caret_row(&rows, 2), 0, "caret inside row 0");
+        assert_eq!(
+            super::input_caret_row(&rows, 78),
+            1,
+            "soft wrap: the boundary starts the next row"
+        );
+        assert_eq!(
+            super::input_caret_row(&rows, 200),
+            2,
+            "hard break: the break byte stays on row 2"
+        );
+        assert_eq!(
+            super::input_caret_row(&rows, 201),
+            3,
+            "the CJK tail row holds its first byte"
+        );
+    }
+
+    #[test]
     fn test_queue_preview_yields_on_eight_row_terminal() {
         // Contract 223 2026-09-29b revision (review F-9): at exactly 8 rows
         // (the shortest non-short height) the band stack plus the content
@@ -16727,8 +17053,8 @@ mod tests {
                 "task",
                 &serde_json::json!({ "description": long_description, "prompt": "work" })
             ),
-            format!("{}{}", "a".repeat(super::MAX_SUMMARY_CHARS), "\u{2026}"),
-            "an over-long description is clamped at the summary cap: the head stays one bounded line"
+            format!("{}{}", "a".repeat(super::MAX_SUMMARY_CELLS - 1), "\u{2026}"),
+            "an over-long description is clamped at the summary cap BY CELLS: 79 ASCII cells + the ellipsis = the 80-cell cap"
         );
         assert_eq!(
             super::tool_arg_summary(
@@ -17600,6 +17926,28 @@ mod tests {
             footer.matches("ask").count(),
             1,
             "permission mode appears exactly once in the footer"
+        );
+    }
+
+    #[test]
+    fn test_footer_renders_lag_segment_when_dropping() {
+        // Community bug #8: the coalesced "live view lagged" notice is
+        // transient — the timeline budget evicts it like any other block —
+        // so the footer keeps the cumulative dropped-event count on screen
+        // while it is non-zero, and a session with zero drops renders no
+        // lag segment at all.
+        let mut model = Model::new();
+        model.apply(turn_started());
+        let clean_footer = footer_joined(&mut model, 120);
+        assert!(
+            !clean_footer.contains("lag:"),
+            "a session with zero drops renders no lag segment: {clean_footer:?}"
+        );
+        model.note_live_view_lag(7);
+        let footer = footer_joined(&mut model, 120);
+        assert!(
+            footer.contains("lag:7"),
+            "the dropped-event count stays on screen: {footer:?}"
         );
     }
 
@@ -21824,6 +22172,32 @@ mod subagent_identity_038 {
         assert!(
             !rows[0].contains("行)"),
             "a description-bearing record shows no line-count fallback: {rows:?}"
+        );
+    }
+
+    #[test]
+    fn test_tool_card_task_head_clamps_to_display_cells() {
+        // The task head rides the same cell-grid clamp as every summary
+        // face: a CJK description over the cap clamps the digest to 79
+        // glyphs + the ellipsis (159 cells), never 80 glyphs = 160 cells
+        // of digest rendering double-wide past the panel edge.
+        let mut model = Model::new();
+        model.apply(task_call(
+            1,
+            "call-1",
+            serde_json::json!({ "description": "\u{4ff5}".repeat(120) }),
+        ));
+        let rows = tool_card_row_texts(tool_card_of(&model), &[], 100);
+        assert_eq!(
+            rows[0].matches('\u{4ff5}').count(),
+            39,
+            "exactly 39 glyphs (78 cells) + the ellipsis = the 79-cell digest: {:?}",
+            rows[0]
+        );
+        assert!(
+            rows[0].ends_with("\u{2026})"),
+            "the clamped digest sits inside the Task(...) wrapper: {:?}",
+            rows[0]
         );
     }
 
